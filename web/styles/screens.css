@@ -604,3 +604,52 @@ button.setup-head:hover .setup-name { color: var(--ink); }
 .approval-body { display: flex; flex-direction: column; gap: var(--space-3); overflow-wrap: anywhere; }
 .approval-body p { margin: 0; }
 .approval-quote { margin: 0; padding-left: var(--space-5); border-left: 2px solid var(--line); white-space: pre-wrap; }
+
+/* Settings → Plugins: a search and a kind filter over a grid of cards; a card's name opens the plugin's page. */
+.plugin-tools { display: flex; flex-wrap: wrap; gap: var(--space-3); max-width: 1200px; }
+.plugin-search { flex: 1 1 320px; display: flex; align-items: center; gap: var(--space-3); min-width: 0; height: var(--control-h); padding: 0 var(--control-px); border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--field); color: var(--faint); }
+.plugin-search:focus-within { border-color: var(--muted); box-shadow: 0 0 0 3px var(--ring); }
+.plugin-search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: none; background: none; color: var(--ink); font: 400 var(--control-font)/1 var(--font-sans); }
+.plugin-search input::placeholder { color: var(--faint); }
+.plugin-kind { flex: 0 1 200px; }
+.plugin-cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: var(--space-4); max-width: 1200px; }
+.plugin-card { position: relative; display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; padding: var(--space-5) 18px var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.plugin-card:hover { background: var(--hover); border-color: var(--muted); }
+.plugin-card:has(.plugin-card-name:focus-visible) { outline: 2px solid var(--muted); outline-offset: 2px; }
+.plugin-card-head { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
+.plugin-icon { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--field); color: var(--muted); }
+.plugin-card-name { font: 600 var(--text-lg)/1.3 var(--font-sans); }
+.plugin-card-name:focus-visible { outline: none; }
+.plugin-card-name { flex: 0 1 auto; }
+/* A local plugin's id, or one whose label another has: beside the name, which it never pushes out. */
+.plugin-card-id { flex: 0 1 auto; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.switch-state { font: 500 var(--text-sm)/1 var(--font-sans); color: var(--muted); }
+.dialog-list { font-size: var(--text-md); color: var(--muted); }
+/* The whole card opens the plugin; its switch stays above that. */
+.plugin-card-name::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.plugin-card-description { margin: 0; min-height: calc(2 * 1.5em); font: 400 var(--text-md)/1.5 var(--font-sans); color: var(--muted); }
+.plugin-card-foot { display: flex; align-items: center; gap: var(--space-3); min-width: 0; margin-top: auto; padding-top: var(--space-4); border-top: 1px solid var(--line); }
+.plugin-card-foot > .tag { flex: none; }
+.plugin-switch { position: relative; z-index: 1; flex: none; margin-left: auto; flex-wrap: nowrap; }
+.plugin-status { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; font: 500 var(--text-sm)/1.2 var(--font-sans); color: var(--muted); }
+.plugin-status > .ellipsis { min-width: 0; }
+
+/* A plugin's page: its mark, what it is and its switch, then its sections. */
+.plugin-head { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
+.plugin-head > .plugin-icon { width: 40px; height: 40px; border-radius: 10px; }
+.plugin-head-text { flex: 1; }
+.plugin-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); margin: 0; font: 400 var(--text-md)/1.3 var(--font-sans); color: var(--muted); }
+.plugin-state { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4) var(--space-5); border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.plugin-state > .plugin-status { font-size: var(--text-base); color: var(--ink); }
+.plugin-can { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding-left: 1.2em; font: 400 var(--text-base)/1.5 var(--font-sans); overflow-wrap: anywhere; }
+.plugin-can > li::marker { color: var(--faint); }
+.plugin-tech { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-3) var(--space-5); margin: 0; font: 400 var(--text-md)/1.5 var(--font-sans); }
+.plugin-tech > div { display: contents; }
+.plugin-tech dt { color: var(--muted); }
+.plugin-tech dd { margin: 0; overflow-wrap: anywhere; }
+.plugin-tech dd.mono { font: 400 var(--text-sm)/1.6 var(--font-mono); }
+@media (width < 600px) {
+  .plugin-kind { flex-basis: 100%; }
+  .plugin-tech { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
+  .plugin-tech dd { margin-bottom: var(--space-3); }
+}

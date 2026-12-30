@@ -173,6 +173,9 @@ describe("reserved connector kinds and credential sources, at add and at load (D
     host.discover();
     expect(view(host, "first").state).toBe("disabled");
     expect(view(host, "second")).toMatchObject({ state: "failed", reason: "the connector kind cal is plugin First's (installed, on or off)" });
+    // What its grants name comes with the words they are said in (the admin says it in its own words), additively.
+    expect(view(host, "keys")).toMatchObject({ grants: [{ grant: "credential-source", words: "provides secret values for bots' requests to: api.example.org" }] });
+    expect(view(host, "keys").grantNames).toEqual({ sourceHosts: ["api.example.org"] }); // only what its words say
     await expect(installs.preview(source(manifest("other", { grants: ["credential-source"], provides: { credentialSources: [{ id: "vault", hosts: ["api.example.org"] }] } })))).rejects.toThrow("refused: the credential source vault is plugin Keys's (installed, on or off)");
   });
 
@@ -229,4 +232,27 @@ test("minor 6: two plugins with tools whose ids would name tools alike (a_ and a
   // Without tools on one side, or ids that do not start one another: fine.
   expect((await installs.preview(source(manifest("cal-quiet", { grants: ["storage"] })))).manifest.id).toBe("cal-quiet");
   expect((await installs.preview(source(manifest("calendar", { grants: ["bot-tools"] })))).manifest.id).toBe("calendar");
+});
+
+test("what the admin is given of a plugin's grant names is only what its grants' words say, field by field", async () => {
+  const { bundledManifest, bundledPlugins } = await import("../../src/app/plugins");
+  const { grantNamesOf, validateManifest } = await import("../../src/core/plugin-manifest");
+  const { grantWords, shownGrantNames } = await import("../../src/core/plugin");
+  // Codex: its connectors' variable and setting are in no words (no host only they reach), so not given.
+  const codex = bundledPlugins().map(bundledManifest).find((each) => each?.id === "codex")!;
+  const codexNames = shownGrantNames(grantNamesOf(codex), codex.grants);
+  expect(JSON.stringify(codexNames)).not.toContain("HOUSEHOLD_CODEX_APPS");
+  expect(JSON.stringify(codexNames)).not.toContain("chatgptApps");
+  expect(Object.keys(codexNames)).toEqual(["harnesses"]);
+  expect(Object.keys(codexNames.harnesses![0]!).sort()).toEqual(["envNames", "files", "image", "name", "wire"]);
+  // Claude Code: hosts only its connectors reach, so their setting is said and given, its variable never.
+  const claude = bundledPlugins().map(bundledManifest).find((each) => each?.id === "claude-code")!;
+  expect(shownGrantNames(grantNamesOf(claude), claude.grants).harnesses![0]!.accountConnectors).toEqual({ setting: "claudeAiConnectors", hosts: ["mcp-proxy.anthropic.com"] });
+  // A credential source with a connect flow but no grant connector: its browser hosts and pasted pages are in no words.
+  const raw = manifest("keys", { grants: ["credential-source"], provides: { credentialSources: [{ id: "vault", hosts: ["api.example.org"] }] } }) as { household: Record<string, unknown> };
+  const keys = validateManifest({ ...raw, household: { ...raw.household, connect: { browserHosts: ["login.example.org"], pasteRedirects: ["https://paste.example.org/back"] } } }, context);
+  const shown = shownGrantNames(grantNamesOf(keys), keys.grants);
+  expect(shown).toEqual({ sourceHosts: ["api.example.org"] });
+  // The words are the same from what is given as from the whole manifest's names.
+  for (const each of [codex, claude, keys]) for (const grant of each.grants) expect(grantWords(grant, shownGrantNames(grantNamesOf(each), each.grants))).toBe(grantWords(grant, grantNamesOf(each)));
 });

@@ -61,6 +61,9 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   process: "runs programs as you, with your files",
 };
 
+/** Why a plugin whose code changed since Household loaded it is failed: the reason it is shown with, which the admin tells apart. */
+export const RESTART_WORDS = "its code changed since Household loaded it: restart Household to load the new code";
+
 /**
  * What `house plugin ls` and the admin say of a plugin's outbound requests since Household started (its ledger). Here,
  * not in core/outbound.ts, which the admin's bundle cannot take (`node:url`).
@@ -142,6 +145,42 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
     return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${keyHostsWords(harness.wire, harness.accountConnectors)}${harness.envNames?.length ? `; it sets in them: ${harness.envNames.join(", ")}` : ""}${harness.files?.length ? `; it keeps in them: ${harness.files.join(", ")}` : ""}`).join("; ");
   }
   return GRANT_WORDS[grant];
+}
+
+/**
+ * Of what a manifest names (`names`), only what its grants' words say (`grantWords`), each field copied by name: what
+ * the admin is given to say them in its own words, never more of the manifest (a harness's connectors variable, a
+ * connect flow's hosts without the grant `connector`).
+ */
+export function shownGrantNames(names: GrantNames, grants: readonly string[]): GrantNames {
+  const has = (grant: PluginGrant) => grants.includes(grant);
+  const list = (values: readonly string[] | undefined) => (values?.length ? [...values] : undefined);
+  const shown: GrantNames = {
+    ...(has("outbound") && list(names.outbound) ? { outbound: list(names.outbound)! } : {}),
+    ...(has("connector") && list(names.connectors) ? {
+      connectors: list(names.connectors)!,
+      ...(list(names.browserHosts) ? { browserHosts: list(names.browserHosts)! } : {}),
+      ...(list(names.pasteRedirects) ? { pasteRedirects: list(names.pasteRedirects)! } : {}),
+    } : {}),
+    ...(has("credential-source") && list(names.sourceHosts) ? {
+      sourceHosts: list(names.sourceHosts)!,
+      ...(names.utilities?.length ? { utilities: names.utilities.map((vm) => ({ image: vm.image, hosts: [...vm.hosts] })) } : {}),
+    } : {}),
+    ...(has("guest-skills") && list(names.skills) ? { skills: list(names.skills)! } : {}),
+    ...(has("inbox-source") && list(names.inboxSources) ? { inboxSources: list(names.inboxSources)! } : {}),
+    ...(has("process") && list(names.processes) ? { processes: list(names.processes)! } : {}),
+    ...(has("owner-requests") && names.ownerRequests?.length ? { ownerRequests: [...names.ownerRequests] } : {}),
+    ...(has("harness") && names.harnesses?.length ? {
+      harnesses: names.harnesses.map((harness) => ({
+        name: harness.name, image: harness.image, wire: [...harness.wire],
+        ...(harness.envNames?.length ? { envNames: [...harness.envNames] } : {}),
+        ...(harness.files?.length ? { files: [...harness.files] } : {}),
+        // Its connectors' setting is said only with hosts that only they reach (`keyHostsWords`).
+        ...(harness.accountConnectors?.hosts.length ? { accountConnectors: { setting: harness.accountConnectors.setting, hosts: [...harness.accountConnectors.hosts] } } : {}),
+      })),
+    } : {}),
+  };
+  return shown;
 }
 
 /**

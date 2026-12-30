@@ -6,7 +6,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { api, type KeyView, type SourceSigninStateView, type SourceSigninView } from "./api";
 import { AddKeyDialog } from "./components/add-key";
 import { KeyDialog } from "./components/keys";
-import { SigninAbout, cancelOnLeave, deviceProgress, signinAccount, signinPhaseText } from "./components/signin";
+import { SigninAbout, SigninLine, cancelOnLeave, deviceProgress, signinAccount, signinPhaseText } from "./components/signin";
+import { shortWhen } from "./components/when";
 import { setupCatalogOf } from "../src/app/agents";
 import type { SetupCatalog } from "../src/core/onboarding";
 
@@ -191,4 +192,21 @@ test("GPT M4: a sign-in key's edit dialog says its own source's rule: a Claude k
   const edit = (keepsAccount: boolean, view: KeyView) => renderToStaticMarkup(<KeyDialog providers={[]} keyView={view} keepsAccount={keepsAccount} onClose={() => {}} save={async () => {}} />);
   expect(edit(true, key({ name: "home", source: "claude-signin" }))).toContain("another account goes under another key name");
   expect(edit(false, key({ name: "gpt", provider: "openai", source: "codex-chatgpt" }))).toContain("or to move it to another account");
+});
+
+test("a sign-in's token end says its day unless that is today: one days away or already gone is never a bare clock time", () => {
+  const now = new Date(2026, 11, 30, 9, 0).getTime();
+  const today = new Date(2026, 11, 30, 14, 5).getTime();
+  const later = new Date(2027, 0, 2, 14, 5).getTime();
+  const gone = new Date(2026, 11, 28, 14, 5).getTime();
+  const time = new Date(today).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  expect(shortWhen(today, now)).toBe(time);
+  expect(shortWhen(later, now)).toBe(new Date(later).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }));
+  expect(shortWhen(later, now)).toContain(new Date(later).toLocaleDateString([], { month: "short" }));
+  expect(shortWhen(later, now)).not.toBe(new Date(later).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  const view = { email: null, orgName: null, subscriptionType: null, endsAt: null, renewedAt: now - 3_600_000, withheld: null, problem: null };
+  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: today }} now={now} />)).toContain(`token until ${time}`);
+  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: later }} now={now} />)).toContain(`token until ${shortWhen(later, now)}`);
+  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: gone }} now={now} />)).toContain(`token ended ${shortWhen(gone, now)}`);
+  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: 0 }} now={now} />)).not.toContain("token");
 });

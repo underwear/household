@@ -54,7 +54,7 @@ import type { ApprovalsView, CardResendView, DecisionView } from "../src/app/app
 import type { PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { PluginView } from "../src/app/plugin-host";
 export type { ConnectorPendingView } from "../src/app/plugin-routes";
-export type { PluginSettingsView } from "../src/app/plugin-routes";
+export type { PluginSettingsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { ApprovalView, ApprovalsView, DecisionView };
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
 export type { FeatureView, HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
@@ -220,7 +220,7 @@ const BOT_SETUP = "/api/plugins/telegram/setup";
 export const api = {
   /** Household's login service: whether it runs Household when the owner logs in, and what runs now (changed only from a terminal). */
   service: () => call<import("../src/core/login-service").ServiceView>("GET", "/api/service"),
-  plugins: () => call<PluginsView>("GET", "/api/plugins"),
+  plugins: (signal?: AbortSignal) => call<PluginsView>("GET", "/api/plugins", undefined, signal),
   togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
   pluginSettings: (id: string) => call<PluginSettingsView>("GET", `/api/plugins/${encodeURIComponent(id)}/settings`),
   /** The settings its form changed, merged into the ones written (a change made meanwhile stays): null goes back to a setting's default. */
