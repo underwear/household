@@ -184,14 +184,17 @@ test("a run leaves no tree of its own, even with a folder a test left locked; be
   expect(readdirSync(parent)).toEqual(["household-test-Young1"]);
 });
 
-test("a run leaves nothing in the temp dir: what its tests, the code under test and the processes it starts put in a temp folder is in its tree, removed with it (reruns too)", async () => {
+test("a run leaves nothing in the temp dir: what its tests, their modules, the code under test and the processes it starts put in a temp folder is in its tree, removed with it (reruns too)", async () => {
   const parent = tempDir(); // the inner run's temp dir
   const fixture = join(tempDir(), "temp.test.ts");
   writeFileSync(fixture, `import { expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// Made as the module loads, before any test (and again before the next rerun's, after the tree was removed).
+const early = mkdtempSync(join(tmpdir(), "a-module-"));
 test("writes in its temp folder", () => {
+  expect(early.length).toBeGreaterThan(0);
   const own = mkdtempSync(join(tmpdir(), "a-test-")); // a test's own, left behind
   mkdirSync(join(own, "locked", "deep"), { recursive: true });
   chmodSync(join(own, "locked"), 0o000); // and locked, as a test that failed before its finally leaves it
@@ -205,6 +208,21 @@ test("writes in its temp folder", () => {
   expect(result.stderr).toContain("2 pass");
   expect(readdirSync(parent)).toEqual([]);
 });
+
+test("concurrent runs on one machine share the gate's mail ports lock: it is in the temp dir they started with, not in either's own tree", async () => {
+  const parent = tempDir(); // the temp dir both inner runs start with
+  const fixture = join(tempDir(), "lock.test.ts");
+  writeFileSync(fixture, `import { test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { PORTS_LOCK } from ${JSON.stringify(join(import.meta.dir, "app", "plugins-gate-p5-hosts-fixture.ts"))};
+test("names its lock", () => { writeFileSync(process.env.HOUSEHOLD_QA_LOCK_OUT!, PORTS_LOCK); });`);
+  const outs = [join(tempDir(), "a"), join(tempDir(), "b")];
+  const runs = await Promise.all(outs.map((out) => runCommand([process.execPath, "test", "--preload", join(import.meta.dir, "helpers.ts"), fixture], {
+    timeoutMs: 30_000, env: { TMPDIR: parent, HOUSEHOLD_QA_LOCK_OUT: out, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+  })));
+  for (const run of runs) expect(run).toMatchObject({ ok: true });
+  expect(outs.map((out) => readFileSync(out, "utf8"))).toEqual(outs.map(() => join(parent, "household-gate-mail-ports.lock")));
+}, 60_000);
 
 for (const signal of ["SIGTERM", "SIGALRM"] as const) {
   test(`a run stopped by ${signal} (a job cancelled, a timeout) removes its tree before it exits`, async () => {

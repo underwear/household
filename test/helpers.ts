@@ -40,16 +40,23 @@ const RUN_TREE = /^household-test-[A-Za-z0-9_]{6}(?:\.removing-([1-9][0-9]*)-([0
 /** In a run's tree: the pid of the run whose it is. */
 export const RUN_OWNER_FILE = ".owner-pid";
 
-sweepStaleTrees(tmpdir());
-const root = mkdtempSync(join(tmpdir(), "household-test-"));
+/**
+ * This user's temp dir as the run found it, before TMPDIR points into the run's own tree (below): what runs share
+ * goes there, a lock that keeps concurrent runs on one machine apart (the gate's mail ports) for one.
+ */
+export const SHARED_TMP = tmpdir();
+
+sweepStaleTrees(SHARED_TMP);
+const root = mkdtempSync(join(SHARED_TMP, "household-test-"));
 writeFileSync(join(root, RUN_OWNER_FILE), `${process.pid}\n`);
 
 // Everything else the run puts in a temp folder goes into its tree too: TMPDIR is a folder in it, for os.tmpdir() (the
 // tests' own temp folders, and the code under test's: its python runs, image exports, update stagings) and for every
 // process the run starts. Removed with the tree, swept with it when the run is killed, never left in the user's temp
 // dir beside it (those leaked when a test timed out before its cleanup, or its rm met a folder locked chmod 000).
-// Made again before each test (`--rerun-each` removes the tree between reruns). The opt-in end-to-end runs keep the
-// machine's (Docker, microsandbox), as they keep its home.
+// Made again whenever os.tmpdir() names it and before each test: `--rerun-each` removes the tree between reruns, and a
+// test file's module code (a temp folder made at its top) runs again before the next rerun's first test. The opt-in
+// end-to-end runs keep the machine's (Docker, microsandbox), as they keep its home.
 const runTmp = join(root, "tmp");
 
 // Tests must not write into the home folder of whoever runs them either: its ~/.codex or ~/.claude holds a real
@@ -70,8 +77,11 @@ if (!keepsRealHome) {
   process.env.HOME = testHome;
   for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete process.env[name];
   const home = () => process.env.HOME ?? testHome;
+  const systemTmpdir = osModule.tmpdir;
+  // The run's TMPDIR made again as os.tmpdir() names it (above). ESM imports only: Bun's require("os").tmpdir is read-only.
+  const tmp = () => { if (process.env.TMPDIR === runTmp) mkdirSync(runTmp, { recursive: true }); return systemTmpdir(); };
   osDefault.homedir = home; // require("os"), for what is not ESM
-  const os = () => ({ ...osModule, default: { ...osDefault, homedir: home }, homedir: home });
+  const os = () => ({ ...osModule, default: { ...osDefault, homedir: home, tmpdir: tmp }, homedir: home, tmpdir: tmp });
   mock.module("node:os", os);
   mock.module("os", os);
   const { spawn, spawnSync } = Bun;
