@@ -242,6 +242,21 @@ test("a routine list shared through a YAML anchor is never narrowed behind other
   }
 });
 
+test("deleting a bot never changes other old scouts or capabilities through anchors, in any workspace, whatever it edits first: refused, the file byte for byte", async () => {
+  // The containing lists anchored and used by a second workspace.
+  const both = V028_CONFIG.replace("    capabilities:\n      - &browser", "    capabilities: &caps\n      - &browser").replace("    scouts:\n      - { name: general", "    scouts: &both\n      - { name: general").replace("    secrets:\n      heroku:", "    secrets: &sec\n      heroku:")
+    + "  lab:\n    network: { allow: [] }\n    secrets: *sec\n    pets:\n      sibling: { key: claude }\n      helper: { key: claude }\n    channels: []\n    capabilities: *caps\n    scouts: *both\n";
+  // A list a volume edit (before the routine lists) narrows, reused as a scout's capabilities.
+  const volume = V028_CONFIG.replace("      helper: { key: claude }\n", "      browser: { key: claude }\n").replace("routine: [sibling, *caller]", "routine: [sibling]")
+    .replace("    channels: []\n", "    channels: []\n    volumes:\n      photos: { path: /x, access: read, bots: &botlist [browser] }\n").replace("capabilities: [browser] }", "capabilities: *botlist }");
+  for (const [text, bot] of [[both, "helper"], [volume, "browser"]] as const) {
+    const { path, store: config } = await store(text);
+    expect(v028ScoutProblems(v028Schemas([]).householdFile.parse(parse(text))!)).toEqual([]);
+    await expect(config.removePet("work", bot)).rejects.toThrow(`deleting ${bot} would change more of the old scouts and capabilities than`);
+    expect(await Bun.file(path).text()).toBe(text);
+  }
+});
+
 test("a default scout from an earlier version still becomes the General scout by config migration 1, then stays inert", async () => {
   const capabilities = "    capabilities:\n      - { name: media }\n      - { name: browser }\n";
   const { path, store: config } = await store(`houses:\n  work:\n    network: { allow: [] }\n${capabilities}    scouts:\n      - { name: qa, description: QA }\n    defaultScout: { capabilities: [media] }\n`);

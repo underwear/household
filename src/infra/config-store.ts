@@ -901,8 +901,9 @@ export class ConfigStore {
    */
   async removePet(house: string, pet: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
-      removeReferences(doc, knownPet(household, house, pet), pet);
+      const verify = removeReferences(doc, knownPet(household, house, pet), pet);
       doc.deleteIn(["houses", house, "pets", pet]);
+      verify();
     }, false, options);
   }
 
@@ -927,7 +928,7 @@ export class ConfigStore {
     if (!found || !named(found)) return loaded;
     return this.edit((doc, household) => {
       const now = household.houses.find((each) => each.name === house);
-      if (now) removeReferences(doc, now, pet);
+      if (now) removeReferences(doc, now, pet)();
     });
   }
 
@@ -1460,8 +1461,29 @@ function referencesProblem(found: House, pet: string): string | undefined {
   return silent ? `${pet} is the only bot of inbox ${silent.name}, which delivers silently: subscribe another bot, have it announce, or remove the inbox, first` : undefined;
 }
 
-function removeReferences(doc: Document, found: House, pet: string): void {
+/**
+ * Every workspace's legacy sections (`capabilities`, `scouts`) as read now, aliases resolved: what a bot's deletion
+ * compares before any of its edits and after all of them. Unreadable (an alias left without its anchor): undefined.
+ */
+function legacySections(doc: Document): Record<string, unknown> | undefined {
+  try {
+    const houses = doc.getIn(["houses"], true);
+    if (!isMap(houses)) return {};
+    const all = houses.toJS(doc) as Record<string, Record<string, unknown> | null>;
+    return Object.fromEntries(Object.entries(all ?? {}).map(([name, house]) => [name, { capabilities: house?.capabilities ?? null, scouts: house?.scouts ?? null }]));
+  } catch { return undefined; }
+}
+
+/**
+ * Takes the bot out of every field that names it (channels, volumes, old scouts' routine lists, inboxes). Returns the
+ * check to run once the whole edit is made (the bot's own entry deleted too): every workspace's legacy sections, as
+ * read, must be what they were before any of it but for that bot gone from those routine lists; else it is refused,
+ * nothing written.
+ */
+function removeReferences(doc: Document, found: House, pet: string): () => void {
   const house = found.name;
+  // Before any edit of this deletion: what nothing but the routine lists it names may change, in any workspace.
+  const baseline = legacySections(doc);
   found.channels.forEach((channel, index) => {
     if (!channel.pets.includes(pet) && channel.default !== pet) return;
     const path = ["houses", house, "channels", index];
@@ -1481,8 +1503,6 @@ function removeReferences(doc: Document, found: House, pet: string): void {
   // narrowing it would change what else uses it. Then the legacy sections as read must be what they were but for the
   // bot gone from routine lists: nothing else of any old scout or capability changed.
   const legacy = ["houses", house];
-  const sections = () => JSON.stringify(["capabilities", "scouts"].map((field) => { const node = doc.getIn([...legacy, field], true); return isNode(node) ? node.toJS(doc) : null; }));
-  const before = sections();
   const touched = (found.legacyScouts?.scouts ?? []).flatMap((scout, index) => (scout.routine?.includes(pet) ? [{ scout, index }] : []));
   for (const { scout, index } of touched) {
     const routine = doc.getIn([...legacy, "scouts", index, "routine"], true);
@@ -1490,11 +1510,9 @@ function removeReferences(doc: Document, found: House, pet: string): void {
     if (shared) throw new HouseholdError(`old scout ${scout.name}'s routine list is shared with other entries of household.yaml (a YAML anchor or alias): Household won't take ${pet} off it for you; nothing was changed. Take ${pet} off that list by hand (or give the scout a list of its own), then delete the bot`);
   }
   for (const { index } of touched) removeItems(doc, [...legacy, "scouts", index, "routine"], (item) => item === pet);
-  if (touched.length) {
-    const expected = JSON.parse(before) as [unknown, ({ routine?: unknown[] } & Record<string, unknown>)[] | null];
-    for (const { index } of touched) { const entry = expected[1]?.[index]; if (entry && Array.isArray(entry.routine)) entry.routine = entry.routine.filter((name) => name !== pet); }
-    if (sections() !== JSON.stringify(expected)) throw new HouseholdError(`taking ${pet} off the old scouts' routine lists would change more of them than that: nothing was changed; take it off by hand`);
-  }
+  // Through JSON: what anchors share is read as one object, and only the edited workspace's copy may change.
+  const expected = baseline === undefined ? undefined : JSON.parse(JSON.stringify(baseline)) as Record<string, { scouts: ({ routine?: unknown[] } & Record<string, unknown>)[] | null }>;
+  for (const { index } of touched) { const entry = expected?.[house]?.scouts?.[index]; if (entry && Array.isArray(entry.routine)) entry.routine = entry.routine.filter((name) => name !== pet); }
   // Its inbox subscriptions too: a bot made later under its name is subscribed to none. An inbox that delivers silently
   // to it alone would be left with no one: the owner decides first.
   const problem = referencesProblem(found, pet);
@@ -1504,6 +1522,10 @@ function removeReferences(doc: Document, found: House, pet: string): void {
     removeItems(doc, ["houses", house, "inboxes", index, "quiet"], (item) => item === pet);
     removeItems(doc, ["houses", house, "inboxes", index, "pets"], (item) => item === pet);
   });
+  return () => {
+    const after = legacySections(doc);
+    if (baseline !== undefined && (after === undefined || JSON.stringify(after) !== JSON.stringify(expected))) throw new HouseholdError(`deleting ${pet} would change more of the old scouts and capabilities than ${touched.length ? "its routine lists" : "nothing"} (they share YAML anchors with what it changes): nothing was changed; untangle them by hand, then delete the bot`);
+  };
 }
 
 function knownPet(household: Household, house: string, pet: string): House {
