@@ -126,10 +126,10 @@ const short = (digest: string) => `${digest.slice(0, 19)}…`;
 export function scoutImageStatusLine({ harness, source, state }: ImageStatus<ScoutImageSource>): { ok: boolean; text: string } {
   const what = `standard scout image of ${harness}`;
   if (source.kind === "unavailable") return { ok: false, text: `${what}: ${source.reason}` };
-  if (source.kind === "build") return { ok: true, text: `${what}: built here from its folder, on its harness's image, when a scout first needs it (this is a development checkout)` };
+  if (source.kind === "build") return { ok: true, text: `${what}: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)` };
   const pinned = `${what}: pinned ${short(source.pin.manifest)}, built ${source.pin.builtAt.slice(0, 10)} on ${short(source.pin.parent.slice(source.pin.parent.indexOf("@") + 1))}`;
   if (state === "verified") return { ok: true, text: `${pinned}, downloaded and verified` };
-  if (state === "absent") return { ok: true, text: `${pinned}, not downloaded yet: downloaded and verified when a scout first needs it (or now: \`house images pull\`)` };
+  if (state === "absent") return { ok: true, text: `${pinned}, not downloaded yet: downloaded and verified ahead of a run while some workspace has scouts on, or when a scout needs it (or now: \`house images pull\`)` };
   if (state === "unreadable") return { ok: false, text: `${pinned}: microsandbox's description of it was not understood, so it cannot be verified (is microsandbox the pinned version?)` };
   if (state === "mismatch") return { ok: false, text: `${pinned}: what microsandbox holds is not the image this release was built with; it is refused (\`house images pull\` downloads the right one)` };
   return { ok: true, text: `${pinned}, not checked: microsandbox could not be asked` };

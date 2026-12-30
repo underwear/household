@@ -484,14 +484,15 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
       let agentImage = parent;
       if (from.kind === "pinned") agentImage = from.pin.ref;
       else if (parentContext === undefined) throw new HouseholdError(`no image context: Household doesn't know where the folder of ${parent} is, so it can't build ${image} here`);
-      else await this.options.builder.buildImage(parent, parentContext);
+      // On this preparation's own signal: its last waiter leaving stops the build, and no bot's.
+      else await this.options.builder.buildImage(parent, parentContext, undefined, cancelled);
       if (cancelled.aborted) throw new Lapsed(`the image ${image}`);
-      return { kind: "built", ref: image, id: await this.buildImage(image, context, { AGENT_IMAGE: agentImage }) };
+      return { kind: "built", ref: image, id: await this.buildImage(image, context, { AGENT_IMAGE: agentImage }, cancelled) };
     };
     if (source.kind === "build") return buildHere();
     if (source.kind === "unavailable") throw new HouseholdError(source.reason);
     let pullError: Error;
-    try { return { kind: "pinned", ref: source.pin.ref, id: await this.pullPinned(source.pin, undefined, cancelled), pin: source.pin }; }
+    try { return { kind: "pinned", ref: source.pin.ref, id: await this.pullPinned(source.pin, undefined, cancelled, { image: `the standard scout image ${image}`, who: "scouts" }), pin: source.pin }; }
     catch (error) { pullError = error as Error; }
     if (!source.buildable || cancelled.aborted || pullError instanceof ImageMismatch || pullError instanceof ImageUnreadable) throw pullError;
     try { return await buildHere(); }
@@ -500,11 +501,13 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
 
   /**
    * What msb holds of a prepared image now, read within `timeoutMs` (a bounded look, never a pull): a pin by both its
-   * digests (`pinState`), a local build by its config digest (it has no registry manifest). No answer in time, or a
-   * failed read: `absent`.
+   * digests (`pinState`), a local build by its config digest (it has no registry manifest). A read that failed: `absent`;
+   * one that took its whole time (killed then: a loaded host, a stuck msb): `unknown`, never taken for gone.
    */
-  async inspectImage(image: PreparedImage, timeoutMs: number): Promise<ImageState> {
+  async inspectImage(image: PreparedImage, timeoutMs: number): Promise<ImageState | "unknown"> {
+    const started = Date.now();
     const inspect = await this.msb(["image", "inspect", image.ref, "--format", "json"], { timeoutMs });
+    if (!inspect.ok && Date.now() - started >= timeoutMs) return "unknown";
     if (image.kind === "pinned") return pinState(inspect, image.pin);
     if (!inspect.ok) return "absent";
     let value: unknown;
@@ -526,7 +529,8 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * pulled by that digest (msb checks every blob against it), retrying a registry's passing refusals; either way checked
    * against the pin's manifest and config digests before it is used. Resolves to its config digest.
    */
-  async pullPinned(pin: PinnedImage, fetching?: () => void, signal?: AbortSignal): Promise<string> {
+  /** `words`: what a failure calls it and who waits for it (a bot's image unless said: a scout's is said as such). */
+  async pullPinned(pin: PinnedImage, fetching?: () => void, signal?: AbortSignal, words: { image?: string; who?: string } = {}): Promise<string> {
     // Another image under the digest reference: refused, and it goes, so the next try can pull the right one.
     const refuse = async () => {
       await this.msb(["image", "remove", pin.ref]).catch(() => undefined);
@@ -553,20 +557,30 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
       if (this.running.signal.aborted || signal?.aborted) break;
     }
     if (signal?.aborted && !this.running.signal.aborted) throw new Lapsed(`the download of ${pin.ref}`);
-    throw new HouseholdError(`could not download the image ${pin.ref}${reason ? ` (${reason})` : ""}: bots on it cannot start until it can be downloaded`);
+    throw new HouseholdError(`could not download ${words.image ?? `the image ${pin.ref}`}${reason ? ` (${reason})` : ""}: ${words.who ?? "bots on it"} cannot start until it can be downloaded`);
   }
 
-  async buildImage(tag: string, contextDir: string, buildArgs?: Readonly<Record<string, string>>): Promise<string> {
+  /**
+   * `signal`: this build's own (a scout run's preparation), through the build, its export and its import into msb; each
+   * step after it is not started once it aborted (`Lapsed`). Without one, only a `cancel()` stops it.
+   */
+  async buildImage(tag: string, contextDir: string, buildArgs?: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<string> {
     await this.ready();
-    const id = (await this.options.builder.buildImage(tag, contextDir, buildArgs)).trim();
-    const cached = await this.msb(["image", "inspect", tag, "--format", "json"]);
+    const own = signal ? { signal: AbortSignal.any([signal, this.running.signal]) } : {};
+    const step = () => { if (signal?.aborted) throw new Lapsed(`the image ${tag}`); };
+    const id = (await this.options.builder.buildImage(tag, contextDir, buildArgs, signal)).trim();
+    step();
+    const cached = await this.msb(["image", "inspect", tag, "--format", "json"], own);
     if (cached.ok && this.json(msbImage, cached.stdout).config?.digest === id) return id;
+    step();
     const dir = await mkdtemp(join(tmpdir(), "household-msb-image-"));
     try {
       const archive = join(dir, "image.tar");
-      await this.options.builder.exportImage(tag, archive);
-      await this.checked(["load", "--input", archive, "--tag", tag, "--quiet"], { timeoutMs: 30 * 60_000 });
-      const imported = this.json(msbImage, await this.checked(["image", "inspect", tag, "--format", "json"]));
+      await this.options.builder.exportImage(tag, archive, signal);
+      step();
+      await this.checked(["load", "--input", archive, "--tag", tag, "--quiet"], { timeoutMs: 30 * 60_000, ...own });
+      step();
+      const imported = this.json(msbImage, await this.checked(["image", "inspect", tag, "--format", "json"], own));
       if (imported.config?.digest !== id) throw new Error("microsandbox imported a different image than the builder produced");
       return id;
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -897,6 +911,12 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
       if (Object.entries(expected).some(([key, value]) => labels[key] !== value)) return "mismatch";
       await this.checked(["remove", "--force", name], {}, still);
       this.setupResults.delete(`${name}/setup`);
+      // What it was made with goes with it: a VM made again under the name says its own.
+      this.withoutServices.delete(name);
+      this.withoutPhases.delete(name);
+      this.afterSetup.delete(name);
+      this.setupScripts.delete(`${name}/setup`);
+      this.setupScripts.delete(`${name}/onStart`);
       this.setupResults.delete(`${name}/onStart`);
       const after = await this.machine(name);
       if (!after) return "removed";

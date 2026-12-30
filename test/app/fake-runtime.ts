@@ -39,7 +39,7 @@ export class FakeRuntime implements ContainerRuntime {
   /** Set to hold the scout images' preparations until it resolves (each still ends on its own signal). */
   scoutGate: Promise<void> = Promise.resolve();
   /** What microsandbox holds of each prepared image, by reference (`inspectImage`): a prepared one is held, verified. */
-  held = new Map<string, ImageState>();
+  held = new Map<string, ImageState | "unknown">();
   /** Each scout image preparation's signal, in order (a test sees whether it was cancelled). */
   scoutSignals: AbortSignal[] = [];
 
@@ -62,7 +62,7 @@ export class FakeRuntime implements ContainerRuntime {
     return prepared;
   }
 
-  async inspectImage(image: PreparedImage, _timeoutMs: number): Promise<ImageState> {
+  async inspectImage(image: PreparedImage, _timeoutMs: number): Promise<ImageState | "unknown"> {
     this.calls.push(`inspect ${image.ref}`);
     return this.held.get(image.ref) ?? "absent";
   }

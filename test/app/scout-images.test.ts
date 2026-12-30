@@ -159,11 +159,11 @@ test("the standard scout image's lines in house images: pinned, built here or un
   const pinned = { kind: "pinned" as const, pin: ARM64_PIN };
   const head = `standard scout image of x: pinned ${D("8").slice(0, 19)}…, built 2026-12-30 on ${D("3").slice(0, 19)}…`;
   expect(scoutImageStatusLine(scout(pinned, "verified"))).toEqual({ ok: true, text: `${head}, downloaded and verified` });
-  expect(scoutImageStatusLine(scout(pinned, "absent"))).toEqual({ ok: true, text: `${head}, not downloaded yet: downloaded and verified when a scout first needs it (or now: \`house images pull\`)` });
+  expect(scoutImageStatusLine(scout(pinned, "absent"))).toEqual({ ok: true, text: `${head}, not downloaded yet: downloaded and verified ahead of a run while some workspace has scouts on, or when a scout needs it (or now: \`house images pull\`)` });
   expect(scoutImageStatusLine(scout(pinned, "mismatch")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unreadable")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unknown"))).toEqual({ ok: true, text: `${head}, not checked: microsandbox could not be asked` });
-  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, text: "standard scout image of x: built here from its folder, on its harness's image, when a scout first needs it (this is a development checkout)" });
+  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, text: "standard scout image of x: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)" });
   // Nothing says it is only listed any more: scouts boot it.
   for (const state of ["verified", "absent", "mismatch", "unreadable", "unknown"] as const) expect(scoutImageStatusLine(scout(pinned, state)).text).not.toMatch(/listed only|do not use it/);
   expect(scoutImageStatusLine(scout({ kind: "unavailable", reason: "why" }))).toEqual({ ok: false, text: "standard scout image of x: why" });

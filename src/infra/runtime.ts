@@ -28,8 +28,8 @@ export interface ContainerRuntime {
    * `prepareImage` decides for that one): what a scout run's VM is made from. `signal` ends its download (its run left).
    */
   prepareScoutImage?(image: string, parent: string, parentContext: string | undefined, signal?: AbortSignal): Promise<PreparedImage>;
-  /** What the runtime holds of a prepared image now, read within `timeoutMs`: never a pull. */
-  inspectImage?(image: PreparedImage, timeoutMs: number): Promise<ImageState>;
+  /** What the runtime holds of a prepared image now, read within `timeoutMs` (`unknown`: no answer in time): never a pull. */
+  inspectImage?(image: PreparedImage, timeoutMs: number): Promise<ImageState | "unknown">;
   /** Starts detached, unprivileged; the container is removed when it exits. */
   runContainer(spec: ContainerSpec): Promise<void>;
   isRunning(name: string): Promise<boolean>;
@@ -135,9 +135,12 @@ export interface ContainerInfo {
 
 /** Image production is independent of the execution runtime (Docker builds, microsandbox imports). */
 export interface ImageBuilder {
-  /** `buildArgs`: the build's arguments (a scout image's `AGENT_IMAGE`, its parent). */
-  buildImage(tag: string, contextDir: string, buildArgs?: Readonly<Record<string, string>>): Promise<string>;
-  exportImage(tag: string, file: string): Promise<void>;
+  /**
+   * `buildArgs`: the build's arguments (a scout image's `AGENT_IMAGE`, its parent). `signal`: this build's own (a scout
+   * run's preparation): its abort stops it, and nothing else; `cancel()` stops every one.
+   */
+  buildImage(tag: string, contextDir: string, buildArgs?: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<string>;
+  exportImage(tag: string, file: string, signal?: AbortSignal): Promise<void>;
   cancel(): void;
 }
 

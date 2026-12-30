@@ -80,7 +80,7 @@ export const entryWords = (entry: AllowEntry) => `${entry.host === "*" ? "any ho
 
 /** The image a run boots (scouts v2.1 §1.5): what the card shows and the run is frozen to, rechecked before its VM is made. */
 export interface ScoutImage {
-  /** What people call it ("Claude Code image"). */
+  /** What people call it ("standard scout image of Claude Code", `scoutImageLabel`). */
   label: string;
   /** The release it comes with. */
   release: string;
