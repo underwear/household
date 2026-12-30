@@ -184,6 +184,13 @@ export function secretHostsWords(entry: { name: string; hosts: readonly string[]
 
 /** The capabilities of an earlier release whose keys name secret `name` in a workspace, each once. */
 export const legacyKeyUsers = (legacy: LegacyScouts | undefined, name: string): string[] => [...new Set((legacy?.keys ?? []).filter((key) => key.secret === name).map((key) => key.capability))];
+/**
+ * The old scouts' capabilities a secret is tied to: those whose keys name it, and those its legacy list restricts it to.
+ * v0.28 judges a variable within each (two keys on one, two secrets restricted alike on one): changing a tied secret's
+ * variable is confirmed, as showing or deleting one an old key names is.
+ */
+export const oldScoutTies = (legacy: LegacyScouts | undefined, secret: { name: string; onlyForCapabilities?: readonly string[] }): string[] =>
+  [...new Set([...legacyKeyUsers(legacy, secret.name), ...(secret.onlyForCapabilities ?? [])])];
 
 /**
  * What showing or deleting a secret an old scout's capability key names means (`capabilities`), in the owner's words:

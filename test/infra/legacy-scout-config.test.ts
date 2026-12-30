@@ -143,7 +143,7 @@ test("Hide from bots writes onlyForCapabilities: [], leaves an already hidden se
   expect(shown).not.toHaveProperty("onlyForCapabilities");
 });
 
-test("going back to v0.28 pauses nothing Household did: v0.28's own checks pass after every default edit; showing or deleting a secret an old scout used is done only once confirmed, and hiding it again restores what v0.28 needs", async () => {
+test("going back to v0.28 pauses nothing Household did: v0.28's own checks pass after every default edit; showing, deleting or changing the variable of a secret an old scout used is done only once confirmed, and hiding it again restores what v0.28 needs", async () => {
   const { path, store: config } = await store();
   const v028 = async () => v028ScoutProblems(v028Schemas([]).householdFile.parse(parse(await Bun.file(path).text()))!);
   expect(await v028()).toEqual([]); // the fixture itself runs under v0.28
@@ -155,6 +155,7 @@ test("going back to v0.28 pauses nothing Household did: v0.28's own checks pass 
     ["add a secret hidden", () => config.addSecret("work", "fresh", { value: "synthetic-fresh", hosts: ["api.fresh.example"], env: "FRESH_TOKEN", hidden: true })],
     ["add a secret shown", () => config.addSecret("work", "plain", { value: "synthetic-plain", hosts: ["api.plain.example"], env: "PLAIN_TOKEN" })],
     ["rotate a secret an old scout used", () => config.updateSecret("work", "heroku", { value: "rotated" })],
+    ["change the variable of a secret no old scout is tied to", () => config.updateSecret("work", "npm", { env: "NPM_AUTH_TOKEN" })],
     ["delete npm", () => config.removeSecret("work", "npm")],
     ["hide an already hidden one", () => config.setSecretHidden("work", "github", true)],
     ["delete a bot on a routine list", () => config.removePet("work", "helper")],
@@ -167,6 +168,14 @@ test("going back to v0.28 pauses nothing Household did: v0.28's own checks pass 
   await expect(config.setSecretHidden("work", "github", false)).rejects.toThrow(`${words} To show it to bots anyway, confirm it (house secret bots with --yes).`);
   await expect(config.removeSecret("work", "github")).rejects.toThrow(`${words} To delete it anyway, confirm it (house secret rm with --yes).`);
   expect(await Bun.file(path).text()).toBe(kept);
+  // Its variable changed to one the old scout's capability uses already: refused likewise, then done when confirmed.
+  await expect(config.updateSecret("work", "github", { env: "HEROKU_API_KEY" })).rejects.toThrow(`${words} Its variable may then clash there. To change its variable anyway, confirm it (house secret set with --yes).`);
+  expect(await Bun.file(path).text()).toBe(kept);
+  await config.updateSecret("work", "github", { env: "HEROKU_API_KEY" }, { confirmed: true });
+  expect((await v028()).length).toBeGreaterThan(0);
+  expect((await v028()).join("\n")).toContain("HEROKU_API_KEY");
+  await config.updateSecret("work", "github", { env: "GITHUB_TOKEN" }, { confirmed: true });
+  expect(await v028()).toEqual([]);
   // Confirmed: done, and v0.28 would pause it, as the owner was told. Hidden again: the old scout's list comes back.
   await config.setSecretHidden("work", "github", false, { confirmed: true });
   expect(await v028()).toEqual(["capability 'work/heroku-cli' key 'github' must be a secret restricted to this capability and workspace"]);
@@ -215,6 +224,22 @@ test("deleting a bot takes it off a legacy routine list (a bot made later under 
   expect(legacyText(text)).toBe(before.replace("routine: [sibling, *caller]", "routine: [ sibling ]"));
   expect((await config.load()).houses[0]!.legacyScouts!.scouts.find((scout) => scout.name === "prod-ops")!.routine).toEqual(["sibling"]);
   expect(v028ScoutProblems(v028Schemas([]).householdFile.parse(parse(text))!)).toEqual([]);
+});
+
+test("a routine list shared through a YAML anchor is never narrowed behind other entries' backs: deleting its bot is refused in words, nothing changed", async () => {
+  // The bot is named "browser", like a capability; one list is another scout's capabilities too (an alias of the whole
+  // list), or anchors a list a third scout uses.
+  const renamed = V028_CONFIG.replace("      helper: { key: claude }\n", "      browser: { key: claude }\n").replace("routine: [sibling, *caller]", "routine: [browser]");
+  const variants = [
+    renamed.replace("capabilities: [browser] }", "capabilities: &shared [browser] }").replace("routine: [browser]", "routine: *shared"),
+    `${renamed.replace("routine: [browser]", "routine: &list [browser]")}      - { name: third, description: third, capabilities: *list }\n`,
+  ];
+  for (const text of variants) {
+    const { path, store: config } = await store(text);
+    expect(v028ScoutProblems(v028Schemas([]).householdFile.parse(parse(text))!)).toEqual([]);
+    await expect(config.removePet("work", "browser")).rejects.toThrow("old scout prod-ops's routine list is shared with other entries of household.yaml (a YAML anchor or alias): Household won't take browser off it for you; nothing was changed");
+    expect(await Bun.file(path).text()).toBe(text);
+  }
 });
 
 test("a default scout from an earlier version still becomes the General scout by config migration 1, then stays inert", async () => {

@@ -1,6 +1,6 @@
 import { roleOf } from "../core/agent-profile";
 import { configInboxSchema, type HouseInbox } from "../core/house-inboxes";
-import { legacyKeyUsers, oldScoutSecretWords, type ScoutAgent, type ScoutLimits } from "../core/scouts";
+import { legacyKeyUsers, oldScoutSecretWords, oldScoutTies, type ScoutAgent, type ScoutLimits } from "../core/scouts";
 import { NEW_WORKSPACE_FEATURES, featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type KeptSwitch, type PreviewSettings } from "../core/house-features";
 import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
@@ -752,11 +752,16 @@ export class ConfigStore {
    * value again, unless the owner saw the new destination and kept the value (`keptFor`: an owner card in chat, or
    * `--keep-value` at the command line). Checked and written under one lock, against the config as it is.
    */
-  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor, variableProblem }: { expected?: Secret; keptFor?: "owner card" | "command line"; variableProblem?: VariableProblem } = {}): Promise<Household> {
+  /** `confirmed`: a variable changed on a secret an old scout is tied to (`oldScoutTies`), the owner told what it means. */
+  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor, variableProblem, confirmed = false }: { expected?: Secret; keptFor?: "owner card" | "command line"; variableProblem?: VariableProblem; confirmed?: boolean } = {}): Promise<Household> {
     return this.edit((doc, household) => {
-      const current = (knownHouse(household, houseName).secrets ?? []).find((secret) => secret.name === name);
+      const house = knownHouse(household, houseName);
+      const current = (house.secrets ?? []).find((secret) => secret.name === name);
       if (expected && JSON.stringify(current) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
       if (!current) throw new NotFoundError(`unknown secret '${name}'`);
+      // Its variable is one v0.28 judges within the old scouts' capabilities it is tied to: changed only once confirmed.
+      const ties = oldScoutTies(house.legacyScouts, current);
+      if (fields.env !== undefined && fields.env.trim() !== current.env && ties.length && !confirmed) throw new OldScoutsConfirm(`${oldScoutSecretWords(houseName, name, ties)} Its variable may then clash there. To change its variable anyway, confirm it (house secret set with --yes).`);
       // Said in its own words only when this edit brings the clash: the saved variable, as it is under this lock, is
       // judged as it always was (a secret grandfathered on one can still be edited and rotated).
       const env = fields.env?.trim();
@@ -1472,14 +1477,24 @@ function removeReferences(doc: Document, found: House, pet: string): void {
   for (const volume of found.volumes ?? []) if (volume.bots.includes(pet)) removeItems(doc, ["houses", house, "volumes", volume.name, "bots"], (item) => item === pet);
   // An earlier release's routine list naming it (inert now) loses it too: going back, a bot made later under its name
   // starts strict there. The one narrowing edit Household makes to the legacy sections.
-  (found.legacyScouts?.scouts ?? []).forEach((scout, index) => {
-    if (!scout.routine?.includes(pet)) return;
-    const routine = ["houses", house, "scouts", index, "routine"];
-    removeItems(doc, routine, (item) => item === pet);
-    // Checked on what the list now reads as (aliases resolved), never on how it is written.
-    const now = doc.getIn(routine, true);
-    if (isSeq(now) && (now.toJS(doc) as unknown[]).includes(pet)) throw new HouseholdError(`${pet} is still on old scout ${scout.name}'s routine list: nothing was changed; take it off by hand`);
-  });
+  // A list shared through YAML anchors (the list itself an alias or anchored, or an anchored entry in it) is refused:
+  // narrowing it would change what else uses it. Then the legacy sections as read must be what they were but for the
+  // bot gone from routine lists: nothing else of any old scout or capability changed.
+  const legacy = ["houses", house];
+  const sections = () => JSON.stringify(["capabilities", "scouts"].map((field) => { const node = doc.getIn([...legacy, field], true); return isNode(node) ? node.toJS(doc) : null; }));
+  const before = sections();
+  const touched = (found.legacyScouts?.scouts ?? []).flatMap((scout, index) => (scout.routine?.includes(pet) ? [{ scout, index }] : []));
+  for (const { scout, index } of touched) {
+    const routine = doc.getIn([...legacy, "scouts", index, "routine"], true);
+    const shared = isAlias(routine) || !isSeq(routine) || !!routine.anchor || routine.items.some((item) => isNode(item) && !!item.anchor);
+    if (shared) throw new HouseholdError(`old scout ${scout.name}'s routine list is shared with other entries of household.yaml (a YAML anchor or alias): Household won't take ${pet} off it for you; nothing was changed. Take ${pet} off that list by hand (or give the scout a list of its own), then delete the bot`);
+  }
+  for (const { index } of touched) removeItems(doc, [...legacy, "scouts", index, "routine"], (item) => item === pet);
+  if (touched.length) {
+    const expected = JSON.parse(before) as [unknown, ({ routine?: unknown[] } & Record<string, unknown>)[] | null];
+    for (const { index } of touched) { const entry = expected[1]?.[index]; if (entry && Array.isArray(entry.routine)) entry.routine = entry.routine.filter((name) => name !== pet); }
+    if (sections() !== JSON.stringify(expected)) throw new HouseholdError(`taking ${pet} off the old scouts' routine lists would change more of them than that: nothing was changed; take it off by hand`);
+  }
   // Its inbox subscriptions too: a bot made later under its name is subscribed to none. An inbox that delivers silently
   // to it alone would be left with no one: the owner decides first.
   const problem = referencesProblem(found, pet);

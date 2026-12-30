@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { formatAllowEntry } from "../core/network-policy";
 import { isSourceManaged, type Secret } from "../core/secrets";
+import type { House } from "../core/household";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { HouseholdError } from "../core/errors";
 
@@ -82,10 +83,19 @@ export class ScoutSecretAccess {
     return { ok: true };
   }
 
+  /**
+   * Refused (thrown, in words) when "Scouts may use" could not be turned on for a secret named `name` now: the record
+   * can't be read, or it is full. Asked before anything it goes with is saved (a new secret's "Scouts may use").
+   */
+  assertCanAllow(house: string, name: string): void {
+    const rest = this.editable(house).filter((entry) => entry.name !== name);
+    if (rest.length >= SCOUT_ACCESS_MAX) throw new HouseholdError(`Scouts may use ${SCOUT_ACCESS_MAX} secrets of workspace ${house} already (those deleted since count): turn it off for one first`);
+  }
+
   /** The owner turns "Scouts may use" on (bound to the secret as it is now) or off. */
   set(house: string, secret: Pick<Secret, "name" | "hosts" | "header" | "env" | "value">, on: boolean): void {
+    if (on) this.assertCanAllow(house, secret.name);
     const rest = this.editable(house).filter((entry) => entry.name !== secret.name);
-    if (on && rest.length >= SCOUT_ACCESS_MAX) throw new HouseholdError(`Scouts may use ${SCOUT_ACCESS_MAX} secrets of workspace ${house} already (those deleted since count): turn it off for one first`);
     this.write(house, on ? [...rest, { name: secret.name, binding: secretBinding(secret), at: this.now() }] : rest);
   }
 
@@ -94,7 +104,7 @@ export class ScoutSecretAccess {
    * (its hosts, header, variable or source changed) loses its opt-in for good, and the owner allows it again. One that
    * is gone keeps its entry: made again exactly as it was, it is the same authority (a rotation). Returns the names voided.
    */
-  voidStale(house: string, secrets: readonly Secret[]): string[] {
+  voidStale(house: string, secrets: readonly Pick<Secret, "name" | "hosts" | "header" | "env" | "value">[]): string[] {
     // An unreadable record allows nothing already: left as it is.
     const entries = this.read(house);
     if (!entries) return [];
@@ -105,4 +115,14 @@ export class ScoutSecretAccess {
 
   /** A workspace removed: its record goes with it (one made again under its name starts with none). */
   forget(house: string): void { this.store.delete(scoutAccessKey(house)); }
+
+  /**
+   * The records brought in line with a config as written (`houses`), after every durable edit: an entry whose secret is
+   * bound otherwise now is void (`voidStale`), and the record of a workspace no longer there goes (`forget`; `recorded`:
+   * the keys kept now, `SCOUT_ACCESS_PREFIX`). A secret rotated in place keeps its entry.
+   */
+  follow(houses: readonly Pick<House, "name" | "secrets">[], recorded: readonly string[]): void {
+    for (const house of houses) this.voidStale(house.name, house.secrets ?? []);
+    for (const key of recorded) { const name = key.slice(SCOUT_ACCESS_PREFIX.length); if (key.startsWith(SCOUT_ACCESS_PREFIX) && !houses.some((house) => house.name === name)) this.forget(name); }
+  }
 }

@@ -8,6 +8,8 @@ import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
 import { daemonWithRoutes } from "./daemon-with-routes";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { ScoutSecretAccess, scoutAccessKey } from "../../src/app/scout-secret-access";
 
 /*
  * pairs-design-v3 §5 (amended): with Household running (its lock held, its real routes on the control socket), each
@@ -101,9 +103,37 @@ test("secrets: added hidden from bots and allowed for scouts in one request; one
     expect([refused.code, refused.err]).toEqual([1, expect.stringContaining("An old scout used secret heroku (its capability heroku-cli). Household no longer runs it, but going back to v0.28 would pause workspace work until that is fixed.")]);
     expect(refused.err).toContain("--yes");
   }
+  const variable = await house(paths, ["secret", "set", "work", "heroku", "--env", "OTHER_KEY"]);
+  expect([variable.code, variable.err]).toEqual([1, expect.stringContaining("Its variable may then clash there. To change its variable anyway, confirm it (house secret set with --yes).")]);
+  expect((await house(paths, ["secret", "set", "work", "heroku", "--env", "OTHER_KEY", "--yes"])).code).toBe(0);
+  expect(daemon.calls.at(-1)).toMatchObject({ method: "PATCH", body: { env: "OTHER_KEY", confirm: "old-scouts" } });
   expect((await house(paths, ["secret", "bots", "work", "heroku", "show", "--yes"])).code).toBe(0);
   expect((await config.load()).houses[0]!.secrets!.find((each) => each.name === "heroku")!.onlyForCapabilities).toBeUndefined();
   expect((await house(paths, ["secret", "rm", "work", "heroku", "--yes"])).code).toBe(0);
   expect(daemon.said().slice(-2)).toEqual(["PUT /api/houses/work/secrets/heroku/bots", "DELETE /api/houses/work/secrets/heroku?confirm=old-scouts"]);
   expect(daemon.calls.at(-2)).toMatchObject({ body: { visible: true, confirm: "old-scouts" } });
+});
+
+test("with Household stopped, an edit here keeps “Scouts may use” in line: a header changed and changed back loses it; a rotation keeps it; a workspace gone takes its record", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      token: {value: synthetic-token, hosts: [api.example.com], env: TOKEN}\n      other: {value: synthetic-other, hosts: [api.example.com], env: OTHER}\n  lab:\n    network: {allow: []}\n    secrets:\n      token: {value: synthetic-token, hosts: [api.example.com], env: TOKEN}\n`);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, reservedEnvOf(), configCheck(knownAgents()));
+  const secretOf = async (house: string, name: string) => (await config.load()).houses.find((each) => each.name === house)!.secrets!.find((each) => each.name === name)!;
+  const state = new SqliteStore(paths.database);
+  const access = new ScoutSecretAccess(state);
+  for (const [house, name] of [["work", "token"], ["work", "other"], ["lab", "token"]] as const) access.set(house, await secretOf(house, name), true);
+  state.close();
+  const ok = async (args: string[]) => { const ran = await house(paths, args); expect([args.join(" "), ran.code, ran.err]).toEqual([args.join(" "), 0, ""]); };
+  await ok(["secret", "set", "work", "token", "--header", "x-other"]);
+  await ok(["secret", "set", "work", "token", "--header", "authorization"]);
+  // A workspace taken out of the config by hand: the next edit here takes its record.
+  writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace(/\n  lab:\n[\s\S]*$/, "\n"));
+  await ok(["secret", "set", "work", "other", "--value", "rotated-other"]);
+  const after = new SqliteStore(paths.database);
+  try {
+    const now = new ScoutSecretAccess(after);
+    expect(now.allowed("work", await secretOf("work", "token"))).toBe(false); // changed and changed back: void for good
+    expect(now.allowed("work", await secretOf("work", "other"))).toBe(true); // a rotation keeps it
+    expect(after.get(scoutAccessKey("lab"))).toBeUndefined();
+  } finally { after.close(); }
 });

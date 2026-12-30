@@ -226,9 +226,9 @@ export function sourceAccountSeen(source: SourceSummary, account: string): { rev
  * What the form saves: a value only when one is typed (an edit keeps the saved one otherwise); a new secret's audience
  * and "Scouts may use" with it, in the same request (an edit's are its row's switches).
  */
-export function secretFieldsOf(form: { editing: boolean; value: string; hosts: string[]; env: string; header: string; note: string; hidden: boolean; scouts: boolean }): SecretFields {
+export function secretFieldsOf(form: { editing: boolean; value: string; hosts: string[]; env: string; header: string; note: string; hidden: boolean; scouts: boolean; /** Its variable changed on a secret an old scout is tied to, said in the form. */ confirmTied?: boolean }): SecretFields {
   return { ...(form.editing && !form.value.trim() ? {} : { value: form.value.trim() }), hosts: form.hosts, env: form.env.trim(), header: form.header.trim() || null, note: form.note.trim() || null,
-    ...(form.editing ? {} : { ...(form.hidden ? { hidden: true } : {}), ...(form.scouts ? { scouts: true } : {}) }) };
+    ...(form.editing ? (form.confirmTied ? { confirm: "old-scouts" as const } : {}) : { ...(form.hidden ? { hidden: true } : {}), ...(form.scouts ? { scouts: true } : {}) }) };
 }
 
 /** No preset: the form starts empty. */
@@ -272,7 +272,9 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
   const sourced = secret?.source;
   const moved = secret !== undefined && !sourced && !value.trim() && secretMoves(secret.hosts.flatMap((host) => { const found = secretHost(host); return "problem" in found ? [] : [found]; }), hostList);
   const placeholder = secretPlaceholder(name.trim() || "name");
-  const variableField = <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} hint={hidden ? "Where a scout allowed to use it finds it." : "Where bots find it."} />;
+  // Its variable changed on a secret an old scout is tied to: said here, and saving it is the owner's confirmation.
+  const tied = secret?.oldScouts?.length && env.trim() !== secret.env ? `${oldScoutSecretWords(house, secret.name, secret.oldScouts)} Its variable may then clash there.` : undefined;
+  const variableField = <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} warning={tied} hint={hidden ? "Where a scout allowed to use it finds it." : "Where bots find it."} />;
   return (
     <Dialog
       onClose={onClose}
@@ -284,7 +286,7 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
           if (nameError) throw new Error(nameError);
           if (envError) throw new Error(`Variable: ${envError}`);
           if (moved) throw new Error(`${SECRET_MOVED}.`);
-          await save(name.trim(), secretFieldsOf({ editing: !!secret, value, hosts: hostList, env, header, note, hidden: hideNew, scouts: scoutsNew }));
+          await save(name.trim(), secretFieldsOf({ editing: !!secret, value, hosts: hostList, env, header, note, hidden: hideNew, scouts: scoutsNew, confirmTied: !!tied }));
         },
         children: (
           <>

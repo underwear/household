@@ -4,7 +4,7 @@ import { api, ApiError, NotApplied, type AllowView, type SecretSourceView, type 
 import { DEFAULT_SECRET_HEADER, envProblem, hostsOutside, secretPlaceholder } from "../../src/core/secrets";
 import { Dialog } from "./dialog";
 import { FlowField, initialFields } from "./connect-flow";
-import { ChoiceList, TextField } from "./fields";
+import { ChoiceList, SwitchList, TextField } from "./fields";
 import { Cell, FormGrid, List, ListRow, Section } from "./layout";
 import { blockedHosts } from "./secrets";
 
@@ -78,6 +78,8 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
   const [hosts, setHosts] = useState(source.hosts.join(", "));
   const [header, setHeader] = useState(DEFAULT_SECRET_HEADER);
   const [note, setNote] = useState("");
+  // Hidden from bots from the start, written with it (a credential source's never reaches a scout: no such switch here).
+  const [hidden, setHidden] = useState(false);
   const envError = env && envProblem(env.trim(), reservedEnv);
   const nameError = taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
   const hostList = hostsOf(hosts);
@@ -99,7 +101,7 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
           if (nameError) throw new Error(nameError);
           if (!env.trim()) throw new Error("Name its variable.");
           if (envError) throw new Error(`Variable: ${envError}`);
-          const secret = { hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null };
+          const secret = { hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null, ...(hidden ? { hidden: true } : {}) };
           let written: { paused?: string; account?: { warning?: string } };
           try {
             if (account === NEW) {
@@ -160,6 +162,7 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
             </FormGrid>
             <TextField label="Hosts" mono value={hosts} onChange={setHosts} hint={`Exact hosts, comma-separated: ${source.label} gives values for ${source.hosts.join(", ")}.`}
               warning={outside.length > 0 ? <>{source.label} gives no values for {outside.join(", ")}: requests there that carry it are refused.</> : blocked.length > 0 && <>Not allowed in Network: {blocked.join(", ")}.</>} />
+            <SwitchList label="Who gets it" on={hidden ? ["hidden"] : []} onToggle={() => setHidden(!hidden)} options={[{ value: "hidden", label: "Hide from bots", description: "No bot or sideworker ever gets it, not even as a placeholder." }]} />
             <TextField label="Note" hint="Only you see this." value={note} onChange={setNote} maxLength={noteMax} />
             <details className="field-help disclosure">
               <summary>
@@ -171,7 +174,7 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
             <p className="check-note info">
               <ArrowRightLeft size={14} strokeWidth={2} aria-hidden />
               <span>
-                Bots get {env.trim() ? <code>{env.trim()}={secretPlaceholder(name.trim() || "name")}</code> : "a placeholder in its variable"}. {source.label} gives a short-lived token, renewed before it runs out; the gateway puts it in on the way out. A token you saved yourself as a secret is unaffected.
+                {hidden ? "Hidden from bots: no bot or sideworker gets it." : <>Bots get {env.trim() ? <code>{env.trim()}={secretPlaceholder(name.trim() || "name")}</code> : "a placeholder in its variable"}.</>} {source.label} gives a short-lived token, renewed before it runs out; the gateway puts it in on the way out. A token you saved yourself as a secret is unaffected.
               </span>
             </p>
           </>

@@ -135,6 +135,8 @@ export interface SecretFields {
   /** A new secret's only: hidden from bots from the start, and "Scouts may use" on, in the same request. */
   hidden?: boolean;
   scouts?: boolean;
+  /** An edit's: its owner read that an old scout is tied to it, and changes its variable anyway (`SecretView.oldScouts`). */
+  confirm?: "old-scouts";
   hosts: string[];
   header: string | null;
   env: string;

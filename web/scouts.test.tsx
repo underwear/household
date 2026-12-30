@@ -78,6 +78,10 @@ test("a new secret chooses, in the same form, whether bots get it and whether sc
   const form = { value: " v ", hosts: ["api.github.com"], env: "GITHUB_TOKEN", header: "", note: "", hidden: true, scouts: true };
   expect(secretFieldsOf({ ...form, editing: false })).toEqual({ value: "v", hosts: ["api.github.com"], env: "GITHUB_TOKEN", header: null, note: null, hidden: true, scouts: true });
   expect(secretFieldsOf({ ...form, editing: true, value: "" })).toEqual({ hosts: ["api.github.com"], env: "GITHUB_TOKEN", header: null, note: null }); // an edit's switches are its row's
+  expect(secretFieldsOf({ ...form, editing: true, value: "", confirmTied: true })).toMatchObject({ confirm: "old-scouts" });
+  // An edit of a secret an old scout is tied to: a new variable is said in the form before it is saved.
+  const tied = { name: "github", credential: { last4: "abcd", length: 40, fingerprint: "f" }, createdAt: null, updatedAt: null, hosts: ["api.github.com"], header: "authorization", env: "GITHUB_TOKEN", placeholder: "household-secret-github", hiddenFromBots: true, scouts: "off", oldScouts: ["heroku-cli"], note: null } as unknown as SecretView;
+  expect(renderToStaticMarkup(<SecretDialog house="work" secret={tied} onClose={() => {}} save={noop} />)).not.toContain("An old scout used secret");
   const original = globalThis.fetch;
   const requests: { url: string; method: string; body?: unknown }[] = [];
   try {

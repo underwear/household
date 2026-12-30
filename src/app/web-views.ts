@@ -195,8 +195,9 @@ export interface SecretView {
   /** "Scouts may use": whether a bot may name it on a scout's Run card (`unavailable`: a credential source's, never). */
   scouts: "on" | "off" | "unavailable";
   /**
-   * The old scouts' capabilities whose keys name it (inert since v0.29): v0.28 pauses a workspace whose capability key
-   * names a secret that is gone or that bots get, so showing or deleting it is confirmed (`oldScoutSecretWords`).
+   * The old scouts' capabilities it is tied to (inert since v0.29; `oldScoutTies`): v0.28 pauses a workspace whose
+   * capability key names a secret that is gone or that bots get, or whose variables clash there, so showing, deleting
+   * or changing the variable of such a secret is confirmed (`oldScoutSecretWords`).
    */
   oldScouts?: string[];
   /** Its value described: last four, length, fingerprint (nothing, for one a credential source gives). */
@@ -432,6 +433,8 @@ export interface WriteView {
   destination?: import("../core/house-inboxes").InboxDestinationView;
   /** A workspace deleted after its credential source accounts were removed: exactly which (`AccountsOutcome`). */
   accounts?: import("../core/secret-sources").AccountsOutcome;
+  /** Saved, but part of what was asked with it was not (a new secret's "Scouts may use"): what, and what to do. */
+  warning?: string;
 }
 
 /** A device sign-in started, as the old routes answer it (TODO(v0.24): goes with them): where to go and the code to enter there. */

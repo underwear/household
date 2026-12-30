@@ -1959,6 +1959,15 @@ test("a paused workspace admits no scout or sideworker, by its bot or its owner,
     expect((await api("PATCH", "/api/houses/work/secrets/vmkey", { header: "x-other" }))!.status).toBe(200);
     expect((await api("PATCH", "/api/houses/work/secrets/vmkey", { header: "authorization" }))!.status).toBe(200);
     expect(await scouts()).toBe("off");
+    // A workspace deleted takes its record with that write: one made again under its name, with the same secret, before
+    // any reload, starts with none.
+    await config.createHouse("lab");
+    await config.addSecret("lab", "token", { value: "synthetic-lab-token", hosts: ["api.example.com"], env: "LAB_TOKEN" });
+    expect((await api("PUT", "/api/houses/lab/secrets/token/scouts", { on: true }))!.status).toBe(200);
+    await config.deleteHouse("lab");
+    await config.createHouse("lab");
+    await config.addSecret("lab", "token", { value: "synthetic-lab-token", hosts: ["api.example.com"], env: "LAB_TOKEN" });
+    expect(((await api("GET", "/api/houses/lab/secrets"))!.body as { scouts: string }[])[0]!.scouts).toBe("off");
   } finally {
     await daemon.stop();
   }

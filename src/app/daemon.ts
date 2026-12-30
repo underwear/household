@@ -1233,7 +1233,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const scoutAccess = new ScoutSecretAccess(records);
   // And on every config this daemon writes, as written, under its lock: a secret rebound and changed back between two
   // reloads is still void (the record never sees its old binding again as allowed).
-  config.onWrite((household) => { for (const house of household.houses) scoutAccess.voidStale(house.name, house.secrets ?? []); });
+  // A workspace deleted takes its record at once: one made again under its name before a reload starts with none.
+  config.onWrite((household) => scoutAccess.follow(household.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX)));
   /** Whether a scout may be placed with `secret` now: the same question for a fresh, kept or refreshed placement. */
   const scoutMay = (house: string, secret: Secret) => scoutAccess.allowed(house, secret);
   const scoutImages = { lock: builtLock(), release: VERSION };
@@ -1252,6 +1253,15 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       if ("problem" in found) return { problem: found.problem };
       const providers = placedKeyUse(found.use, found.agent, found.settings, true).wire.map((wire) => ({ ...wire.target, reach: "public" as const }));
       return { label: found.agent.label, providers, image: scoutImageOf(found.agent.name, found.agent.label, scoutImages) };
+    },
+    // Its image as the runtime resolves it for the VM (once per process): what the card shows is what boots. A runtime
+    // that can't say before it makes one: the release's lock, as above.
+    image: async (house, agent) => {
+      const household = appliedHousehold ?? lastRead;
+      if (!household) return { problem: "Household is not ready" };
+      const found = agentOf(agents, { name: "scout", ...agent }, household.keys, house);
+      if ("problem" in found) return { problem: found.problem };
+      return (await pets.scoutImage(found.agent.name, found.agent.imageContext, found.agent.label, VERSION)) ?? scoutImageOf(found.agent.name, found.agent.label, scoutImages);
     },
   });
   // Earlier releases' scouts, inert: their names and counts for the owner, and the one-time notice.
@@ -3381,8 +3391,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // the owner allows it again; a paused workspace's too (voiding only narrows). Never in a reload's way.
         // A workspace gone from the config takes its record with it: one made again under its name starts with none.
         try {
-          for (const house of configured.houses) scoutAccess.voidStale(house.name, house.secrets ?? []);
-          for (const key of records.keysWithPrefix(SCOUT_ACCESS_PREFIX)) { const name = key.slice(SCOUT_ACCESS_PREFIX.length); if (!configured.houses.some((house) => house.name === name)) scoutAccess.forget(name); }
+          scoutAccess.follow(configured.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX));
         } catch (error) { events.error(`scouts' secret access not checked: ${(error as Error).message}`); }
         secretRequests.setPets(keep, frozen);
         volumeRequests.setPets(keep, frozen);
