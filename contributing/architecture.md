@@ -988,18 +988,18 @@ Three checks, each in its own place:
   copy of v0.28's checks (`test/fixtures/v028/workspace-problems.ts`) on what each edit writes. **Scouts may use**
   is the owner's record in the database (`app/scout-secret-access.ts`, KV `scouts.secret-access.v1.<workspace>`), each
   entry bound to the secret's `secretBinding` (its hosts, header, variable and source): a new value keeps it, any other
-  change voids it (`ScoutSecretAccess.follow`: on every reload, secrets apply and config write, paused workspaces included, and on a CLI edit made with Household stopped, through `withStoppedState`; a workspace gone takes its record). Its record
+  change voids it (`ScoutSecretAccess.follow`: on every reload and secrets apply, against the config as it is then under its lock (`withCurrent`, never the reload's earlier snapshot), and on every config write, paused workspaces included, and on a CLI edit made with Household stopped, through `withStoppedState`; a workspace gone takes its record). Its record
   holds at most `SCOUT_ACCESS_MAX` entries: one more opt-in is refused in words, never made room for (a new secret's `scouts` is checked with `assertCanAllow` before the secret is saved); an unreadable
   record allows nothing and refuses every edit, left as it is. Every placement of a scout asks it: a fresh one
   (`Scouts.placeable`), a kept one (`keptSecrets` with `scoutMay`) and a hot refresh alike; a secret dropped from a
-  running run is withdrawn for the rest of it (`Scouts.drop`), its frozen decision never edited: a start under way
+  running run is withdrawn for the rest of it (`Scouts.drop`; as the switch goes off or voids, `ScoutSecretAccess.onWithdraw` → `Scouts.withdraw`, before any refresh), its frozen decision never edited: a start under way
   compares with the decision as approved, and any withdrawal ends that start.
 - **Legacy text kept.** The YAML library writes a whole document in its own layout; `keepLegacyText`
   (`infra/legacy-scout-config.ts`) puts back the text of each legacy section (`capabilities`, `scouts`,
   `defaultScout`) an edit left alone, entry by entry where an edit changed something in it, each splice kept only when
   the document still reads the same with the same comments. A routine list's alias (`*name`) is resolved when a deleted
   bot is taken off it (`removeItems`); a list shared through anchors (aliased, anchored, or holding an anchored entry)
-  is refused, and the legacy sections as parsed must be unchanged but for that bot.
+  is refused, and every workspace's legacy sections as parsed (taken before any edit of the deletion, compared after all of them) must be unchanged but for that bot's routine entries.
 
 ## Talking to bots: channels, chat and delivery
 
@@ -2031,7 +2031,7 @@ VM-booting keeper for `SourceValues`' suites.
   (`scoutImageOf`: the seam P1.3 switches; a release's pinned config digest, whole, or `built: "checkout"` with no
   digest claimed). The card's image is the runtime's own resolution (`ScoutDeps.image` → `PetPlane.scoutImage` →
   `ContainerRuntime.imageSource`, once per image and process), and `pet-plane.ts` refuses a scout VM whose image is not
-  the one approved, with a setup that only links `/work`. Its messages reach the calling bot only
+  the one approved (a pin the cached prepared image is not, after a failed pull, is prepared afresh for that scout alone), with a setup that only links `/work`. Its messages reach the calling bot only
   after the owner passes them; text is masked for its values first. Earlier releases' scouts are inert: the frozen
   reader (`infra/legacy-scout-config.ts`) parses their sections and `House.legacyScouts` carries names and counts only;
   `app/old-scouts.ts` lists them (`/api/scouts-legacy`) and keeps the one-time notice (KV `scouts.legacy-notice.v1`);
