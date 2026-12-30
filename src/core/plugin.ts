@@ -61,6 +61,9 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   process: "runs programs as you, with your files",
 };
 
+/** Why a plugin whose code changed since Household loaded it is failed: the reason it is shown with, which the admin tells apart. */
+export const RESTART_WORDS = "its code changed since Household loaded it: restart Household to load the new code";
+
 /**
  * What `house plugin ls` and the admin say of a plugin's outbound requests since Household started (its ledger). Here,
  * not in core/outbound.ts, which the admin's bundle cannot take (`node:url`).

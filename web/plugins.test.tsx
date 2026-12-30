@@ -1,73 +1,306 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ConnectorForgets, PluginRow, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft } from "./components/plugins";
-import type { PluginView } from "./api";
+import { capabilityLines, ConnectorForgets, filterPlugins, followPlugins, inTransit, PLUGINS_EVERY_MS, PluginCard, PluginDetail, PluginGrid, pluginKind, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft, toggleDialog, TURNING_OFF_REFRESH_MS } from "./components/plugins";
+import type { PollClock } from "./components/chat-poll";
+import type { PluginToggleView, PluginView } from "./api";
+import { RESTART_WORDS } from "../src/core/plugin";
+import { pluginPath, routeOf } from "./router";
 import { settingFields } from "../src/core/plugin-settings";
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+/** Timers a test moves on by hand. */
+function fakeClock() {
+  let now = 0, next = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  const clock: PollClock & { advance(ms: number): Promise<void>; pending(): number[] } = {
+    setTimeout: (run, ms) => { timers.set(++next, { at: now + ms, run }); return next; },
+    clearTimeout: (handle) => { timers.delete(handle as number); },
+    now: () => now,
+    async advance(ms) {
+      const until = now + ms;
+      await flush();
+      for (;;) {
+        const due = [...timers.entries()].filter(([, timer]) => timer.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].run();
+        await flush();
+      }
+      now = until;
+    },
+    pending: () => [...timers.values()].map((timer) => timer.at - now),
+  };
+  return clock;
+}
 
 const plugin = (over: Partial<PluginView> = {}): PluginView => ({
   id: "notes", label: "Notes", description: "Keeps notes.", version: "1.0.0", source: "local", enabled: true, state: "active",
   grants: [{ grant: "bot-tools", words: "adds tools to bots" }], unstable: false, ports: [], provides: [], ...over,
 });
 
-test("a plugin's row: where it comes from, its state in words, what it may do, its switch", () => {
-  const html = renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} />);
-  expect(html).toContain("<strong>Notes</strong>");
-  expect(html).toContain("notes 1.0.0 · local");
-  expect(html).toContain(">On<");
-  expect(html).toContain("It may: adds tools to bots.");
-  expect(html).toContain('aria-checked="true"');
-  const failed = renderToStaticMarkup(<PluginRow plugin={plugin({ source: "bundled", state: "failed", reason: "Household stopped twice while starting it (during describe)", breaker: true, ports: [] })} onToggle={() => {}} />);
-  expect(failed).toContain("built in");
-  expect(failed).toContain("Failed: Household stopped twice while starting it (during describe)");
-  expect(failed).toContain('aria-checked="true"'); // still on in household.yaml: the switch turns it off
-  expect(failed).toContain(">Try again</button>");
-  const off = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "failed", enabled: false, reason: "code missing" })} onToggle={() => {}} />);
-  expect(off).toContain('aria-checked="false"');
-  expect(off).not.toContain("Try again");
-  expect(renderToStaticMarkup(<PluginRow plugin={plugin({ ports: [8123], unstable: true })} onToggle={() => {}} />)).toContain("Listens on port 8123.");
-  expect(renderToStaticMarkup(<PluginRow plugin={plugin({ outbound: { dispatched: 12, refused: 1 } })} onToggle={() => {}} />)).toContain("Connects outward since Household started: 12 requests sent, 1 refused.");
-  expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} />)).not.toContain("Connects outward");
+/** Claude Code as its manifest describes it: a harness whose words name variables, an image and paths. */
+const harness = plugin({
+  id: "claude-code", label: "Claude Code", source: "bundled", description: "The Claude Code harness: bots run Anthropic's agent in their VMs.",
+  grants: [{ grant: "harness", words: "runs bots on claude-code-tmux in VMs from image household-agent-claude-code-tmux; their keys go to: api.anthropic.com; it sets in them: CLAUDE_CODE_DISABLE_CRON, HOUSEHOLD_MODEL; it keeps in them: instructions in ~/work/CLAUDE.md" }],
+  grantNames: { harnesses: [{ name: "claude-code-tmux", image: "household-agent-claude-code-tmux", wire: ["api.anthropic.com", "mcp-proxy.anthropic.com"], accountConnectors: { setting: "claudeAiConnectors", hosts: ["mcp-proxy.anthropic.com"] }, envNames: ["CLAUDE_CODE_DISABLE_CRON", "HOUSEHOLD_MODEL"], files: ["instructions in ~/work/CLAUDE.md"] }] },
+  provides: ["harness claude-code-tmux"],
+});
+const signin = plugin({
+  id: "claude-signin", label: "Claude sign-in", source: "bundled", description: "Household's own Claude sign-ins.",
+  grants: [{ grant: "credential-source", words: "provides secret values for bots' requests to: api.anthropic.com; boots sign-in VMs of household-agent-claude-code-tmux that reach: claude.ai" }],
+  grantNames: { sourceHosts: ["api.anthropic.com"], utilities: [{ image: "household-agent-claude-code-tmux", hosts: ["claude.ai"] }] },
+});
+const messenger = plugin({ id: "telegram", label: "Telegram", source: "bundled", description: "Talk to your bots in Telegram.", grants: [{ grant: "messenger", words: "connects a messenger" }, { grant: "outbound", words: "connects from this computer to: api.telegram.org" }], grantNames: { outbound: ["api.telegram.org"] }, provides: ["kind telegram-private", "platform telegram"] });
+
+test("the card grid: each plugin a card with its mark, its name linking to its page, its description, where it comes from, its switch", () => {
+  const html = renderToStaticMarkup(<PluginGrid plugins={[harness, signin, plugin()]} onToggle={() => {}} />);
+  expect(html.match(/class="plugin-card"/g)).toHaveLength(3);
+  expect(html).toContain('<a href="/settings/plugins/claude-code" class="plugin-card-name ellipsis">Claude Code</a>');
+  expect(html).toContain('class="plugin-card-description clamp-two"');
+  expect(html).toContain("The Claude Code harness: bots run Anthropic&#x27;s agent in their VMs.");
+  expect(html).toContain('<span class="tag">Built in</span>');
+  expect(html).toContain('<span class="tag">Local</span>');
+  expect(html).toContain('aria-label="Search plugins"');
+  expect(html).toContain('<option value="harness">Harnesses</option>');
+  expect(html).toContain('<option value="sign-in">Sign-ins</option>');
+  expect(html).toContain('<option value="tools">Bot tools</option>');
+  expect(html).not.toContain('<option value="messenger">'); // only the kinds there are
+  expect(html.match(/role="switch" aria-checked="true"/g)).toHaveLength(3);
+  // No wall of technical words on a card: no variables, image or paths, no "It may".
+  for (const word of ["CLAUDE_CODE_DISABLE_CRON", "household-agent-claude-code-tmux", "~/work", "It may"]) expect(html).not.toContain(word);
+  // A plugin on and working says nothing more than its switch.
+  expect(html).not.toContain("plugin-status");
 });
 
-test("the section says a plugin runs as Household, and how to add one", () => {
+test("search filters by name or description, every word; the kind filter by what a plugin mainly is", () => {
+  const all = [harness, signin, messenger, plugin()];
+  expect(filterPlugins(all, "", "").map((each) => each.id)).toEqual(["claude-code", "claude-signin", "telegram", "notes"]);
+  expect(filterPlugins(all, "claude", "").map((each) => each.id)).toEqual(["claude-code", "claude-signin"]);
+  expect(filterPlugins(all, "  KEEPS ", "").map((each) => each.id)).toEqual(["notes"]); // the description, any case
+  expect(filterPlugins(all, "claude sign-ins", "").map((each) => each.id)).toEqual(["claude-signin"]);
+  expect(filterPlugins(all, "", "messenger").map((each) => each.id)).toEqual(["telegram"]);
+  expect(filterPlugins(all, "claude", "harness").map((each) => each.id)).toEqual(["claude-code"]);
+  expect(filterPlugins(all, "api.anthropic.com", "")).toEqual([]); // what it can do is not searched
+  expect(all.map(pluginKind)).toEqual(["harness", "sign-in", "messenger", "tools"]);
+  const html = renderToStaticMarkup(<PluginGrid plugins={all} onToggle={() => {}} query="claude" kind="sign-in" />);
+  expect(html.match(/class="plugin-card"/g)).toHaveLength(1);
+  expect(html).toContain("Claude sign-in");
+  expect(html).toContain('value="claude"');
+  expect(renderToStaticMarkup(<PluginGrid plugins={all} onToggle={() => {}} query="nothing like it" />)).toContain("No plugin matches.");
+});
+
+test("a card's status: a coloured dot and a word for degraded, failed, needs restart and turning off; the turning-off one says why", () => {
+  const card = (over: Partial<PluginView>) => renderToStaticMarkup(<PluginCard plugin={plugin(over)} onToggle={() => {}} />);
+  const degraded = card({ state: "degraded", reason: "python3 was not found" });
+  expect(degraded).toContain('<span class="dot busy"></span><span class="ellipsis">Degraded</span>');
+  expect(degraded).toContain('title="python3 was not found"');
+  const failed = card({ source: "bundled", state: "failed", reason: "Household stopped twice while starting it (during describe)", breaker: true });
+  expect(failed).toContain('<span class="dot danger"></span><span class="ellipsis">Failed</span>');
+  expect(failed).toContain('<span class="tag">Built in</span>');
+  expect(failed).toContain('aria-checked="true"'); // still on in household.yaml: the switch turns it off
+  expect(failed).toContain(">Try again</button>");
+  const off = card({ state: "failed", enabled: false, reason: "code missing" });
+  expect(off).toContain('aria-checked="false"');
+  expect(off).not.toContain("Try again");
+  expect(card({ state: "failed", reason: RESTART_WORDS })).toContain('<span class="dot wait"></span><span class="ellipsis">Needs restart</span>');
+  const turning = card({ state: "disabling", enabled: false, reason: "turning off: a sign-in renewal is finishing (42 s)", finishing: true });
+  expect(turning).toContain('<span class="dot busy"></span><span class="ellipsis">Turning off: a sign-in renewal is finishing (42 s)</span>');
+  expect(turning).toContain('aria-checked="false"');
+  expect(card({ state: "disabled", enabled: true, startsIn: 40 })).toContain(">Turning on in 40 s<");
+  expect(card({ state: "disabled", enabled: false })).not.toContain("plugin-status"); // simply off: its switch says so
+});
+
+test("a plugin's page says what it can do in plain lines; its variables, image and paths only under Technical details, folded", () => {
+  expect(capabilityLines(harness)).toEqual([
+    "Runs bots in VMs, as the claude-code-tmux harness",
+    "Can reach: api.anthropic.com",
+    "Can reach mcp-proxy.anthropic.com only for bots whose owner turns on the account's connectors (never a scout)",
+  ]);
+  expect(capabilityLines(signin)).toEqual(["Provides sign-in values for bots' requests to: api.anthropic.com", "Signs in from throwaway VMs that reach: claude.ai"]);
+  expect(capabilityLines(messenger)).toEqual(["Connects a messenger", "Can reach: api.telegram.org"]);
+  expect(capabilityLines(plugin())).toEqual(["Adds tools to bots"]);
+  // A plugin whose names the daemon did not give: its words, as a sentence.
+  expect(capabilityLines({ grants: [{ grant: "harness", words: "runs bots in VMs" }] })).toEqual(["Runs bots in VMs"]);
+  const html = renderToStaticMarkup(<PluginDetail plugin={harness} onToggle={() => {}} />);
+  expect(html).toContain(">What it can do</h2>");
+  expect(html).toContain("<li>Can reach: api.anthropic.com</li>");
+  expect(html).toContain(">Version 1.0.0<");
+  expect(html).toContain('<span class="id">claude-code</span>');
+  expect(html).toContain('<span class="tag">Built in</span>');
+  expect(html).toContain('aria-checked="true"');
+  // Folded: a closed <details>, the raw words inside it only.
+  const fold = html.slice(html.indexOf('<details class="fold">'));
+  expect(html).toContain('<details class="fold"><summary>');
+  expect(fold).toContain("Technical details");
+  expect(html).not.toContain("<details open");
+  for (const word of ["CLAUDE_CODE_DISABLE_CRON", "household-agent-claude-code-tmux", "~/work/CLAUDE.md", "claudeAiConnectors"]) {
+    expect(fold).toContain(word);
+    expect(html.indexOf(word)).toBeGreaterThan(html.indexOf('<details class="fold">'));
+  }
+  expect(fold).toContain("runs bots on claude-code-tmux in VMs from image"); // the words `house plugin ls` says, kept
+});
+
+test("a plugin's page shows its status and problems in full, its settings when it has some", () => {
+  const failed = renderToStaticMarkup(<PluginDetail plugin={plugin({ state: "failed", reason: "Household stopped twice while starting it (during describe)", breaker: true })} onToggle={() => {}} />);
+  expect(failed).toContain(">Failed</span>");
+  expect(failed).toContain('<p class="error">Household stopped twice while starting it (during describe)</p>');
+  expect(failed).toContain("Household stopped trying it after it failed repeatedly");
+  expect(failed).toContain(">Try again</button>");
+  const turning = renderToStaticMarkup(<PluginDetail plugin={plugin({ state: "disabling", enabled: false, reason: "turning off: a sign-in renewal is finishing (42 s)" })} onToggle={() => {}} />);
+  expect(turning).toContain(">Turning off</span>");
+  expect(turning).toContain("A sign-in renewal is finishing (42 s)");
+  expect(renderToStaticMarkup(<PluginDetail plugin={plugin({ ports: [8123], unstable: true })} onToggle={() => {}} />)).toContain("8123");
+  expect(renderToStaticMarkup(<PluginDetail plugin={plugin({ outbound: { dispatched: 12, refused: 1 } })} onToggle={() => {}} />)).toContain("Since Household started: 12 requests sent, 1 refused");
+  expect(renderToStaticMarkup(<PluginDetail plugin={plugin({ hasSettings: true })} onToggle={() => {}} notify={() => {}} />)).toContain(">Settings</h2>");
+  expect(renderToStaticMarkup(<PluginDetail plugin={plugin()} onToggle={() => {}} notify={() => {}} />)).not.toContain(">Settings</h2>");
+});
+
+test("the section says what plugins are, that a plugin runs as Household, and how to add one", () => {
   const html = renderToStaticMarkup(<PluginsSection notify={() => {}} />);
   expect(html).toContain("A plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself.");
+  expect(html).toContain("Turn one on or off, or open it for its settings and what it can do.");
   expect(html).toContain("<code>house plugin add &lt;folder&gt;</code>");
 });
 
-test("a plugin's row lists the deleted bots' data it still keeps, and offers deleting it without the archive", () => {
-  const pending = [
-    { id: 1, house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" },
-    { id: 2, house: "work", pet: "older", since: Date.UTC(2026, 11, 2) },
-  ];
-  const html = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "failed", reason: "could not finish a deleted bot's data", pending, pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
+test("toggling asks first, in today's words; confirmed, it turns the plugin, says what was done and reads the plugins again", async () => {
+  const calls: string[] = [];
+  const act = (done: PluginToggleView) => ({
+    toggle: async (id: string, on: boolean) => { calls.push(`toggle ${id} ${on}`); return done; },
+    notify: (text: string, warning?: boolean) => { calls.push(`notify ${text}${warning ? " (warning)" : ""}`); },
+    reload: async () => { calls.push("reload"); },
+  });
+  const on = toggleDialog(plugin({ enabled: false, state: "disabled" }), true, act({ plugin: plugin(), done: "turned on" }));
+  expect([on.title, on.body, on.confirmLabel, on.danger]).toEqual(["Turn Notes on?", "A plugin runs as Household itself: it may do what it lists here.", "Turn on", false]);
+  const again = toggleDialog(plugin({ state: "failed" }), true, act({ plugin: plugin({ state: "failed" }), done: "turned on, but it failed" }));
+  expect([again.title, again.body, again.confirmLabel]).toEqual(["Turn Notes on?", "Household tries it again. A plugin runs as Household itself.", "Try again"]);
+  await again.onConfirm();
+  expect(calls).toEqual(["toggle notes true", "notify Notes: turned on, but it failed (warning)", "reload"]);
+  calls.length = 0;
+  // Turning off a sign-in whose renewal is finishing: said, and the page reads it again, which shows it turning off.
+  const turning = plugin({ state: "disabling", enabled: false, reason: "turning off: a sign-in renewal is finishing (42 s)", finishing: true });
+  const off = toggleDialog(plugin(), false, act({ plugin: turning, done: "turning off: a sign-in renewal is finishing (42 s)", applying: true }));
+  expect([off.title, off.confirmLabel, off.danger]).toEqual(["Turn Notes off?", "Turn off", true]);
+  expect(off.body).toBe("Its code stops at once, but what it had under way finishes first (a sign-in renewal: up to 3 minutes). What it keeps (its data, its settings) stays, for when it is on again.");
+  await off.onConfirm();
+  expect(calls).toEqual(["toggle notes false", "notify Notes: turning off: a sign-in renewal is finishing (42 s) (still applying)", "reload"]);
+  expect(inTransit(turning)).toBe(true);
+  expect(inTransit(plugin({ state: "failed", finishing: true }))).toBe(true);
+  expect(inTransit(plugin())).toBe(false);
+});
+
+/** A window or document whose listeners a test calls. */
+function target(visibilityState = "visible") {
+  const listeners = new Map<string, () => void>();
+  return {
+    visibilityState,
+    listeners,
+    addEventListener: (type: string, listener: () => void) => { listeners.set(type, listener); },
+    removeEventListener: (type: string, listener: () => void) => { if (listeners.get(type) === listener) listeners.delete(type); },
+    fire: (type: string) => listeners.get(type)?.(),
+  };
+}
+
+test("the plugins stay current: read at once, every 10 s while visible, every 3 s while one turns off, and at once on focus or when shown again", async () => {
+  const clock = fakeClock();
+  const win = target(), doc = target();
+  let reads = 0, fast = false;
+  const following = followPlugins(async () => { reads++; }, () => fast, { clock, window: win, document: doc });
+  await flush();
+  expect(reads).toBe(1);
+  expect([...win.listeners.keys(), ...doc.listeners.keys()]).toEqual(["focus", "visibilitychange"]);
+  await clock.advance(PLUGINS_EVERY_MS - 1);
+  expect(reads).toBe(1);
+  await clock.advance(1);
+  expect(reads).toBe(2);
+  // Turned on from the CLI meanwhile: back to the window, read at once.
+  win.fire("focus");
+  await flush();
+  expect(reads).toBe(3);
+  // One turning off: read every 3 s once the read says so.
+  fast = true;
+  await following.now();
+  expect(reads).toBe(4);
+  await clock.advance(TURNING_OFF_REFRESH_MS);
+  expect(reads).toBe(5);
+  fast = false;
+  await clock.advance(TURNING_OFF_REFRESH_MS);
+  expect(reads).toBe(6);
+  await clock.advance(TURNING_OFF_REFRESH_MS);
+  expect(reads).toBe(6); // done: every 10 s again
+  // Hidden: nothing read; shown again: read at once.
+  doc.visibilityState = "hidden";
+  doc.fire("visibilitychange");
+  await clock.advance(5 * PLUGINS_EVERY_MS);
+  expect(reads).toBe(6);
+  doc.visibilityState = "visible";
+  doc.fire("visibilitychange");
+  await flush();
+  expect(reads).toBe(7);
+  following.stop();
+  expect(win.listeners.size + doc.listeners.size).toBe(0);
+  await clock.advance(5 * PLUGINS_EVERY_MS);
+  expect(reads).toBe(7);
+  expect(clock.pending()).toEqual([]);
+});
+
+test("one read at a time: a read asked for while one is under way follows it, once", async () => {
+  const clock = fakeClock();
+  let reads = 0, release = () => {};
+  const following = followPlugins(() => { reads++; return new Promise<void>((resolve) => { release = resolve; }); }, () => false, { clock, window: target(), document: target() });
+  await flush();
+  const first = following.now(), second = following.now();
+  expect(reads).toBe(1);
+  release();
+  await flush();
+  expect(reads).toBe(2);
+  release();
+  await Promise.all([first, second]);
+  expect(reads).toBe(2);
+  following.stop();
+});
+
+test("a plugin's page has its own path under Settings", () => {
+  expect(routeOf(pluginPath("claude-signin"))).toEqual({ page: "plugin", id: "claude-signin" });
+  expect(pluginPath("a b")).toBe("/settings/plugins/a%20b");
+  expect(routeOf("/settings")).toEqual({ page: "settings" });
+});
+
+const pending = [
+  { id: 1, house: "work", pet: "old", since: Date.UTC(2026, 11, 1), archive: "work/old-20261201T000000Z" },
+  { id: 2, house: "work", pet: "older", since: Date.UTC(2026, 11, 2) },
+];
+
+test("a plugin's page lists the deleted bots' data it still keeps, and offers deleting it without the archive", () => {
+  const html = renderToStaticMarkup(<PluginDetail plugin={plugin({ state: "failed", reason: "could not finish a deleted bot's data", pending, pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(html).toContain("It still keeps data of 2 deleted bots, archived and cleared when it is next on:");
   expect(html).toContain("work/old (since ");
   expect(html).toContain("to be archived, then cleared");
   expect(html).toContain("to be cleared (its files were deleted)");
   expect(html).toContain(">Delete without archive</button>");
   // Every one decided already: nothing more to offer.
-  const decided = renderToStaticMarkup(<PluginRow plugin={plugin({ pending: [{ ...pending[0]!, withoutArchive: { by: "admin", at: 1 } }], pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
+  const decided = renderToStaticMarkup(<PluginDetail plugin={plugin({ pending: [{ ...pending[0]!, withoutArchive: { by: "admin", at: 1 } }], pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(decided).toContain("to be deleted without its archive, as you chose");
   expect(decided).not.toContain("Delete without archive");
-  expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} onFinish={() => {}} />)).not.toContain("deleted bot");
+  expect(renderToStaticMarkup(<PluginDetail plugin={plugin()} onToggle={() => {}} onFinish={() => {}} />)).not.toContain("deleted bot");
   // Simply off, nothing failed: listed, no way out offered (nothing needs one).
-  const off = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "disabled", enabled: false, pending })} onToggle={() => {}} onFinish={() => {}} />);
+  const off = renderToStaticMarkup(<PluginDetail plugin={plugin({ state: "disabled", enabled: false, pending })} onToggle={() => {}} onFinish={() => {}} />);
   expect(off).toContain("archived and cleared when it is next on");
   expect(off).not.toContain("Delete without archive");
   // On and not working fully because finishing fails: said so, the way out offered.
-  const degraded = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "degraded", reason: "could not finish a deleted bot's data", pending, pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
+  const degraded = renderToStaticMarkup(<PluginDetail plugin={plugin({ state: "degraded", reason: "could not finish a deleted bot's data", pending, pendingFailing: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(degraded).toContain("archived and cleared at each reload until it works");
   expect(degraded).toContain(">Delete without archive</button>");
 });
 
 test("a plugin that gives no way to clear a bot's data: off, it offers to forget the deletions (its data staying); on, it says to turn it off", () => {
-  const pending = [{ id: 1, house: "work", pet: "old", since: Date.UTC(2026, 11, 1) }];
-  const off = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "failed", pending, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
+  const one = [pending[1]!];
+  const off = renderToStaticMarkup(<PluginDetail plugin={plugin({ state: "failed", pending: one, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(off).toContain(">Forget these deletions</button>");
   expect(off).toContain("forgetting these deletions leaves what it kept in its tables");
   expect(off).not.toContain("Delete without archive");
-  const on = renderToStaticMarkup(<PluginRow plugin={plugin({ state: "degraded", pending, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
+  const on = renderToStaticMarkup(<PluginDetail plugin={plugin({ state: "degraded", pending: one, pendingFailing: true, pendingUnclearable: true })} onToggle={() => {}} onFinish={() => {}} />);
   expect(on).toContain("turn it off to forget these deletions");
   expect(on).not.toContain("Forget these deletions</button>");
 });
@@ -89,11 +322,6 @@ const values = { greeting: "hi", tone: "calm", level: 2, verbose: false };
 /** What household.yaml has written: the level only; the others are their defaults. */
 const written = { level: 2 };
 const start = { written, draft: settingsDraft(fields, written) };
-
-test("a plugin with settings shows them on its row; one without does not", () => {
-  expect(renderToStaticMarkup(<PluginRow plugin={plugin({ hasSettings: true })} onToggle={() => {}} notify={() => {}} />)).toContain("Settings");
-  expect(renderToStaticMarkup(<PluginRow plugin={plugin()} onToggle={() => {}} notify={() => {}} />)).not.toContain("Settings");
-});
 
 test("the settings form is drawn from the schema: text, a choice, a whole number, a switch, each with its words; defaults as placeholders", () => {
   const html = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, written }} onSaved={() => {}} notify={() => {}} />);

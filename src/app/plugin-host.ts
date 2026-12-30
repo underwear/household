@@ -26,7 +26,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, NET_TIMEOUT_MAX_MS, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupBotProblem, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantWords, RESTART_WORDS, type GrantNames, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, NET_TIMEOUT_MAX_MS, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupBotProblem, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, SCRIPT_MAX_BYTES, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -302,7 +302,7 @@ export function shownCallback(what: string): string {
 /** What `describe` gives that answers with a promise, by its path: a field check's `accept` and `identify`. */
 const ASYNC_CHECK = /\.checks\.[^.]+\.(?:accept|identify)$/;
 
-export const RESTART_WORDS = "its code changed since Household loaded it: restart Household to load the new code";
+export { RESTART_WORDS };
 
 /** A plugin's failure as the owner or a bot is told it: its label and a ref to the log, never a stack or a path. */
 export class PluginFailure extends HouseholdError {
@@ -357,6 +357,8 @@ export interface PluginView {
   state: PluginState;
   reason?: string;
   grants: { grant: string; words: string }[];
+  /** What its grants name (hosts, harnesses, programs…), for the admin to say in its own words; absent without a manifest. */
+  grantNames?: GrantNames;
   /**
    * A local plugin using a part of a contract not frozen yet (a messenger's channel tools, `Channel.tools`): made for this
    * minor version only. Never a bundled one.
@@ -5817,11 +5819,12 @@ export class PluginHost {
     return this.sorted().map((entry) => {
       const manifest = entry.manifest;
       const pending = this.pending(entry.id);
+      const names = manifest ? grantNamesOf(manifest) : undefined;
       const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.connectors ?? []).map((kind) => `connector ${kind}`), ...(manifest.provides.harnesses ?? []).map((harness) => `harness ${harness.name}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
         source: entry.source, enabled: entry.wanted, ...this.shownState(entry), ...(entry.finishing ? { finishing: true as const } : {}),
-        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
+        grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, names ?? {}) })), ...(names ? { grantNames: names } : {}),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
         ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker && entry.blocked === undefined ? { breaker: true as const } : {}), provides,

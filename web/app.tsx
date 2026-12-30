@@ -3,7 +3,7 @@ import { ScoutDraftPage } from "./components/scout-drafts";
 import { CapabilityPage } from "./components/capabilities";
 import { TimezoneSettings } from "./components/timezone-settings";
 import { LoginServiceSection } from "./components/login-service";
-import { PluginsSection } from "./components/plugins";
+import { PluginPage, PluginsSection } from "./components/plugins";
 import { BackupPage } from "./components/backup";
 import { ApprovalsPage, useApprovalsWaiting } from "./components/approvals";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -146,6 +146,7 @@ export function App() {
             <PluginsSection notify={notify} />
           </Page>
         )}
+        {route.page === "plugin" && <PluginPage key={route.id} id={route.id} notify={notify} />}
         {route.page === "backup" && <BackupPage notify={notify} />}
         {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} pollBudget={budgetsSync.poll} />}
         {route.page === "capability" && house && <CapabilityPage key={`${house.name}/${route.capability}`} house={house} name={route.capability} reservedEnv={me.reservedEnv} refresh={refresh} notify={notify} />}

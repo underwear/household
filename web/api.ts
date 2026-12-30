@@ -54,7 +54,7 @@ import type { ApprovalsView, CardResendView, DecisionView } from "../src/app/app
 import type { PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { PluginView } from "../src/app/plugin-host";
 export type { ConnectorPendingView } from "../src/app/plugin-routes";
-export type { PluginSettingsView } from "../src/app/plugin-routes";
+export type { PluginSettingsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { ApprovalView, ApprovalsView, DecisionView };
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
 export type { FeatureView, HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };

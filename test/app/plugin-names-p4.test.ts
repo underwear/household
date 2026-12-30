@@ -173,6 +173,8 @@ describe("reserved connector kinds and credential sources, at add and at load (D
     host.discover();
     expect(view(host, "first").state).toBe("disabled");
     expect(view(host, "second")).toMatchObject({ state: "failed", reason: "the connector kind cal is plugin First's (installed, on or off)" });
+    // What its grants name comes with the words they are said in (the admin says it in its own words), additively.
+    expect(view(host, "keys")).toMatchObject({ grants: [{ grant: "credential-source", words: "provides secret values for bots' requests to: api.example.org" }], grantNames: { sourceHosts: ["api.example.org"] } });
     await expect(installs.preview(source(manifest("other", { grants: ["credential-source"], provides: { credentialSources: [{ id: "vault", hosts: ["api.example.org"] }] } })))).rejects.toThrow("refused: the credential source vault is plugin Keys's (installed, on or off)");
   });
 
