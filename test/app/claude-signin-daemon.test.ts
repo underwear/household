@@ -504,6 +504,7 @@ async function dueWithPausedExchange(f: HouseholdFixture, claude: Claude) {
   return { gate, dispatched: () => dispatched };
 }
 
+const pluginState = async (f: HouseholdFixture) => ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "claude-signin")?.state;
 const finishing = async (f: HouseholdFixture) => (((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; reason?: string }[] }).plugins.find((each) => each.id === "claude-signin")?.reason ?? "");
 
 test("round 4 H1: turned off while a dispatched renewal finishes, one failed candidate write is tried again (its lease still closing): the rotation is saved", async () => {
@@ -514,15 +515,23 @@ test("round 4 H1: turned off while a dispatched renewal finishes, one failed can
   const paused = await dueWithPausedExchange(f, claude);
   let fail = false;
   let failed = 0;
-  const daemon = await f.start({ signinSeam: (point) => { if (point === "candidate:prepare" && fail) { fail = false; failed++; throw new Error("injected once"); } } });
+  const points: string[] = [];
+  const daemon = await f.start({ signinSeam: (point) => { points.push(point); if (point === "candidate:prepare" && fail) { fail = false; failed++; throw new Error("injected once"); } } });
   try {
     await waitFor(() => paused.dispatched(), 15_000);
     void f.api("POST", "/api/plugins/claude-signin/disable", {});
     for (const until = Date.now() + 10_000; !(await finishing(f)).includes("a sign-in renewal is finishing"); await Bun.sleep(50)) if (Date.now() > until) throw new Error("never finishing");
     fail = true;
     paused.gate.resolve();
-    await waitFor(() => rotated !== undefined && readFileSync(storeFile(f, "sub", "credentials.json"), "utf8") === credentialsFile(rotated), 15_000);
+    // The renewal's end, not its canonical file: the promotion renames the candidate in first and removes its descriptor
+    // after, and the lease ends only once all of it (and the metadata's write) is done. The turning off finishes then.
+    for (const until = Date.now() + 15_000; (await pluginState(f)) === "disabling"; await Bun.sleep(50)) if (Date.now() > until) throw new Error("never turned off");
+    expect(f.lines.some((line) => line.includes("did not finish before"))).toBe(false);
+    expect(rotated).toBeDefined();
+    expect(readFileSync(storeFile(f, "sub", "credentials.json"), "utf8")).toBe(credentialsFile(rotated!));
     expect(failed).toBe(1);
+    // Its descriptor removed by the promotion itself (not left over for a later repair).
+    expect(points).toContain("promote:folder");
     expect(existsSync(storeFile(f, "sub", ".household-candidate/candidate.json"))).toBe(false);
     expect(claude.ran.filter((each) => each.command === EXCHANGE.join(" "))).toHaveLength(1);
   } finally { paused.gate.resolve(); await daemon.stop(); }
