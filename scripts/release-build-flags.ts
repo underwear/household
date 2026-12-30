@@ -93,6 +93,12 @@ export function copyPluginSkills(plugins: string, share: string): string[] {
 export const releaseImageNames = (): string[] => harnessImages(knownAgents().values(), bundledPlugins(), bundledManifest).map((each) => each.image);
 
 /**
+ * The scout images a release's scout lock must hold: every harness's standard scout image (`household-scout-<harness>`,
+ * one per image of `releaseImageNames`). `images.yml` builds and locks exactly these (`SCOUT_IMAGES`).
+ */
+export const releaseScoutImageNames = (): string[] => releaseImageNames().map((image) => image.replace(/^household-agent-/, "household-scout-"));
+
+/**
  * What is wrong with a release archive's member list (`tar tzf`), or nothing: everything under one `<name>/` folder,
  * and its `bin/` holding exactly `house` (P6.4b: Household ships no Codex, nor any other program beside it).
  */

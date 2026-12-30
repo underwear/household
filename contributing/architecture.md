@@ -459,6 +459,22 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   writes into every attestation as its source), and the tag must name it. The lock records that commit, and
   `build-release.ts` refuses a lock of another. GHCR keeps untagged manifests, and installed releases pull them by digest: never put a
   cleanup policy on these packages.
+- **Standard scout images.** One per harness, `household-scout-<harness>`, built from `src/scout-image/` (one Dockerfile
+  for every harness, `tools.sh`, Playwright's `package.json` and lockfile) `FROM` that release's harness image: General's
+  tools (Node.js and yt-dlp by checksum, Playwright and its Chromium by lockfile, ffmpeg, git, jq, Python and pip from
+  Debian) plus ripgrep and unzip; nothing about Docker, which stays the parent's. `images.yml` builds each arch after its
+  parent's merge (`scout-build`, `scout-merge`), on the parent it verified (`image-lock.ts parent`, passed as
+  `AGENT_IMAGE` and nothing else: the `scout-image` repo rule), smoke-tests the pushed digest before attesting it
+  (`scripts/scout-image.ts smoke`: `household-scout-tools --check` offline as the agent, the harness's files, version
+  and config the parent's, the parent's layers first), and adopts existing tags as it adopts harness images, plus the
+  recorded parent (`org.household.parent`) and layers. Their digests, parents and build times go in a lock of their
+  own, `release-scout-images.json` (`core/scout-image-lock.ts`, `scoutLock: 1`), so `release-images.json` keeps its
+  format and an older Household never reads the new file; `build-release.ts` embeds it over the placeholder
+  `app/release-scout-images.json` only when it goes with the image lock (`scoutLockProblem`), and the release publishes
+  it in `SHA256SUMS`. `house images` lists them read-only (`app/scout-images.ts`: compiled, the embedded lock; a clean
+  release-tag checkout, the published one; another checkout, built here); nothing runs on them yet. To bump a tool,
+  change its version and checksum (or `npm install --package-lock-only` in `playwright/`) and keep `tools.sh`'s list
+  and `test/scripts/scout-image.test.ts` in step.
 - **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
   a new VM (`recreate`); *launch* (environment: prompt, model, effort, mode, placeholders, token) changing means the
   same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. A running
@@ -2131,7 +2147,7 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 
 | To add | Implement | Register |
 |---|---|---|
-| A harness | a bundled plugin in `src/plugins/<id>/` with the grant `harness`: its manifest's `provides.harnesses` (wire, image, `reservedEnv`, `envNames`, `files`, `placeholders`), `describe` (the declaration) and `activate` (the driver), its guest files in `image/` (local harness plugins wait for step 8) | `bundledPlugins()` in `app/plugins.ts`; release image in `.github/workflows/images.yml` (its `context`; CI pins its digests in the release's image lock) |
+| A harness | a bundled plugin in `src/plugins/<id>/` with the grant `harness`: its manifest's `provides.harnesses` (wire, image, `reservedEnv`, `envNames`, `files`, `placeholders`), `describe` (the declaration) and `activate` (the driver), its guest files in `image/` (local harness plugins wait for step 8) | `bundledPlugins()` in `app/plugins.ts`; release image in `.github/workflows/images.yml` (its `context`; CI pins its digests in the release's image lock), and its standard scout image (`IMAGES`, `SCOUT_IMAGES` and the scout matrices' `harness-files` and `harness-version`) |
 | A sign-in (a key-target credential source) | a bundled plugin in `src/plugins/<id>/` providing the source with sign-in VMs (`utility`, a harness's locked image), its flow and keeper on core's store (`ctx.signins`) | its shipped facts in `LEGACY_GRANTS` (`app/plugins.ts`); the harness that accepts it declares a `SourceUse` |
 | A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; its `MessengerContribution` in `openChannels` (`app/channels.ts`); `app/channel-fields.ts` |
 | A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | a `ToolProvider` in `toolProviders` in `app/daemon.ts` (its `feature` if a workspace feature switches it) |

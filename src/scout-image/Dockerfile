@@ -1,0 +1,60 @@
+# household-image:scout (guest files only: the release binary never holds them, test/scripts/release-build.test.ts)
+# The standard scout image of one harness (scouts v2, decision P2): that harness's release image, the parent, plus
+# General's tools (a browser, media and developer tools) and ripgrep and unzip, so a scout installs nothing when it
+# starts. No Docker service and no Docker disk are added (P3): the Docker binaries are the parent's, untouched.
+#
+# AGENT_IMAGE is the parent, `<registry>/household-agent-<harness>@<manifest digest>`, with no default: a build
+# without it fails. images.yml passes only the digest it verified (attested at this commit, the arch's entry of the
+# index its merge made), and the lock checks the child's recorded parent and layers against the locked harness image.
+# The download stage's base is pinned by digest, as the harness images'.
+ARG AGENT_IMAGE
+ARG BASE_IMAGE=debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+
+FROM ${BASE_IMAGE} AS downloads
+# Node.js from nodejs.org, each arch's archive checked against its sha256 (https://nodejs.org/dist/v<version>/SHASUMS256.txt).
+ARG NODE_VERSION=22.24.0
+ARG NODE_SHA256_ARM64=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85
+ARG NODE_SHA256_X64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
+# yt-dlp's release zipapp (one file for every arch, run by python3), checked against its sha256 (the release's SHA2-256SUMS).
+ARG YTDLP_VERSION=2026.12.12
+ARG YTDLP_SHA256=64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+RUN case "$(dpkg --print-architecture)" in \
+      arm64) platform=linux-arm64 checksum=$NODE_SHA256_ARM64 ;; \
+      amd64) platform=linux-x64 checksum=$NODE_SHA256_X64 ;; \
+      *) echo "no Node.js build for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /node.tar.gz "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-$platform.tar.gz" \
+ && echo "$checksum  /node.tar.gz" | sha256sum -c - \
+ && mkdir -p /opt/household/node \
+ && tar -xzf /node.tar.gz -C /opt/household/node --strip-components=1 --no-same-owner \
+ && test "$(/opt/household/node/bin/node --version)" = "v$NODE_VERSION"
+RUN curl -fsSL -o /yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/$YTDLP_VERSION/yt-dlp" \
+ && echo "$YTDLP_SHA256  /yt-dlp" | sha256sum -c - \
+ && chmod 755 /yt-dlp
+
+FROM ${AGENT_IMAGE}
+ARG AGENT_IMAGE
+# What it was built on, read by the lock (scripts/image-lock.ts): the parent the release's image lock pins.
+LABEL org.household.parent="${AGENT_IMAGE}"
+USER root
+COPY --from=downloads /opt/household/node /opt/household/node
+COPY --from=downloads /yt-dlp /usr/local/bin/yt-dlp
+# Playwright and its Chromium at the versions and checksums of playwright/package-lock.json (bump with `npm install
+# --package-lock-only` there), the browsers where AGENT_TOOL_ENV says (core/install-env.ts), readable by the agent.
+COPY playwright/package.json playwright/package-lock.json /opt/household/scout-tools/
+COPY --chmod=755 tools.sh /usr/local/bin/household-scout-tools
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/household/playwright
+RUN for tool in node npm npx corepack; do ln -sf "/opt/household/node/bin/$tool" "/usr/local/bin/$tool"; done \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg git jq python3 python3-pip ripgrep unzip \
+ && npm ci --prefix /opt/household/scout-tools --omit=dev --no-audit --no-fund \
+ && ln -sf /opt/household/scout-tools/node_modules/.bin/playwright /usr/local/bin/playwright \
+ && playwright install --with-deps chromium \
+ && chmod -R a+rX /opt/household/playwright /opt/household/scout-tools \
+ && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/* \
+ && household-scout-tools --record /etc/household/scout-image.json
+# The parent's user and home: its entrypoint, kept as it was, is the harness's.
+USER agent
+WORKDIR /home/agent

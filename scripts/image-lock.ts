@@ -20,11 +20,24 @@
 //     digests); refuses any other index. The merge job records that index (`<image>-index`).
 //   lock <registry> <tag> <commit> <out> --digests <dir> [--released <file>] <image>...
 //     Writes the lock (src/core/image-lock.ts), every image adopted as `check` adopts it.
+// The standard scout images (household-scout-<harness>, src/scout-image, built FROM their harness's image):
+//   parent <registry> <tag> <commit> <image> <arch> --digests <dir>
+//     `ref=<registry>/<image>@<manifest>`: harness image <image>'s <arch> as this run merged it (or check adopted it),
+//     its tag's index holding it in that slot, attested at <commit> and labelled with it: the only parent a scout leg
+//     is built on (its AGENT_IMAGE).
+//   leg … --parent <ref>
+//     a scout leg: a kept per-arch tag must also record that parent (`org.household.parent`).
+//   scout-check <registry> <tag> <commit> --digests <dir> [--released <file>] [--released-scouts <file>] <image>...
+//     `scouts-published=true` when every scout image's tag exists and is adopted (as `check`, plus its parent: each arch
+//     recording the harness image adopted at its tag and built on its layers), `false` when some do not exist yet.
+//   scout-lock <registry> <tag> <commit> <out> --lock <release-images.json> --digests <dir> [--released-scouts <file>] <image>...
+//     Writes the scout lock (src/core/scout-image-lock.ts), every scout image adopted on the harness image <lock> pins.
 // Each answer is also written to $GITHUB_OUTPUT.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { DIGEST, formatImageLock, IMAGE_ARCHES, parseImageLock, type ImageArch, type ImageLock } from "../src/core/image-lock";
+import { formatScoutImageLock, isPlaceholderScoutLock, parseScoutImageLock, SCOUT_IMAGE_NAME, SCOUT_LOCK_VERSION, scoutLockProblem, scoutParentName, type ScoutImageLock } from "../src/core/scout-image-lock";
 
 type Answer = { ok: boolean; stdout: string; stderr: string };
 export type ImageTools = (args: string[]) => Promise<Answer>;
@@ -35,6 +48,8 @@ export type Attest = (ref: string, commit?: string) => Promise<Answer>;
 export const SOURCE_REPO = "underwear/household";
 export const SIGNER_WORKFLOW = `${SOURCE_REPO}/.github/workflows/images.yml`;
 export const REVISION_LABEL = "org.opencontainers.image.revision";
+/** The label a scout image records its parent in (`src/scout-image/Dockerfile`): `<registry>/<harness image>@<manifest>`. */
+export const PARENT_LABEL = "org.household.parent";
 
 const spawned = async (command: string[]): Promise<Answer> => {
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
@@ -55,7 +70,11 @@ const index = z.object({
 });
 const plainManifest = z.object({ mediaType: z.string(), digest });
 const manifest = z.object({ config: z.object({ digest }) });
-const imageConfig = z.object({ os: z.string(), architecture: z.string(), config: z.object({ Labels: z.record(z.string(), z.string()).nullish() }).nullish() });
+const imageConfig = z.object({
+  os: z.string(), architecture: z.string(), created: z.string().nullish(),
+  config: z.object({ Labels: z.record(z.string(), z.string()).nullish() }).nullish(),
+  rootfs: z.object({ diff_ids: z.array(digest).nullish() }).nullish(),
+});
 const verified = z.array(z.object({
   verificationResult: z.object({
     signature: z.object({ certificate: z.object({ sourceRepositoryDigest: z.string(), buildSignerURI: z.string(), runnerEnvironment: z.string() }) }),
@@ -102,7 +121,8 @@ export async function readIndex(tools: ImageTools, ref: string): Promise<IndexDi
  * manifest, unlike the index's unattested `platform` fields) must say `linux` and that arch: a manifest of another arch
  * listed in this slot is refused.
  */
-async function readArch(tools: ImageTools, repository: string, manifestDigest: string, arch: ImageArch): Promise<{ config: string; revision?: string }> {
+interface ArchRead { config: string; revision?: string; labels: Record<string, string>; created?: string; layers: string[] }
+async function readArch(tools: ImageTools, repository: string, manifestDigest: string, arch: ImageArch): Promise<ArchRead> {
   const ref = `${repository}@${manifestDigest}`;
   const raw = await tools([ref, "--raw"]);
   if (!raw.ok) throw new Error(`${ref}: could not be inspected`);
@@ -111,8 +131,9 @@ async function readArch(tools: ImageTools, repository: string, manifestDigest: s
   if (!image.ok) throw new Error(`${ref}: its config could not be read`);
   const read = parse(imageConfig, image.stdout, `${ref} config`);
   if (read.os !== "linux" || read.architecture !== arch) throw new Error(`${ref} is listed as linux/${arch}, but its config says ${read.os}/${read.architecture}`);
-  const revision = read.config?.Labels?.[REVISION_LABEL];
-  return { config, ...(revision ? { revision } : {}) };
+  const labels = read.config?.Labels ?? {};
+  const revision = labels[REVISION_LABEL];
+  return { config, ...(revision ? { revision } : {}), labels, ...(read.created ? { created: read.created } : {}), layers: read.rootfs?.diff_ids ?? [] };
 }
 
 /**
@@ -208,7 +229,7 @@ export async function published(tools: ImageTools, attest: Attest, { images, ...
  * pushed over, which is safe since nothing ever adopts an unattested digest. Throws for a tag other than this run's own
  * digest, and for one attested by images.yml at another commit (another release's).
  */
-export async function legDone(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string }): Promise<string | undefined> {
+export async function legDone(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests, parent }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string; parent?: string }): Promise<string | undefined> {
   const ref = `${registry}/${image}:${tag}-${arch}`;
   const text = await inspect(tools, ref);
   if (text === undefined) return undefined;
@@ -222,8 +243,10 @@ export async function legDone(tools: ImageTools, attest: Attest, { registry, tag
     if (other) throw new Error(`${ref} exists already, attested at commit ${other}, not ${commit}: another release's images are never pushed over`);
     return undefined;
   }
-  const { revision } = await readArch(tools, repository, pushed, arch);
+  const { revision, labels } = await readArch(tools, repository, pushed, arch);
   if (revision !== commit) throw new Error(`${ref} exists already, labelled with ${revision ?? "no commit"}, not ${commit}`);
+  // A scout leg is kept only when built on the parent this run verified.
+  if (parent !== undefined && labels[PARENT_LABEL] !== parent) throw new Error(`${ref} exists already, built on ${labels[PARENT_LABEL] ?? "no recorded parent"}, not ${parent}`);
   return pushed;
 }
 
@@ -258,6 +281,125 @@ export async function lockFor(tools: ImageTools, attest: Attest, { images, ...ad
 }
 
 /**
+ * `parent`: harness image `image`'s `arch` at `<registry>/<image>:<tag>`, the parent a scout leg is built on: the arch's
+ * entry of the tag's index, which must be this run's leg and merged index where it has them, attested by images.yml at
+ * `commit` and labelled with it (the harness's adoption, for one arch). Throws for anything else, a missing tag included.
+ */
+export async function parentOf(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string }): Promise<{ ref: string; manifest: string }> {
+  const repository = `${registry}/${image}`;
+  const found = await readIndex(tools, `${repository}:${tag}`);
+  if (!found) throw new Error(`${repository}:${tag}: not found, so no scout image can be built on it`);
+  const leg = legDigest(digests, image, arch), index = legDigest(digests, image, "index");
+  if (leg && leg !== found[arch]) throw new Error(`${repository}:${tag} ${arch} is ${found[arch]}, not the ${leg} this run pushed`);
+  if (index && index !== found.index) throw new Error(`${repository}:${tag}'s index is ${found.index}, not the ${index} this run merged`);
+  await attested(attest, repository, found[arch], commit);
+  const { revision } = await readArch(tools, repository, found[arch], arch);
+  if (revision !== commit) throw new Error(`${repository}:${tag} ${arch} is labelled with ${revision ?? "no commit"}, not ${commit}`);
+  return { ref: `${repository}@${found[arch]}`, manifest: found[arch] };
+}
+
+/** A scout image's platforms as its lock holds them. */
+type ScoutPlatforms = ScoutImageLock["images"][string]["platforms"];
+
+/**
+ * An existing scout image tag's index, adopted as this release's: as `adopt` adopts a harness image (attested at
+ * `commit`, labelled with it, agreeing with this run's digests and the release's scout lock), and each arch built on
+ * `parents[arch]`, its harness image's manifest as adopted or locked: recorded as its parent (`org.household.parent`)
+ * and its layers starting with that parent's layers. `builtAt` is its config's `created`, in UTC.
+ */
+async function adoptScout(tools: ImageTools, attest: Attest, image: string, found: IndexDigests, parents: Record<ImageArch, string>, { registry, tag, commit, digests, releasedScouts }: Omit<Adoption, "released"> & { releasedScouts?: ScoutImageLock }): Promise<ScoutPlatforms> {
+  const repository = `${registry}/${image}`;
+  const parent = scoutParentName(image);
+  const refuse = (why: string) => new Error(`${repository}:${tag} exists already, ${why}: a release's images are never taken over or pushed again`);
+  for (const arch of IMAGE_ARCHES) {
+    const leg = legDigest(digests, image, arch);
+    if (leg && leg !== found[arch]) throw refuse(`its ${arch} is ${found[arch]}, not the ${leg} this run pushed`);
+  }
+  const index = legDigest(digests, image, "index");
+  if (index && index !== found.index) throw refuse(`its index is ${found.index}, not the ${index} this run merged`);
+  const locked = releasedScouts?.images[image];
+  if (releasedScouts && (locked?.index !== found.index || IMAGE_ARCHES.some((arch) => locked.platforms[arch].manifest !== found[arch]))) throw refuse("not the image its release locked");
+  const platforms = {} as ScoutPlatforms;
+  for (const arch of IMAGE_ARCHES) {
+    await attested(attest, repository, found[arch], commit);
+    const read = await readArch(tools, repository, found[arch], arch);
+    if (read.revision !== commit) throw new Error(`${repository}:${tag} ${arch} is labelled with ${read.revision ?? "no commit"}, not ${commit}`);
+    const parentRef = `${registry}/${parent}@${parents[arch]}`;
+    if (read.labels[PARENT_LABEL] !== parentRef) throw new Error(`${repository}:${tag} ${arch} records ${read.labels[PARENT_LABEL] ?? "no parent"}, not ${parentRef}`);
+    const base = await readArch(tools, `${registry}/${parent}`, parents[arch], arch);
+    if (base.layers.length === 0 || read.layers.length <= base.layers.length || base.layers.some((layer, at) => read.layers[at] !== layer)) throw new Error(`${repository}:${tag} ${arch} is not built on the layers of ${parentRef}`);
+    const created = read.created ? new Date(read.created) : undefined;
+    if (!created || Number.isNaN(created.getTime())) throw new Error(`${repository}:${tag} ${arch} says no time it was built`);
+    if (locked && locked.platforms[arch].config !== read.config) throw new Error(`${repository}:${tag} ${arch} has config ${read.config}, its release locked ${locked.platforms[arch].config}`);
+    platforms[arch] = { manifest: found[arch], config: read.config, parentManifest: parents[arch], builtAt: created.toISOString() };
+  }
+  return platforms;
+}
+
+/**
+ * `scout-check`: true when every scout image's tag exists and is adopted (`adoptScout`, on its harness image as adopted
+ * at its tag), false when some do not exist yet; throws for one not adopted, and for one whose harness image's tag is
+ * missing or not adopted.
+ */
+export async function scoutsPublished(tools: ImageTools, attest: Attest, { images, releasedScouts, ...adoption }: Adoption & { images: readonly string[]; releasedScouts?: ScoutImageLock }): Promise<boolean> {
+  let all = true;
+  for (const image of images) {
+    if (!SCOUT_IMAGE_NAME.test(image)) throw new Error(`${image}: not a scout image's name`);
+    const found = await readIndex(tools, `${adoption.registry}/${image}:${adoption.tag}`);
+    if (!found) { all = false; continue; }
+    const parent = scoutParentName(image);
+    const parentFound = await readIndex(tools, `${adoption.registry}/${parent}:${adoption.tag}`);
+    if (!parentFound) throw new Error(`${adoption.registry}/${image}:${adoption.tag} exists already, but its harness image ${parent}:${adoption.tag} does not`);
+    const parents = await adopt(tools, attest, parent, parentFound, adoption);
+    await adoptScout(tools, attest, image, found, { amd64: parents.amd64.manifest, arm64: parents.arm64.manifest }, { ...adoption, ...(releasedScouts ? { releasedScouts } : {}) });
+  }
+  return all;
+}
+
+/** `scout-lock`: the release's scout lock, every scout image adopted on the harness image `harnessLock` (this run's lock) pins. */
+export async function scoutLockFor(tools: ImageTools, attest: Attest, { images, harnessLock, releasedScouts, ...adoption }: Omit<Adoption, "released"> & { images: readonly string[]; harnessLock: ImageLock; releasedScouts?: ScoutImageLock }): Promise<ScoutImageLock> {
+  const version = /^v(\d+\.\d+\.\d+)$/.exec(adoption.tag)?.[1];
+  if (!version) throw new Error(`${adoption.tag}: not a release tag (vX.Y.Z)`);
+  if (images.length === 0) throw new Error("no scout images named");
+  if (harnessLock.version !== version || harnessLock.registry !== adoption.registry || harnessLock.revision !== adoption.commit) throw new Error("the image lock is not this run's: its version, registry or commit differ");
+  const locked: ScoutImageLock["images"] = {};
+  for (const image of images) {
+    if (!SCOUT_IMAGE_NAME.test(image)) throw new Error(`${image}: not a scout image's name`);
+    const parent = scoutParentName(image);
+    const pinned = Object.hasOwn(harnessLock.images, parent) ? harnessLock.images[parent] : undefined;
+    if (!pinned) throw new Error(`${image}: its harness image ${parent} is not in the image lock`);
+    const found = await readIndex(tools, `${adoption.registry}/${image}:${adoption.tag}`);
+    if (!found) throw new Error(`${adoption.registry}/${image}:${adoption.tag}: not found`);
+    locked[image] = { parent, index: found.index, platforms: await adoptScout(tools, attest, image, found, { amd64: pinned.platforms.amd64.manifest, arm64: pinned.platforms.arm64.manifest }, { ...adoption, ...(releasedScouts ? { releasedScouts } : {}) }) };
+  }
+  return parseScoutImageLock({ scoutLock: SCOUT_LOCK_VERSION, version, registry: adoption.registry, revision: adoption.commit, images: locked });
+}
+
+/**
+ * A scout lock a release may embed beside `harnessLock` (the image lock it embeds): not the placeholder, of release
+ * `version`, from `registry`, built from `revision`, locking exactly `images` (every harness's standard scout image),
+ * each built on the harness image `harnessLock` pins (`scoutLockProblem`). What `scripts/build-release.ts` refuses to
+ * build without.
+ */
+export function releaseScoutLock(text: string, { version, registry, revision, images, harnessLock }: { version: string; registry: string; revision: string; images: readonly string[]; harnessLock: ImageLock }): ScoutImageLock {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { throw new Error("the scout image lock is not JSON"); }
+  const lock = parseScoutImageLock(value);
+  if (isPlaceholderScoutLock(lock)) throw new Error("the scout image lock is the placeholder: a release embeds the one its images job wrote");
+  if (lock.version !== version) throw new Error(`the scout image lock is of ${lock.version}, not ${version}`);
+  if (lock.registry !== registry) throw new Error(`the scout image lock names registry ${lock.registry}, not ${registry}`);
+  if (lock.revision !== revision) throw new Error(`the scout image lock's images were built from ${lock.revision}, not ${revision} (being built)`);
+  const have = Object.keys(lock.images).sort().join(", "), want = [...images].sort().join(", ");
+  if (have !== want) throw new Error(`the scout image lock has ${have}; the release's harnesses need ${want}`);
+  const problem = scoutLockProblem(lock, harnessLock);
+  if (problem) throw new Error(`the scout image lock does not go with the image lock: ${problem}`);
+  return lock;
+}
+
+/** Every digest of scout lock `lock` (index, manifests, configs, parents' manifests): each must be in the compiled binary. */
+export const scoutLockDigests = (lock: ScoutImageLock): string[] => Object.values(lock.images).flatMap((image) => [image.index, ...IMAGE_ARCHES.flatMap((arch) => [image.platforms[arch].manifest, image.platforms[arch].config, image.platforms[arch].parentManifest])]);
+
+/**
  * A lock a release may embed: not the placeholder, of release `version`, from `registry`, built from `revision` (the
  * commit being built), locking exactly `images` (every bundled harness's). What `scripts/build-release.ts` refuses to
  * build without.
@@ -278,10 +420,10 @@ export function releaseLock(text: string, { version, registry, revision, images 
 /** Every digest of `lock` (index, manifests, configs): each must be in the compiled binary. */
 export const lockDigests = (lock: ImageLock): string[] => Object.values(lock.images).flatMap((image) => [image.index, ...IMAGE_ARCHES.flatMap((arch) => [image.platforms[arch].manifest, image.platforms[arch].config])]);
 
-/** The digests of `lock` that `binary` does not hold: none when the release embeds it. */
-export function missingFromBinary(binary: Uint8Array, lock: ImageLock): string[] {
+/** The digests of `lock` (or the given digests) that `binary` does not hold: none when the release embeds it. */
+export function missingFromBinary(binary: Uint8Array, lock: ImageLock | readonly string[]): string[] {
   const text = Buffer.from(binary.buffer, binary.byteOffset, binary.byteLength);
-  return lockDigests(lock).filter((each) => !text.includes(each));
+  return (Array.isArray(lock) ? lock : lockDigests(lock as ImageLock)).filter((each) => !text.includes(each));
 }
 
 /**
@@ -289,12 +431,35 @@ export function missingFromBinary(binary: Uint8Array, lock: ImageLock): string[]
  * run, the placeholder put back whatever happened, then every digest checked to be in `binary`.
  */
 export async function compileWithLock({ file, lock, compile, binary }: { file: string; lock: ImageLock; compile: () => void | Promise<void>; binary: string }): Promise<void> {
-  const placeholder = readFileSync(file, "utf8");
-  writeFileSync(file, formatImageLock(lock));
-  try { await compile(); } finally { writeFileSync(file, placeholder); }
-  const missing = missingFromBinary(readFileSync(binary), lock);
-  if (missing.length) throw new Error(`${binary} does not embed the image lock (${missing.length} digests missing)`);
+  await compileWithLocks({ locks: [{ file, text: formatImageLock(lock), digests: lockDigests(lock), what: "the image lock" }], compile, binary });
 }
+
+/** A lock file to embed: the placeholder file it is written over, its text, its digests and what it is called in errors. */
+export interface EmbeddedLock { file: string; text: string; digests: readonly string[]; what: string }
+
+/**
+ * Compiles with every lock of `locks` embedded (the image lock and the scout lock): each written over its placeholder,
+ * `compile` run, every placeholder put back whatever happened, then each lock's digests checked to be in `binary`.
+ */
+export async function compileWithLocks({ locks, compile, binary }: { locks: readonly EmbeddedLock[]; compile: () => void | Promise<void>; binary: string }): Promise<void> {
+  const placeholders = locks.map((lock) => readFileSync(lock.file, "utf8"));
+  try {
+    for (const lock of locks) writeFileSync(lock.file, lock.text);
+    await compile();
+  } finally {
+    for (const [at, lock] of locks.entries()) writeFileSync(lock.file, placeholders[at]!);
+  }
+  const bytes = readFileSync(binary);
+  for (const lock of locks) {
+    const missing = missingFromBinary(bytes, lock.digests);
+    if (missing.length) throw new Error(`${binary} does not embed ${lock.what} (${missing.length} digests missing)`);
+  }
+}
+
+/** A scout lock to embed over the placeholder at `file`. */
+export const embeddedScoutLock = (file: string, lock: ScoutImageLock): EmbeddedLock => ({ file, text: formatScoutImageLock(lock), digests: scoutLockDigests(lock), what: "the scout image lock" });
+/** An image lock to embed over the placeholder at `file`. */
+export const embeddedImageLock = (file: string, lock: ImageLock): EmbeddedLock => ({ file, text: formatImageLock(lock), digests: lockDigests(lock), what: "the image lock" });
 
 if (import.meta.main) {
   const fail = (text: string): never => { console.error(`::error::${text}`); process.exit(1); };
@@ -307,15 +472,17 @@ if (import.meta.main) {
   const options: Record<string, string> = {};
   const argv = process.argv.slice(2);
   for (let at = 0; at < argv.length; at++) {
-    if (argv[at] === "--digests" || argv[at] === "--released") options[argv[at]!.slice(2)] = argv[++at] ?? "";
+    if (["--digests", "--released", "--released-scouts", "--lock", "--parent"].includes(argv[at]!)) options[argv[at]!.slice(2)] = argv[++at] ?? "";
     else positional.push(argv[at]!);
   }
   const [command, registry, tag, ...rest] = positional;
   const commit = (value: string | undefined) => (value && /^[0-9a-f]{40}$/.test(value) ? value : fail("the commit is not a commit sha"));
   try {
-    if (!registry || !tag || !/^v\d+\.\d+\.\d+$/.test(tag)) fail("usage: bun scripts/image-lock.ts check|leg|merged|lock <registry> <tag vX.Y.Z> …");
+    if (!registry || !tag || !/^v\d+\.\d+\.\d+$/.test(tag)) fail("usage: bun scripts/image-lock.ts check|leg|merged|lock|parent|scout-check|scout-lock <registry> <tag vX.Y.Z> …");
     if (options.digests === undefined) fail("--digests <dir> is required");
     const released = options.released ? parseImageLock(JSON.parse(readFileSync(options.released, "utf8"))) : undefined;
+    const releasedScouts = options["released-scouts"] ? parseScoutImageLock(JSON.parse(readFileSync(options["released-scouts"], "utf8"))) : undefined;
+    const arch = (value: string | undefined) => IMAGE_ARCHES.find((each) => each === value) ?? fail("the arch is not amd64 or arm64");
     const adoption = { registry: registry!, tag: tag!, digests: options.digests!, ...(released ? { released } : {}) };
     if (command === "check") {
       const [at, ...images] = rest;
@@ -324,7 +491,8 @@ if (import.meta.main) {
       const [at, image, arch] = rest;
       const oci = IMAGE_ARCHES.find((each) => each === arch);
       if (!image || !oci) fail("leg: <commit> <image> <amd64|arm64>");
-      const done = await legDone(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), image: image!, arch: oci! });
+      if (options.parent !== undefined && !/^[a-z0-9.\/:-]+@sha256:[0-9a-f]{64}$/.test(options.parent)) fail("--parent is not an image by digest");
+      const done = await legDone(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), image: image!, arch: oci!, ...(options.parent !== undefined ? { parent: options.parent } : {}) });
       say("skip", done !== undefined);
       if (done) say("digest", done);
     } else if (command === "merged") {
@@ -339,6 +507,22 @@ if (import.meta.main) {
       const lock = await lockFor(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), images });
       writeFileSync(out!, formatImageLock(lock));
       console.log(formatImageLock(lock));
+    } else if (command === "parent") {
+      const [at, image, of] = rest;
+      if (!image) fail("parent: <commit> <image> <amd64|arm64>");
+      say("ref", (await parentOf(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), image: image!, arch: arch(of) })).ref);
+    } else if (command === "scout-check") {
+      const [at, ...images] = rest;
+      say("scouts-published", await scoutsPublished(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), images, ...(releasedScouts ? { releasedScouts } : {}) }));
+    } else if (command === "scout-lock") {
+      const [at, out, ...images] = rest;
+      if (!out) fail("scout-lock: no output file");
+      if (!options.lock) fail("scout-lock: --lock <release-images.json> is required");
+      const harnessLock = parseImageLock(JSON.parse(readFileSync(options.lock!, "utf8")));
+      const { released: _released, ...scoutAdoption } = adoption;
+      const lock = await scoutLockFor(dockerImageTools, ghAttest, { ...scoutAdoption, commit: commit(at), images, harnessLock, ...(releasedScouts ? { releasedScouts } : {}) });
+      writeFileSync(out!, formatScoutImageLock(lock));
+      console.log(formatScoutImageLock(lock));
     } else fail(`unknown command ${command}`);
   } catch (error) { fail((error as Error).message); }
 }

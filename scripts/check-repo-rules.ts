@@ -73,6 +73,15 @@
 //     `FROM ${NAME}` of a global ARG, declared once before the first FROM, whose default has one) and a download piped
 //     into a shell (`curl … | sh`);
 //   - in .github/workflows/images.yml, a build argument for such an ARG (it would replace the pinned default).
+// - scout-image counts, for the standard scout image's folder (src/scout-image: guest files, built FROM a harness's
+//   image in images.yml):
+//   - any import from src/ or web/ that resolves into it;
+//   - a link anywhere in it, or the folder itself one;
+//   - in its Dockerfile, a `FROM` not pinned as plugin-image has it, but for `FROM ${AGENT_IMAGE}` of a global ARG
+//     declared once with no default (a build without it fails); its last `FROM` not that one (the image is its
+//     harness's image plus tools); and in any of its files, a download piped into a shell;
+//   - in .github/workflows/images.yml, any AGENT_IMAGE build argument but exactly the parent its scout leg verified
+//     (`AGENT_IMAGE=${{ steps.parent.outputs.ref }}`).
 //
 // These rules catch honest mistakes; they are not a security boundary against code written to evade them.
 // - vendor-names counts what branches on a vendor, case-insensitive and inside longer words: identifiers
@@ -117,6 +126,7 @@ export const RULES = {
   "plugin-api-types-only": "src/plugin-api holds only types (`export type`, interfaces, `import type` from src/core and packages): plugins import nothing from it at run time, so a local plugin needs none of Household's files. Put a value plugins need into PluginLib, handed over in ctx (AGENTS.md, Layers).",
   "plugin-ids": "Core code names no plugin: a plugin's id, the channel kinds, platforms, features and context tag it provides, and its `<id>_` tool names belong in the plugin and src/app/plugins.ts. Ask the registry or the plugin's contribution for what differs (AGENTS.md, Layers; contract P3).",
   "plugin-image": "A harness plugin's image folder (`image.context`) is guest code: the daemon imports from it only the files its manifest shares (`image.shared`, by their exact path), shared files import only each other (no node: module), guest-only files only their folder, and every FROM is pinned by digest with no download piped into a shell (p6-design.md §3.3; AGENTS.md, Layers).",
+  "scout-image": "The standard scout image's folder (src/scout-image) is guest code built FROM a harness's image: nothing in src/ or web/ imports it, it holds no link, its Dockerfile pins every FROM by digest but its last, `FROM ${AGENT_IMAGE}` of a global ARG with no default, which images.yml passes only as the parent its scout leg verified (`AGENT_IMAGE=${{ steps.parent.outputs.ref }}`), and no download is piped into a shell (scouts v2, P1.0; AGENTS.md, Layers).",
   "home-paths": "Bots' home folders are named only in src/app/homes.ts. Write into a bot's home only through a HomeAccess handle bound to its incarnation (it hands out the HomeVolume the stores take); homeVolume/homesRoot are for the files listed in HOME_NAME_ALLOWED, each with its reason (AGENTS.md, Layers).",
 } as const;
 export type RuleId = keyof typeof RULES;
@@ -410,6 +420,7 @@ function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line:
       continue;
     }
     const repo = to.repo;
+    if (under(repo, SCOUT_IMAGE_CONTEXT)) hit("scout-image", site.line, `${detail}: guest files of the scout image`);
     if (under(file, "src/core") && !under(repo, "src/core")) hit("core-imports", site.line, detail);
     if (under(file, "src/infra") && ABOVE_INFRA.some((d) => under(repo, d))) hit("infra-no-app", site.line, detail);
     if (ownAdapter && !under(repo, "src/core") && !under(repo, ownAdapter)) hit("adapter-imports", site.line, detail);
@@ -509,24 +520,75 @@ export function pinnedArgs(src: string): Set<string> {
   return pinned;
 }
 
-/** plugin-image's Dockerfile rules: every `FROM` pinned by digest (a stage of its own, `scratch`, and a pinned global ARG aside), no download piped into a shell. */
-export function dockerfileHits(file: string, src: string): Hit[] {
+/** A download piped into a shell (`curl … | sh`). */
+const PIPED_DOWNLOAD = /\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/;
+
+/**
+ * plugin-image's Dockerfile rules: every `FROM` pinned by digest (a stage of its own, `scratch`, and a pinned global ARG
+ * aside), no download piped into a shell. With `parent` (scout-image's, counted under that rule): `FROM ${<parent>}` of
+ * a global ARG declared once with no default is the parent, and the last `FROM` must be it.
+ */
+export function dockerfileHits(file: string, src: string, parent?: string): Hit[] {
   const hits: Hit[] = [];
+  const rule: RuleId = parent === undefined ? "plugin-image" : "scout-image";
   const stages = new Set<string>(["scratch"]);
   const args = pinnedArgs(src);
+  const parentArg = parent !== undefined && unsetArgs(src).has(parent) ? parent : undefined;
+  let last: { line: number; text: string; parent: boolean } | undefined;
   for (const { line, text } of dockerInstructions(src)) {
     const from = /^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?/i.exec(text);
     if (from) {
       const image = from[1]!;
       const arg = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/.exec(image);
-      const viaArg = arg ? args.has(arg[1] ?? arg[2]!) : false;
-      if (!stages.has(image.toLowerCase()) && !viaArg && !/@sha256:[0-9a-f]{64}$/.test(image)) hit("FROM without a digest", line, text);
+      const name = arg ? arg[1] ?? arg[2]! : undefined;
+      const viaArg = name !== undefined && args.has(name);
+      const isParent = name !== undefined && name === parentArg;
+      if (!stages.has(image.toLowerCase()) && !viaArg && !isParent && !/@sha256:[0-9a-f]{64}$/.test(image)) hit("FROM without a digest", line, text);
       if (from[2]) stages.add(from[2].toLowerCase());
+      last = { line, text, parent: isParent };
     }
-    if (/\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/.test(text)) hit("a download piped into a shell", line, text);
+    if (PIPED_DOWNLOAD.test(text)) hit("a download piped into a shell", line, text);
+  }
+  if (parent !== undefined && !last?.parent) hit(`its last FROM is not \${${parent}}, a global ARG declared once with no default`, last?.line ?? 1, last?.text ?? "");
+  return hits;
+  function hit(detail: string, line: number, text: string) { hits.push({ rule, file, line, detail: `${detail}: ${text.trim().slice(0, 70)}` }); }
+}
+
+/** The global ARGs of a Dockerfile (before its first `FROM`) declared once among them, with no default. */
+export function unsetArgs(src: string): Set<string> {
+  const declared = new Map<string, number>();
+  const unset = new Set<string>();
+  for (const { text } of dockerInstructions(src)) {
+    if (/^\s*FROM\s/i.test(text)) break;
+    const arg = /^\s*ARG\s+(.*)$/i.exec(text);
+    if (!arg) continue;
+    for (const word of arg[1]!.trim().split(/\s+/)) {
+      const named = /^([A-Za-z_][A-Za-z0-9_]*)(=.*)?$/.exec(word);
+      if (!named) continue;
+      declared.set(named[1]!, (declared.get(named[1]!) ?? 0) + 1);
+      if (named[2] === undefined) unset.add(named[1]!);
+    }
+  }
+  for (const name of [...unset]) if (declared.get(name) !== 1) unset.delete(name);
+  return unset;
+}
+
+/** The standard scout image's folder (scout-image): guest files, built FROM a harness's image. */
+export const SCOUT_IMAGE_CONTEXT = "src/scout-image";
+/** The scout image's parent ARG, and the one way images.yml may pass it: the parent its scout leg verified. */
+export const SCOUT_PARENT_ARG = "AGENT_IMAGE";
+export const SCOUT_PARENT_BUILD_ARG = "AGENT_IMAGE=${{ steps.parent.outputs.ref }}";
+
+/** scout-image's workflow rule: every line of images.yml that sets or passes AGENT_IMAGE does so as `SCOUT_PARENT_BUILD_ARG`. */
+export function scoutWorkflowHits(file: string, src: string): Hit[] {
+  const hits: Hit[] = [];
+  for (const [index, line] of src.split("\n").entries()) {
+    if (!new RegExp(`\\b${SCOUT_PARENT_ARG}\\b`).test(line)) continue;
+    const trimmed = line.trim();
+    const sets = new RegExp(`\\b${SCOUT_PARENT_ARG}\\s*[=:]|--build-arg\\s+${SCOUT_PARENT_ARG}\\b`).test(line);
+    if (sets && trimmed !== `build-args: ${SCOUT_PARENT_BUILD_ARG}`) hits.push({ rule: "scout-image", file, line: index + 1, detail: `${SCOUT_PARENT_ARG} set to anything but the verified parent: ${trimmed.slice(0, 70)}` });
   }
   return hits;
-  function hit(detail: string, line: number, text: string) { hits.push({ rule: "plugin-image", file, line, detail: `${detail}: ${text.trim().slice(0, 70)}` }); }
 }
 
 /** The workflow that builds the bundled harnesses' images in CI. */
@@ -1022,9 +1084,41 @@ export function collectHits(root: string): Hit[] {
     };
     walk(image.context);
   }
+  // The standard scout image's folder (scout-image): no link, its Dockerfile's FROMs, no download piped into a shell.
+  hits.push(...scoutFolderHits(root, pinned));
   // A pinned ARG stays pinned only while CI's build passes nothing for it.
-  if (existsSync(join(root, IMAGES_WORKFLOW))) hits.push(...workflowBuildArgHits(IMAGES_WORKFLOW, readFileSync(join(root, IMAGES_WORKFLOW), "utf8"), pinned));
+  if (existsSync(join(root, IMAGES_WORKFLOW))) {
+    const workflow = readFileSync(join(root, IMAGES_WORKFLOW), "utf8");
+    hits.push(...workflowBuildArgHits(IMAGES_WORKFLOW, workflow, pinned), ...scoutWorkflowHits(IMAGES_WORKFLOW, workflow));
+  }
   if (errors.length) throw new Error(errors.join("\n"));
+  return hits;
+}
+
+/** scout-image's folder rules (`SCOUT_IMAGE_CONTEXT` in `root`), adding its Dockerfiles' pinned ARGs to `pinned`. */
+function scoutFolderHits(root: string, pinned: Set<string>): Hit[] {
+  const hits: Hit[] = [];
+  const context = SCOUT_IMAGE_CONTEXT;
+  const stat = lstatSync(join(root, context), { throwIfNoEntry: false });
+  if (!stat) return hits;
+  if (stat.isSymbolicLink()) return [{ rule: "scout-image", file: context, line: 1, detail: "the scout image folder is a link" }];
+  const walk = (rel: string) => {
+    for (const entry of readdirSync(join(root, rel), { withFileTypes: true })) {
+      const path = `${rel}/${entry.name}`;
+      if (entry.isSymbolicLink()) hits.push({ rule: "scout-image", file: path, line: 1, detail: "a link in the scout image folder" });
+      else if (entry.isDirectory()) walk(path);
+      else if (rel === context && /^Dockerfile/.test(entry.name)) {
+        const src = readFileSync(join(root, path), "utf8");
+        hits.push(...dockerfileHits(path, src, SCOUT_PARENT_ARG));
+        for (const name of pinnedArgs(src)) pinned.add(name);
+      } else if (!/\.json$/.test(entry.name)) {
+        for (const [index, text] of readFileSync(join(root, path), "utf8").split("\n").entries()) {
+          if (PIPED_DOWNLOAD.test(text)) hits.push({ rule: "scout-image", file: path, line: index + 1, detail: `a download piped into a shell: ${text.trim().slice(0, 70)}` });
+        }
+      }
+    }
+  };
+  walk(context);
   return hits;
 }
 

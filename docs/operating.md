@@ -42,6 +42,8 @@ What this protects against: an image replaced in the registry after the release,
 
 `house update` downloads and checks the new release's images before it switches to it, so the restart doesn't wait for a download. The first update into a release that pins its images comes from an older `house`, which doesn't do this yet: that once, the images download when Household starts. Once an image has been downloaded, Household keeps it and starts bots without the network. If a pinned image isn't there yet and can't be downloaded (you're offline, the registry is down), the bots on that harness don't start, and Household's log and `house doctor` say why. Each restart or `house reload` tries the download again. `house images` shows each harness's image and whether it is downloaded and verified, a harness plugin's too whether it is on or off, and `house images pull` downloads them now.
 
+Scouts have a standard image of their own for each harness: the harness's image with a browser, Node.js, Python, ffmpeg, yt-dlp, git and the usual command-line tools already in it, so a scout installs nothing when it starts. It is pinned and checked the same way, and it is a separate download of several hundred megabytes on top of its harness's image, once per release. `house images` lists it under the harness images.
+
 Running Household from a source checkout is different. A checkout of a release tag, with the images' sources unchanged, pulls them by the digests published with that release, as an installed release does (and builds them from the checkout if it can't). Any other checkout builds them itself, and `house doctor` says so.
 
 ## Change settings from the command line

@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { copyPluginSkills, RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
 import { bundledGuestRoot } from "../../src/app/plugins";
-import { missingFromBinary } from "../../scripts/image-lock";
+import { missingFromBinary, scoutLockDigests } from "../../scripts/image-lock";
+import { formatScoutImageLock, parseScoutImageLock, scoutLockProblem } from "../../src/core/scout-image-lock";
 import { formatImageLock, parseImageLock } from "../../src/core/image-lock";
 import { tempDir } from "../helpers";
 import { statSync, symlinkSync } from "node:fs";
@@ -37,6 +38,14 @@ test("the release compiles house in production mode with no development builds o
   expect(inputs(join(out, "meta.json")).filter((path) => path.startsWith("src/plugins/codex/image/")).sort()).toEqual(["src/plugins/codex/image/models.ts", "src/plugins/codex/image/modes.ts"]);
   expect(readFileSync(join(REPO, "src/plugins/codex/image/Dockerfile"), "utf8")).toStartWith("# household-image:codex ");
   expect(binary.includes("household-image:codex")).toBe(false);
+  // The scout lock ships in it, beside the image lock (src/app/scout-images.ts imports it: what build-release writes the
+  // release's over); the scout image's folder (guest files: its Dockerfile's sentinel) does not.
+  expect(inputs(join(out, "meta.json"))).toContain("src/app/release-images.json");
+  expect(inputs(join(out, "meta.json"))).toContain("src/app/release-scout-images.json");
+  expect(inputs(join(out, "meta.json"))).toContain("src/app/scout-images.ts");
+  expect(inputs(join(out, "meta.json")).filter((path) => path.startsWith("src/scout-image/"))).toEqual([]);
+  expect(readFileSync(join(REPO, "src/scout-image/Dockerfile"), "utf8")).toStartWith("# household-image:scout ");
+  expect(binary.includes("household-image:scout")).toBe(false);
   // The step-6 gate's release row (p6-design.md §9): the four bundled plugins of step 6 are compiled in, the two sign-ins'
   // with their keepers and flows (their renewals run in VMs of the harnesses' locked images: no image of their own).
   for (const id of ["claude-code", "claude-signin", "codex", "codex-chatgpt"]) expect(inputs(join(out, "meta.json"))).toContain(`src/plugins/${id}/daemon.ts`);
@@ -71,6 +80,26 @@ test("a lock imported as JSON is in the compiled binary, every digest of it, and
   const run = Bun.spawnSync([binary], { cwd: out, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
   expect({ code: run.exitCode, stdout: run.stdout.toString() }).toEqual({ code: 0, stdout: formatImageLock(lock) });
 }, 60_000);
+
+test("a scout lock imported as JSON is in the compiled binary, every digest of it, and reads back whole; it goes with the image lock beside it", () => {
+  const out = tempDir();
+  const binary = join(out, "scout-lock-probe");
+  const argv = releaseBuildArgv({ target: "bun", googleSecret: "", outfile: binary, entry: "test/fixtures/image-lock/scout-entry.ts" });
+  expect(Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+  const lock = parseScoutImageLock(JSON.parse(readFileSync(join(REPO, "test/fixtures/image-lock/release-scout-images.json"), "utf8")));
+  expect(scoutLockProblem(lock, parseImageLock(JSON.parse(readFileSync(join(REPO, "test/fixtures/image-lock/release-images.json"), "utf8"))))).toBeUndefined();
+  expect(missingFromBinary(readFileSync(binary), scoutLockDigests(lock))).toEqual([]);
+  expect(missingFromBinary(readFileSync(binary), [`sha256:${"9".repeat(64)}`])).toEqual([`sha256:${"9".repeat(64)}`]);
+  const run = Bun.spawnSync([binary], { cwd: out, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+  expect({ code: run.exitCode, stdout: run.stdout.toString() }).toEqual({ code: 0, stdout: formatScoutImageLock(lock) });
+}, 60_000);
+
+test("build-release embeds the scout lock it is given beside the image lock, checked against it, and the release requires both", () => {
+  const script = readFileSync(join(REPO, "scripts/build-release.ts"), "utf8");
+  expect(script).toContain("releaseScoutLock(readFileSync(process.argv[6], \"utf8\"), { version: pkg.version, registry: IMAGE_REGISTRY, revision: head, images: releaseScoutImageNames(), harnessLock: imageLock })");
+  expect(script).toContain('embeddedScoutLock(join(root, "src", "app", "release-scout-images.json"), scoutLock)');
+  expect(script).toContain('process.argv[5] !== "--scout-image-lock"');
+});
 
 /** A plugin folder made for the release-build test: its manifest and `files`. */
 function pluginFolder(id: string, files: Record<string, string>): string {
