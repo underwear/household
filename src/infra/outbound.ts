@@ -1,3 +1,5 @@
+import { checkServerIdentity, type PeerCertificate } from "node:tls";
+
 /*
  * The connection under a plugin's `ctx.net` (p4-design.md §2.2 step 4): one HTTP exchange or one WebSocket to an address
  * the rules screened, never to a name. The URL holds the address, so nothing resolves the name again (no rebinding
@@ -5,7 +7,31 @@
  * (Bun's `fetch` honours `HTTP(S)_PROXY` unless told `proxy: false`), no connection kept for another request
  * (`keepalive: false`), no redirect followed underneath (the rules re-check every hop). The MITM's pattern for upstream
  * calls (infra/mitm-server.ts). This is the seam tests replace (`DaemonDeps.outbound.dialer`), below every rule.
+ *
+ * No connection kept: Bun's `fetch` pools kept connections process-wide, by the address, the port, the name TLS checked
+ * and its TLS options (measured on Bun 1.4.4: two names on one address get a connection each), never by plugin, and
+ * Household can neither see nor empty that pool. So a kept connection would outlive its plugin's generation (a disable,
+ * a reload) and serve another plugin's request; nothing here relies on a key Bun does not document. What a fresh
+ * connection costs (a reset while it opens) is met by one retry instead (`DialFailure.unsent`, app/plugin-net.ts).
  */
+
+/**
+ * A request the dialer could not complete (no answer came). `unsent`: provably no byte of it was written, so it cannot
+ * have taken effect. Its connection was refused, or, over TLS, it failed before the server's certificate was checked:
+ * Bun checks the certificate within the handshake (`checkServerIdentity`, which it calls on every connection: it resumes
+ * no session) and writes the request only once the handshake is done. Anything else (a reset after the certificate, a
+ * close mid-answer) may have reached the server. `code`: the transport's own (ECONNRESET…), when it gave one. Its message
+ * never holds the URL.
+ */
+export class DialFailure extends Error {
+  constructor(readonly code: string | undefined, readonly unsent: boolean) {
+    super(`the connection failed${code ? ` (${code})` : ""}${unsent ? " before the request was sent" : ""}`);
+    this.name = "DialFailure";
+  }
+}
+
+/** Whether a dial's failure provably sent nothing (`DialFailure.unsent`): any other error may have reached the server. */
+export const unsentDial = (error: unknown): boolean => error instanceof DialFailure && error.unsent;
 
 /** Where one connection goes: the screened address and port, the name TLS is checked against, and the `host` header. */
 export interface PinnedTarget {
@@ -32,6 +58,7 @@ export interface DialRequest {
 
 /** What opens connections for `ctx.net`: one HTTP exchange, or one WebSocket, each on a connection of its own. */
 export interface OutboundDialer {
+  /** The response, or a failure: a `DialFailure` saying whether nothing was sent, or the signal's reason once it aborted. */
   fetch(target: PinnedTarget, request: DialRequest): Promise<Response>;
   socket(target: PinnedTarget, path: string, protocols: readonly string[]): WebSocket;
 }
@@ -48,20 +75,34 @@ const urlHost = (address: string) => (address.includes(":") ? `[${address}]` : a
 export function pinnedDialer(options: { ca?: string } = {}): OutboundDialer {
   const tls = (target: PinnedTarget) => (target.scheme === "https" ? { tls: { serverName: target.serverName, ...(options.ca ? { ca: options.ca } : {}) } } : {});
   return {
-    fetch(target, request) {
+    async fetch(target, request) {
       const headers = new Headers(request.headers);
       headers.set("host", target.authority);
-      return fetch(`${target.scheme}://${urlHost(target.address)}:${target.port}${request.path}`, {
-        method: request.method,
-        headers,
-        body: request.body,
-        ...(request.body instanceof ReadableStream ? { duplex: "half" as const } : {}),
-        redirect: "manual",
-        keepalive: false,
-        proxy: false,
-        signal: request.signal,
-        ...tls(target),
-      });
+      // Whether the handshake got as far as the certificate: until then, nothing of the request can have been written.
+      // The check itself is the standard one, against the name (Bun's own when none is given; the chain is Bun's still).
+      let certified = false;
+      const checked = target.scheme === "https" ? { tls: {
+        serverName: target.serverName, ...(options.ca ? { ca: options.ca } : {}),
+        checkServerIdentity: (_host: string, cert: PeerCertificate) => { certified = true; return checkServerIdentity(target.serverName, cert); },
+      } } : {};
+      try {
+        return await fetch(`${target.scheme}://${urlHost(target.address)}:${target.port}${request.path}`, {
+          method: request.method,
+          headers,
+          body: request.body,
+          ...(request.body instanceof ReadableStream ? { duplex: "half" as const } : {}),
+          redirect: "manual",
+          keepalive: false,
+          proxy: false,
+          signal: request.signal,
+          ...checked,
+        });
+      } catch (error) {
+        if (request.signal.aborted) throw error;
+        const code = (error as { code?: unknown } | null)?.code;
+        const known = typeof code === "string" ? code : undefined;
+        throw new DialFailure(known, known === "ECONNREFUSED" || (target.scheme === "https" && !certified));
+      }
     },
     socket(target, path, protocols) {
       // Bun's WebSocket takes the address in the URL, the name in `tls.serverName` and the `host` header (checked by

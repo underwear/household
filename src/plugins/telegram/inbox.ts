@@ -82,8 +82,9 @@ export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib" 
       // Awaited to its end, a cancelled one too (review M1): a read is over only once its transport has let it go, so the
       // bot's lock never passes on while a request of this inbox may still reach Telegram (as Household's own reader
       // awaited it). A request Household parks (one after the plugin's drain: never dispatched) settles within its park.
-      // No redirect is followed (Household gives a 3xx back): taken as a request that failed, as it always was.
-      const response = await runtime.fetch(url.href, { method: "GET", signal: bounded, timeoutMs: 20000, maxBytes: 4_000_000 });
+      // No redirect is followed (Household gives a 3xx back): taken as a request that failed, as it always was. Each of
+      // its methods only reads (getUpdates' offset confirms nothing new when sent again): `ctx.net` may send it twice.
+      const response = await runtime.fetch(url.href, { method: "GET", signal: bounded, timeoutMs: 20000, maxBytes: 4_000_000, idempotent: true });
       if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); throw new SourceError(TRANSPORT_FAILED); }
       if (!response.ok) {
         await response.body?.cancel();

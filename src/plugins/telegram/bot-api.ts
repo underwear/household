@@ -24,10 +24,12 @@ export interface TelegramError extends Error {
   readonly elapsedMs?: number;
 }
 
-/** How a call that got no answer failed: `ctx.net`'s words for it, if any, and how long it ran. */
+/** How a call that got no answer failed: `ctx.net`'s words for it, if any, how long it ran, and whether it went nowhere. */
 export interface NoAnswer {
   reason?: string;
   elapsedMs: number;
+  /** `ctx.net` says nothing of it reached Telegram (its error's `unsent`): refused, not resolved, or not connected. */
+  unsent?: boolean;
 }
 
 /**
@@ -38,10 +40,10 @@ export function telegramError(lib: PluginLib, method: string, code: number, desc
   const clean = lib.sanitizeDescription(description);
   const reason = noAnswer?.reason ? lib.sanitizeDescription(noAnswer.reason, 200) : undefined;
   const detail = noAnswer ? ` (${[reason, `after ${(Math.max(0, noAnswer.elapsedMs) / 1000).toFixed(1)} s`].filter(Boolean).join(", ")})` : "";
-  // How Household reads a failed post (`postFailure`, core/channel.ts). It may still have gone when no answer came in
-  // time, when Telegram answered 200 with an answer that can't be read, or with its own trouble (5xx); else nothing
-  // reached it (unreachable), or it refused.
-  const postFailure = code === 0 ? (description === "no answer in time" ? "uncertain" : "unreachable") : code === 200 || code >= 500 ? "uncertain" : "refused";
+  // How Household reads a failed post (`postFailure`, core/channel.ts). Nothing reached Telegram only when `ctx.net`
+  // says so (`unsent`); a connection that failed otherwise (a reset after the request may have gone out), no answer in
+  // time, an answer 200 that can't be read or Telegram's own trouble (5xx) may still have posted it; else it refused.
+  const postFailure = code === 0 ? (noAnswer?.unsent === true ? "unreachable" : "uncertain") : code === 200 || code >= 500 ? "uncertain" : "refused";
   return Object.assign(lib.userError(`Telegram ${method} failed${code ? ` (${code})` : ""}: ${clean}${detail}`), {
     telegram: true as const, method, code, description: clean, postFailure,
     ...(retryAfter === undefined ? {} : { retryAfter }),
@@ -105,7 +107,9 @@ export const noAnswerClass = (error: unknown, aborted: boolean): string =>
  */
 export function noAnswerError(lib: PluginLib, method: string, words: string, error: unknown, started: number, aborted: boolean, redact: (text: string) => string): TelegramError {
   const reason = aborted ? undefined : netReason(lib, error);
-  return telegramError(lib, method, 0, words, undefined, { ...(reason === undefined ? {} : { reason: redact(reason) }), elapsedMs: Date.now() - started });
+  // Read as data, an own property of `ctx.net`'s error (errors cross Household's wrapping as they are).
+  const unsent = !aborted && !!error && typeof error === "object" && Object.hasOwn(error, "unsent") && (error as { unsent?: unknown }).unsent === true;
+  return telegramError(lib, method, 0, words, undefined, { ...(reason === undefined ? {} : { reason: redact(reason) }), elapsedMs: Date.now() - started, ...(unsent ? { unsent } : {}) });
 }
 
 /** Whether `error` is a TelegramError (by what it carries: errors cross Household's wrapping as they are). */
@@ -125,6 +129,13 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): 
     promise.then((value) => { signal.removeEventListener("abort", stop); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", stop); reject(error); });
   });
 }
+
+/**
+ * The Bot API's methods that only read (getMe, getFile, getChat…, and getUpdates, whose offset a second call confirms
+ * again, nothing more): sent twice, they do no harm, so `ctx.net` tries one again when its connection fails before any
+ * answer (`idempotent`). Any other method (a post, an edit, a delete) is tried again only when nothing of it was sent.
+ */
+const READS = /^get[A-Z]/;
 
 /** A success's envelope; a failure's is read field by field (`failure`). */
 interface Answer<T> {
@@ -174,6 +185,7 @@ export class BotApi {
         ...(params instanceof FormData ? {} : { headers: { "content-type": "application/json" } }),
         body: params instanceof FormData ? params : JSON.stringify(params),
         timeoutMs,
+        idempotent: READS.test(method),
         ...(signal ? { signal } : {}),
       })), signal);
     } catch (error) {
@@ -225,7 +237,7 @@ export class BotApi {
     let response: Response;
     try {
       // The host caps the body well above `max`, so a larger file is refused here, by its size, not by the host.
-      response = await untilAborted(this.tracked(this.runtime.fetch(`${BOT_API}/file/bot${this.token}/${encodeURI(path)}`, { signal, timeoutMs: 120_000, maxBytes: max + 1024 * 1024 })), signal);
+      response = await untilAborted(this.tracked(this.runtime.fetch(`${BOT_API}/file/bot${this.token}/${encodeURI(path)}`, { signal, timeoutMs: 120_000, maxBytes: max + 1024 * 1024, idempotent: true })), signal);
     } catch (error) {
       throw failed(error);
     }

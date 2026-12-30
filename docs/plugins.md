@@ -250,7 +250,10 @@ only harmless headers go along (what it accepts and the type of what it sends, p
 credentials (`Authorization`, cookies, or a key header the plugin declares), and never a header the plugin forgot to
 think about. A plugin's error names only the host it tried, never the
 rest of the address, where some services carry a token. Answers are bounded too: a body larger than the plugin allows
-(16 MiB unless it says otherwise) or an oversized message on a live connection is cut off.
+(16 MiB unless it says otherwise) or an oversized message on a live connection is cut off. A request whose connection
+fails while it opens, before any of it was sent, is tried again once, at once; so is one the plugin says is safe to send
+twice (a read, such as a messenger's poll for new messages) whose connection breaks before any answer. A brief network
+hiccup then doesn't show as a failure, and nothing that may already have reached the service is sent again.
 
 When you replace a local plugin with a new version, `house plugin add` says which hosts are new ("new hosts: …") next
 to any new grants, so a version that starts sending your data somewhere else doesn't slip through. While a plugin runs,

@@ -1,10 +1,10 @@
 import { HouseholdError } from "../core/errors";
 import { crossOriginHeaders, dropBodyHeaders, isRedirectStatus, outboundCovers, outboundTarget, redirectedMethod, type OutboundEntry, type OutboundOrigin, type OutboundRefusal, type OutboundTarget } from "../core/outbound";
 import {
-  NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_CLOSE_WAIT_MS, NET_FOLLOW_MAX, NET_MESSAGE_BYTES, NET_PING_MAX_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_BYTES, NET_QUEUE_MESSAGES, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS,
+  NET_BODY_BYTES, NET_BODY_MAX_BYTES, NET_CLOSE_WAIT_MS, NET_FOLLOW_MAX, NET_MESSAGE_BYTES, NET_PING_MAX_BYTES, NET_MESSAGE_MAX_BYTES, NET_QUEUE_BYTES, NET_QUEUE_MESSAGES, NET_RETRY_JITTER_MS, NET_TIMEOUT_MAX_MS, NET_TIMEOUT_MS,
   type PluginFetchInit, type PluginSocket, type PluginSocketOptions,
 } from "../core/plugin";
-import type { DialRequest, OutboundDialer, PinnedTarget } from "../infra/outbound";
+import { unsentDial, type DialRequest, type OutboundDialer, type PinnedTarget } from "../infra/outbound";
 import { screenHost, type Resolve } from "../infra/public-resolve";
 
 /*
@@ -14,6 +14,11 @@ import { screenHost, type Resolve } from "../infra/public-resolve";
  * network grants' screening, with no local-network exception), and the connection made to the screened address
  * (infra/outbound.ts). Errors name the host, never the path or the query, which may carry a token. Everything open
  * (a response's body, a socket) closes when the activation's generation ends; nothing starts after.
+ *
+ * A connection that fails before any byte of the request was written (the dialer says so: `DialFailure.unsent`) is
+ * dialed again once, after a moment's jitter, within the exchange's time: that request cannot have taken effect. So is
+ * one of a request its plugin calls idempotent that failed before any answer came, whatever the phase. Never a stream
+ * body, never twice. Quiet: the plugin sees the outcome of the retry, and a failure that went nowhere says `unsent`.
  *
  * The test seam is the resolver and the dialer (`OutboundIO`), below every rule here. `HOUSEHOLD_OUTBOUND_ORIGINS`
  * (`origins`) sends a named host to a local test server: for that host alone the address is not screened and the
@@ -105,6 +110,9 @@ function until<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/** A wait of `ms`, or `CUT` thrown as soon as `signal` aborts. */
+const pause = (ms: number, signal: AbortSignal) => until(new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.(); }), signal);
+
 /** The bytes a socket message takes. */
 const messageBytes = (data: string | Uint8Array) => (typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.byteLength);
 /** `ctx.net.fetch` and `ctx.net.socket` for one activation. */
@@ -162,7 +170,22 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     return new Uint8Array(await probe.arrayBuffer());
   }
 
+  /**
+   * `ctx.net.fetch`: the exchange, its failure marked `unsent` (an own property) when nothing of it can have reached a
+   * server: refused, not resolved, ended or failed to connect before anything was written (`exchange`'s `reached`).
+   */
   async function netFetch(input: string | URL, init: PluginFetchInit = {}): Promise<Response> {
+    const progress = { reached: false };
+    try {
+      return await exchange(input, init, progress);
+    } catch (error) {
+      if (!progress.reached && error instanceof HouseholdError && error !== init.signal?.reason) Object.assign(error, { unsent: true });
+      throw error;
+    }
+  }
+
+  /** One request and the hops it follows. `progress.reached`: a dial was made that may have reached its server. */
+  async function exchange(input: string | URL, init: PluginFetchInit, progress: { reached: boolean }): Promise<Response> {
     if (!scope.admit()) return scope.park(off());
     let target = checked(outboundTarget(urlText(input), "https:"));
     const { timeoutMs, follow, maxBytes } = fetchBounds(init);
@@ -188,6 +211,8 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     const onAbort = () => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     let closeBody: (() => void) | undefined;
+    /** Whether its one retry was spent (`PluginFetchInit.idempotent`). */
+    let retried = false;
     const close = () => { ended = true; controller.abort(); closeBody?.(); release(); };
     open.add(close);
     let released = false;
@@ -213,12 +238,28 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         if (ended || !scope.admit()) throw off();
         if (controller.signal.aborted) throw stopped(undefined);
         const request: DialRequest = { method, path: target.path, headers, body, signal: controller.signal };
-        scope.ledger.dispatched++;
-        scope.dispatched?.();
         let response: Response;
-        const dialing = io.dialer.fetch(pinned, request);
-        scope.inFlight?.(dialing.then(() => undefined, () => undefined));
-        try { response = await dialing; } catch (error) { throw stopped(error); }
+        for (;;) {
+          scope.ledger.dispatched++;
+          scope.dispatched?.();
+          const before = progress.reached;
+          progress.reached = true;
+          const dialing = io.dialer.fetch(pinned, request);
+          scope.inFlight?.(dialing.then(() => undefined, () => undefined));
+          try {
+            response = await dialing;
+            break;
+          } catch (error) {
+            const unsent = unsentDial(error);
+            if (unsent) progress.reached = before;
+            // Once, and only for what cannot do harm twice: nothing of it was written, or its plugin says it may go twice.
+            // A stream may have been read from already; the time, a cancellation or the end stop it as ever.
+            if (retried || body instanceof ReadableStream || !(unsent || init.idempotent === true) || controller.signal.aborted) throw stopped(error);
+            retried = true;
+            try { await pause(Math.random() * NET_RETRY_JITTER_MS, controller.signal); } catch { throw stopped(undefined); }
+            if (ended || !scope.admit()) throw off();
+          }
+        }
         const location = response.headers.get("location");
         const next = redirectedMethod(response.status, method);
         // A stream is never sent twice: a redirect that would send it again is given back, as one past `follow` is.
