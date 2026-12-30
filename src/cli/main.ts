@@ -59,7 +59,7 @@ import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "
 import type { WriteGate } from "../infra/config-store";
 import { restoreMarkerProblem } from "../app/migrate-restore";
 import { holdInstanceLock, lockHolder, pidState } from "../infra/instance-lock";
-import { askToStop, STOP_USAGE, stopHousehold, type StopCommandDeps } from "./stop";
+import { askToStop, probeSocket, STOP_USAGE, stopHousehold, type StopCommandDeps } from "./stop";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
@@ -361,7 +361,7 @@ function stopCommands(paths: Paths): StopCommandDeps {
     paths: { configFile: resolve(paths.configFile), stateDir: resolve(paths.stateDir) },
     holder: () => lockHolder(paths.stateDir),
     alive: (pid) => pidState(pid) === "alive",
-    answers: async () => (await service.state()) !== undefined,
+    probe: () => probeSocket(paths.socket),
     supervising: async (pid) => (await service.local()).supervising(pid),
     ask: (identity) => askToStop(paths.socket, identity),
     say,

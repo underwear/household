@@ -432,28 +432,60 @@ export function createLoginService(deps: LoginServiceDeps) {
   }
 
   /**
-   * What would start the Household of `pid` again if it stopped by itself (`house stop`): this login service (`ours`:
-   * whether Household's own file is at its place), another service of its manager (named), none, or `unknown` when its
-   * manager didn't answer clearly. Reads only.
+   * What would start the Household of `pid` again if it stopped by itself (`house stop`), or that it can't be told.
+   * None only when it is sure nothing does; reads only, nothing is changed. In order:
+   * - its own job: running that pid; or loaded (launchd) or running (systemd) with its file for this state folder,
+   *   starting Household as soon as the one outside it lets go of the lock (`outside`);
+   * - any other service file of `house start` for this state folder, the user's or the system's (a system launchd
+   *   daemon is in no `launchctl list` of the user's), and files that can't be read or whose command isn't read;
+   * - the process's own supervisor, itself or a wrapper above it (`Supervisor.supervision`).
+   * Its manager not answering is unknown, but for launchd's "no gui domain" (no login agent of the user can run).
    */
   async function supervising(pid: number): Promise<Supervision | undefined> {
     if (!manager || !supervisor || !file) return undefined;
+    // Its home not known: its own file, and the user's services, can't be found.
+    if (deps.unavailable) return { by: "unknown", why: deps.unavailable };
+    const name = (scope: "user" | "system", label: string) => `the ${manager} ${scope === "system" ? "system " : ""}service ${label}`;
     const state = await supervisor.state();
-    if (state.unknown) return { by: "unknown", why: state.unknown };
-    const ours = () => { const text = files.read(file); return text !== undefined && serviceMarked(text); };
-    if (state.pid === pid) return { by: "service", ours: ours() };
-    const owner = await supervisor.supervisorOf(pid);
-    if (owner === "unknown") return { by: "unknown", why: `which service runs Household (pid ${pid}) can't be told` };
-    if (!owner) return undefined;
-    if (owner.scope === "user" && owner.name === ownName) return { by: "service", ours: ours() };
-    return { by: "other", name: `the ${manager} ${owner.scope === "system" ? "system " : ""}service ${owner.name}` };
+    if (state.unknown && !state.noDomain) return { by: "unknown", why: state.unknown, passing: true };
+    const text = files.read(file);
+    const ours = text !== undefined && serviceMarked(text);
+    if (!state.noDomain) {
+      if (state.pid === pid) return { by: "service", ours };
+      const runs = manager === "launchd" ? state.loaded : state.active === true;
+      if (runs) {
+        const settings = text === undefined ? undefined : readServiceText(manager, text, home);
+        if (!settings?.program) {
+          return { by: "unknown", why: `a job is loaded under Household's name (${ownName})${text === undefined ? ` without a file at ${file}` : `, and its file's command isn't one Household reads`}, so which Household it starts can't be told` };
+        }
+        if (thisState(settings.stateDir)) return { by: "service", ours, outside: true };
+      }
+    }
+    const found = await deps.services();
+    const here = [
+      ...found.user.filter((service) => service.file !== file && thisState(service.stateDir)).map((service) => `the service ${service.file}`),
+      ...found.system.filter((service) => thisState(service.stateDir)).map((service) => `the system service ${service.file}`),
+    ];
+    if (here.length) return { by: "other", name: here.join(" and ") };
+    if (found.unclear?.length) return { by: "unknown", why: `${found.unclear.join(", ")} ${found.unclear.length === 1 ? "runs" : "run"} \`house\` some way Household doesn't read, so whether ${found.unclear.length === 1 ? "it runs" : "one runs"} this Household can't be told` };
+    if (found.unchecked.length) return { by: "unknown", why: `${found.unchecked.join(", ")} can't be read here, so whether ${found.unchecked.length === 1 ? "it runs" : "one runs"} this Household can't be told` };
+    const owner = await supervisor.supervision(pid);
+    if (owner === "none") return undefined;
+    if ("unknown" in owner) return { by: "unknown", why: owner.unknown, ...(owner.lasting ? {} : { passing: true as const }) };
+    if (owner.scope === "user" && owner.name === ownName) return { by: "service", ours };
+    return { by: "other", name: name(owner.scope, owner.name) };
   }
 
   return { status: async () => (await look()).view, install, remove, restart, probe, supervising, file };
 }
 
-/** What runs a Household as its supervisor, and so starts it again when it exits (`LoginService.supervising`). */
-export type Supervision = { by: "service"; ours: boolean } | { by: "other"; name: string } | { by: "unknown"; why: string };
+/**
+ * What runs a Household as its supervisor, and so starts it again when it exits (`LoginService.supervising`): its own
+ * login service (`ours`: Household's own file at its place; `outside`: loaded for this state folder while the Household
+ * that runs is outside it), another service (named), or that it can't be told (`passing`: its manager or the process
+ * table didn't answer, which may pass).
+ */
+export type Supervision = { by: "service"; ours: boolean; outside?: true } | { by: "other"; name: string } | { by: "unknown"; why: string; passing?: true };
 
 export type LoginService = ReturnType<typeof createLoginService>;
 

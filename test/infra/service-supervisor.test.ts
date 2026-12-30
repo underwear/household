@@ -200,3 +200,53 @@ test("GPT B, G, M: a bootstrap that finds a job under its name already is a coll
   const sd = systemdSupervisor({ user: "u", systemctl: stub(tempDir(), "systemctl", "exit 1"), cgroup: () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n" });
   expect(await sd.supervisorOf(77)).toBe("unknown");
 });
+
+test("GPT B1: launchd's supervision of a pid: a job of the user's at the pid or at a parent above it (a wrapper shell); none only once the parents reach launchd; list or ps failing, or a pid not in the table, is unknown", async () => {
+  const dir = tempDir();
+  const launchctl = stub(dir, "launchctl", "printf 'PID\\tStatus\\tLabel\\n30\\t0\\tlocal.wrapper\\n4321\\t0\\tdev.agents-household.house\\n-\\t0\\tcom.other\\n'");
+  const ps = stub(dir, "ps", "printf '    1     0\\n   30     1\\n   77    30\\n   78     1\\n 4321     1\\n   90    91\\n   91    90\\n'");
+  const supervisor = launchdSupervisor({ uid: 501, launchctl, ps });
+  expect(await supervisor.supervision(4321)).toEqual({ name: "dev.agents-household.house", scope: "user" });
+  expect(await supervisor.supervision(77)).toEqual({ name: "local.wrapper", scope: "user" });
+  expect(await supervisor.supervision(78)).toBe("none");
+  expect(await supervisor.supervision(55)).toEqual({ unknown: "pid 55 isn't in the process table (gone meanwhile)" });
+  expect(await supervisor.supervision(90)).toEqual({ unknown: "the parents of pid 90 loop" });
+  expect(calls(dir)).toContain("-axo pid=,ppid=");
+  const silent = launchdSupervisor({ uid: 501, launchctl: stub(tempDir(), "launchctl", "exit 1"), ps });
+  expect(await silent.supervision(78)).toEqual({ unknown: "launchctl list didn't answer" });
+});
+
+test("Opus B-M3: launchd's print of a gui domain that doesn't exist (exit 112, its exact words for this uid) is no domain, still unknown for a change", async () => {
+  const dir = tempDir();
+  const launchctl = stub(dir, "launchctl", "echo 'Bad request.'; echo 'Could not find domain for user gui: 501'; exit 112");
+  expect(await launchdSupervisor({ uid: 501, launchctl }).state()).toEqual({ loaded: false, noDomain: true, unknown: "launchctl print gui/501/dev.agents-household.house: Bad request.\nCould not find domain for user gui: 501" });
+  expect(await launchdSupervisor({ uid: 5010, launchctl }).state()).toEqual({ loaded: false, unknown: "launchctl print gui/5010/dev.agents-household.house: Bad request.\nCould not find domain for user gui: 501" });
+});
+
+test("GPT B1: systemd's supervision of a pid: a unit whose main process it is, or that runs house start through a shell (`sh -c house start`); none in no service but the user manager; an unreadable cgroup, a failing show, or a unit that doesn't say is unknown", async () => {
+  const dir = tempDir();
+  const systemctl = stub(dir, "systemctl", [
+    'case "$3" in',
+    '  household.service) printf "MainPID=30\\nExecStart={ path=/bin/sh ; argv[]=/bin/sh -c house start; exit 0 ; }\\n" ;;',
+    '  code-server.service) printf "MainPID=12\\nExecStart={ path=/usr/bin/code-server ; argv[]=/usr/bin/code-server ; }\\n" ;;',
+    '  householder.service) printf "MainPID=40\\nExecStart={ path=/usr/bin/householder ; argv[]=/usr/bin/householder start ; }\\n" ;;',
+    "  broken.service) exit 1 ;;",
+    "esac",
+  ].join("\n"));
+  const user = "0::/user.slice/user-501.slice/user@501.service/app.slice";
+  const cgroups: Record<number, string> = {
+    77: `${user}/household.service\n`, 78: `${user}/code-server.service\n`, 79: "0::/user.slice/user-501.slice/session-3.scope\n",
+    80: "0::/user.slice/user-501.slice/user@501.service/init.scope\n", 81: `${user}/broken.service\n`, 82: `${user}/householder.service\n`, 83: "1:name=x:/\n",
+  };
+  const supervisor = systemdSupervisor({ user: "a", systemctl, cgroup: (pid) => cgroups[pid] });
+  expect(await supervisor.supervision(77)).toEqual({ name: "household.service", scope: "user" });
+  // The bare `house start` through a shell is read by the older question too.
+  expect(await supervisor.supervisorOf(77)).toEqual({ name: "household.service", scope: "user" });
+  expect(await supervisor.supervision(78)).toEqual({ unknown: "Household (pid 78) runs inside code-server.service, whose command doesn't say whether it starts Household again", lasting: true });
+  expect(await supervisor.supervision(79)).toBe("none");
+  expect(await supervisor.supervision(80)).toBe("none");
+  expect(await supervisor.supervision(81)).toEqual({ unknown: "systemctl --user show broken.service: no answer" });
+  expect(await supervisor.supervision(82)).toEqual({ unknown: "Household (pid 82) runs inside householder.service, whose command doesn't say whether it starts Household again", lasting: true });
+  expect(await supervisor.supervision(83)).toEqual({ unknown: "the cgroup of pid 83 says no path" });
+  expect(await supervisor.supervision(99)).toEqual({ unknown: "the cgroup of pid 99 can't be read" });
+});

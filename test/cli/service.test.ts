@@ -25,7 +25,7 @@ function world(options: { file?: string; state?: SupervisorState; daemon?: "answ
   let holder: number | undefined = options.daemon ? 77 : state.pid;
   let answering: DaemonState = options.daemon === "answers" || state.pid ? "running" : undefined;
   const supervisor: Supervisor = {
-    manager: "launchd", unusable: async () => undefined, state: async () => ({ ...state }), supervisorOf: async () => undefined, linger: async () => undefined,
+    manager: "launchd", unusable: async () => undefined, state: async () => ({ ...state }), supervisorOf: async () => undefined, supervision: async () => "none", linger: async () => undefined,
     load: async () => {
       asked.push("load");
       if (options.load === "fails") throw new Error("Bootstrap failed: 5: Input/output error");

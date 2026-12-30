@@ -54,8 +54,9 @@ it instead of you doing them. Onboarding turns no helpers on: step 7 is the user
    it first. `house service status` says what runs and what is missing; on Linux, if lingering is off, the service
    stops at logout: `sudo loginctl enable-linger $USER` (it needs root: ask the user). Only one daemon at a time:
    stop it with `house service remove`, not Ctrl-C (`house stop` refuses while the service runs it), or the service
-   starts it again. Without the service, `house stop` stops a Household running in the background. A hand-made service must have
-   the settings in https://agents-household.dev/docs/operating/#run-it-in-the-background (`house doctor` warns);
+   starts it again. Without the service, `house stop` stops a Household running in the background (it refuses, and
+   says why, whenever something might start it again). A hand-made service must have the settings in
+   https://agents-household.dev/docs/operating/#run-it-in-the-background (`house doctor` warns);
    `house service install` never replaces or removes a file it didn't write, and a Household that doesn't answer
    is never stopped for you: stop it first.
 10. **Check**: `house doctor` all ✓, `house status` shows the bot `running` (the first start downloads its image).

@@ -436,13 +436,15 @@ export async function apiOverControl(local: (request: Request) => Promise<Respon
 }
 
 /**
- * Why `/stop`'s request isn't for this daemon (`own`): its pid, its lock's start (when given) or its folders differ, or
- * it doesn't say which Household it is for; none when it is this one.
+ * Why `/stop`'s request isn't for this daemon (`own`): its pid, its lock's start (when given) or its folders differ, it
+ * gives a start this daemon can't check (its own lock can't be read), or it doesn't say which Household it is for; none
+ * when it is this one.
  */
 export function stopRefusal(body: unknown, own: { pid: number; started?: string; configFile: string; stateDir: string }): string | undefined {
   const asked = (body ?? {}) as { pid?: unknown; started?: unknown; configFile?: unknown; stateDir?: unknown };
   if (typeof asked.pid !== "number" || typeof asked.configFile !== "string" || typeof asked.stateDir !== "string") return "which Household to stop wasn't said: nothing was stopped";
-  if (asked.pid !== own.pid || (typeof asked.started === "string" && own.started !== undefined && asked.started !== own.started)) {
+  if (typeof asked.started === "string" && own.started === undefined) return `this Household's own lock can't be read, so whether it is the one confirmed (pid ${asked.pid}) can't be checked: nothing was stopped`;
+  if (asked.pid !== own.pid || (typeof asked.started === "string" && asked.started !== own.started)) {
     return `a different Household is running (pid ${own.pid}) than the one confirmed (pid ${asked.pid}): nothing was stopped`;
   }
   if (resolve(asked.configFile) !== own.configFile || resolve(asked.stateDir) !== own.stateDir) {

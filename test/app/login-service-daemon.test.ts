@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { callControlOnce } from "../../src/infra/control-socket";
 import { holdInstanceLock } from "../../src/infra/instance-lock";
 import { householdFixture } from "./household-fixture";
+import { stopRefusal } from "../../src/app/daemon";
 
 const view: ServiceView = { kind: "missing", installed: false, outdated: false, problems: [], loaded: false, elsewhere: [], missing: [], manager: "launchd", file: "/Users/a/Library/LaunchAgents/dev.agents-household.house.plist" };
 
@@ -38,3 +39,12 @@ test("the real daemon over its control socket: GET /api/service is the login ser
     expect(stops).toEqual(["stop"]);
   } finally { lock.release(); await daemon.stop(); }
 }, 30_000);
+
+test("GPT minor: a stop request whose lock start this daemon can't check (its own lock unreadable) is refused; one without a start still goes by pid and folders", () => {
+  const own = { pid: 4242, configFile: "/c/household.yaml", stateDir: "/s" };
+  const asked = { pid: 4242, configFile: "/c/household.yaml", stateDir: "/s" };
+  expect(stopRefusal({ ...asked, started: "2026-12-30T10:00:00.000Z" }, own)).toBe("this Household's own lock can't be read, so whether it is the one confirmed (pid 4242) can't be checked: nothing was stopped");
+  expect(stopRefusal({ ...asked, started: "2026-12-30T10:00:00.000Z" }, { ...own, started: "2026-12-30T10:00:00.000Z" })).toBeUndefined();
+  expect(stopRefusal({ ...asked, started: "2026-12-30T10:00:00.000Z" }, { ...own, started: "2026-12-30T11:00:00.000Z" })).toBe("a different Household is running (pid 4242) than the one confirmed (pid 4242): nothing was stopped");
+  expect(stopRefusal(asked, own)).toBeUndefined();
+});

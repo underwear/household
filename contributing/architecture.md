@@ -393,14 +393,23 @@ Decisions (refuse rather than track):
   answers 409 before anything stops when they differ (another daemon started since under the same socket, one run with
   other folders).
 - **`house stop`** (`cli/stop.ts`) is the same `/stop`, with the identity of the lock's holder (its pid, its lock's
-  start, the CLI's folders), then a wait until that process has exited and the lock is let go (`STOP_GONE_MS`: the hard
-  stop's 120 s and a margin); past it, what still runs is said (the process, whether it still holds the lock), exit 1.
-  It never changes a service: when the lock's holder is supervised (`LoginService.supervising`, reads only: its own
-  job's pid, else `supervisorOf`), or that can't be told, it refuses before asking, naming `house service remove` for
-  its own service, since `KeepAlive` and `Restart=always` would start it again. Nothing running, or a command holding
-  the lock, is exit 0. A daemon from before `/stop` (the control socket's 404) is told apart and not stopped. It is the
-  owner's CLI alone: `/stop` is a control route, never an `/api` one, so the admin and bots' tools can't reach it, and
-  the admin doesn't offer it (stopping Household ends the admin, which couldn't start it again).
+  start, the CLI's folders; the daemon refuses a start it can't check), then a wait until the lock no longer names that
+  pid and start and the process has exited (`STOP_GONE_MS`: the hard stop's 120 s and a margin); past it, what still
+  runs is said, exit 1. A lost answer is asked once more (a refusal then is said at once); still unclear, the stop is
+  unconfirmed until the exit is seen. A `kill` command is suggested only for a pid the daemon itself confirmed. With
+  no lock, "not running" needs proof (`probeSocket`, bounded and aborted: no socket or a refused connection); an error
+  status or a hang is exit 1. It asks only when sure nothing supervises that Household (`LoginService.supervising`,
+  reads only): its own job running it, or loaded (systemd: running) for this state folder while one outside it holds the
+  lock; any service file of `house start` for this state folder, the user's or the system's (a system LaunchDaemon is
+  in no `launchctl list` of the user's), and any it can't read or doesn't read; then `Supervisor.supervision`, the
+  process's own supervisor, itself or a wrapper above it (launchd: a user job at the pid or a parent, up to pid 1, from
+  `launchctl list` and `ps`; systemd: the innermost unit of its cgroup, refused when its command runs `house start` or
+  it is the main process, unknown when it says neither, clear only in no service but the user manager). Anything
+  unclear refuses, but launchd's exact "Could not find domain for user gui: <uid>" (no gui session: no login agent can
+  run). It never changes a service. Nothing running, or a command holding the lock, is exit 0. A daemon from before
+  `/stop` (the control socket's 404) is told apart and not stopped. It is the owner's CLI alone: `/stop` is a control
+  route, never an `/api` one, so the admin and bots' tools can't reach it, and the admin doesn't offer it (stopping
+  Household ends the admin, which couldn't start it again).
 - **Uncertain is no answer.** `Supervisor.state` tells a confirmed absence (launchd's "could not find service") from a
   query that failed or timed out (`unknown`); `supervisorOf` says `unknown` when it can't tell. Every change refuses on
   an unknown state. A stop re-reads the job's pid after each SIGTERM and stops a process KeepAlive started meanwhile

@@ -31,6 +31,8 @@ interface Machine {
   holder?: { pid: number; holder: string };
   services?: { user?: ServiceStop[]; system?: ServiceStop[]; unchecked?: string[]; unclear?: string[] };
   owner?: Supervising;
+  /** Who would start a pid again (`Supervisor.supervision`): none by default. */
+  supervision?: Awaited<ReturnType<Supervisor["supervision"]>>;
   /** What the load does: start the service's Household (as pid 901), fail, or nothing. */
   load?: "starts" | "fails";
   /** Whether a stopped process goes (the default) or stays. */
@@ -76,6 +78,7 @@ function machine(options: Machine = {}) {
     unload: async () => { asked.push("unload"); state.loaded = false; state.enabled = false; },
     reread: async () => { asked.push("reread"); },
     supervisorOf: async () => options.owner,
+    supervision: async () => options.supervision ?? "none",
     linger: async () => undefined,
   };
   const io: ServiceFiles = {
@@ -404,25 +407,36 @@ test("GPT G: \"removed\" only once its manager confirms the job gone after the u
   expect(await createLoginService(m.deps).remove()).toMatchObject({ done: "skipped", trouble: "its job wasn't confirmed gone" });
 });
 
-test("supervising (house stop): what would start the Household of a pid again, read only; this service by its own file or by hand, another service named, unknown on an unclear answer", async () => {
+test("supervising (house stop): what would start the Household of a pid again, read only; this service by its own file or by hand, loaded for this state folder while one runs outside it, another service named, unknown on an unclear answer", async () => {
   const cases: [Machine, unknown][] = [
     // Nothing supervises it: a Household in a terminal or in the background.
     [{ holder: { pid: 77, holder: "daemon" } }, undefined],
     // The service's job runs it: Household's own file, or one set up by hand at its place.
     [{ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 77 }, holder: { pid: 77, holder: "daemon" } }, { by: "service", ours: true }],
     [{ files: { [PLIST]: BY_HAND }, state: { loaded: true, pid: 77 }, holder: { pid: 77, holder: "daemon" } }, { by: "service", ours: false }],
-    // systemd's own unit by the process's cgroup, though its MainPID is another (a wrapper).
-    [{ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, active: true, enabled: true, pid: 5 }, holder: { pid: 77, holder: "daemon" }, owner: { name: "household.service", scope: "user" } }, { by: "service", ours: true }],
-    [{ holder: { pid: 77, holder: "daemon" }, owner: { name: "my.own.household", scope: "user" } }, { by: "other", name: "the launchd service my.own.household" }],
-    [{ platform: "linux", holder: { pid: 77, holder: "daemon" }, owner: { name: "household.service", scope: "system" } }, { by: "other", name: "the systemd system service household.service" }],
-    [{ holder: { pid: 77, holder: "daemon" }, state: { loaded: false, unknown: "launchctl timed out" } }, { by: "unknown", why: "launchctl timed out" }],
-    [{ holder: { pid: 77, holder: "daemon" }, owner: "unknown" as unknown as Supervising }, { by: "unknown", why: "which service runs Household (pid 77) can't be told" }],
+    // Loaded for this state folder, running no pid (failing on the lock) or another: it takes over once 77 stops.
+    [{ files: { [PLIST]: CURRENT }, state: { loaded: true }, holder: { pid: 77, holder: "daemon" } }, { by: "service", ours: true, outside: true }],
+    [{ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, active: true, enabled: true, pid: 5 }, holder: { pid: 77, holder: "daemon" } }, { by: "service", ours: true, outside: true }],
+    // systemd's own unit enabled but not running (stopped by hand): nothing starts it now.
+    [{ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, active: false, enabled: true }, holder: { pid: 77, holder: "daemon" } }, undefined],
+    // The process's supervisor, itself or a wrapper above it.
+    [{ holder: { pid: 77, holder: "daemon" }, supervision: { name: SERVICE_LABEL, scope: "user" } }, { by: "service", ours: false }],
+    [{ holder: { pid: 77, holder: "daemon" }, supervision: { name: "my.own.household", scope: "user" } }, { by: "other", name: "the launchd service my.own.household" }],
+    [{ platform: "linux", holder: { pid: 77, holder: "daemon" }, supervision: { name: "household.service", scope: "system" } }, { by: "other", name: "the systemd system service household.service" }],
+    [{ holder: { pid: 77, holder: "daemon" }, state: { loaded: false, unknown: "launchctl timed out" } }, { by: "unknown", why: "launchctl timed out", passing: true }],
+    [{ holder: { pid: 77, holder: "daemon" }, supervision: { unknown: "launchctl list didn't answer" } }, { by: "unknown", why: "launchctl list didn't answer", passing: true }],
+    [{ platform: "linux", holder: { pid: 77, holder: "daemon" }, supervision: { unknown: "inside x.service", lasting: true } }, { by: "unknown", why: "inside x.service" }],
+    // Service files of this state folder elsewhere, the system's too; others' folders aren't.
+    [{ holder: { pid: 77, holder: "daemon" }, services: { system: [{ file: "/Library/LaunchDaemons/h.plist", manager: "launchd", program: HOUSE, set: true, restartsAlways: true }] } }, { by: "other", name: "the system service /Library/LaunchDaemons/h.plist" }],
+    [{ holder: { pid: 77, holder: "daemon" }, services: { system: [{ file: "/Library/LaunchDaemons/h.plist", manager: "launchd", program: HOUSE, set: true, restartsAlways: true, stateDir: "/srv/other" }] } }, undefined],
   ];
   for (const [options, expected] of cases) {
     const m = machine(options);
     expect(await m.service.supervising(77)).toEqual(expected as never);
     expect(m.asked).toEqual([]); // nothing changed, nothing stopped
   }
-  // Another system: nothing it knows of supervises it.
+  // Another system: nothing it knows of supervises it. The user's home not known: can't be told.
   expect(await machine({ platform: "freebsd", holder: { pid: 77, holder: "daemon" } }).service.supervising(77)).toBeUndefined();
+  const homeless = machine({ holder: { pid: 77, holder: "daemon" } });
+  expect(await createLoginService({ ...homeless.deps, unavailable: "no home" }).supervising(77)).toEqual({ by: "unknown", why: "no home" });
 });

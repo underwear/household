@@ -159,7 +159,13 @@ house stop
 
 A stop doesn't stop your bots' VMs: as through a restart, they run on, and Household picks them up again when it starts. While it is stopped they get no messages and reach no network.
 
-While Household runs as a [login service](#run-it-in-the-background), `house stop` refuses and stops nothing: the service would start it again a few seconds later. Stop it through the service: `house service remove` stops it the same graceful way and keeps it from starting again, until `house service install`. The same goes for a Household that another service runs, which `house stop` names, and for when it can't tell whether one does. A Household from a release before `house stop` (right after an update, say) isn't stopped either: stop it where it runs, or send it SIGTERM (`kill <pid>`), which is the same stop.
+`house stop` asks Household to stop only when it is sure nothing would start it again; otherwise it refuses, stops nothing, and says why:
+
+- **Its login service.** While Household runs as a [login service](#run-it-in-the-background), the service would start it again a few seconds later. Stop it through the service: `house service remove` stops it the same graceful way and keeps it from starting again, until `house service install`. The same holds when the service is on for this Household while the one running now was started outside it (the service would take over as soon as it stops).
+- **Another service.** A service that runs Household as its process or through a wrapper above it, or any service file of `house start` for the same state folder, the user's or the system's (a system LaunchDaemon or systemd unit): `house stop` names it; stop Household the way that service was set up.
+- **When it can't tell.** A service file it can't read, or one that runs `house` some way it doesn't read; a service manager or process list that doesn't answer; on Linux, a Household inside some other service whose command doesn't say. It says which, and what it couldn't read. On a Mac with nobody logged in at the screen (over SSH, say), no login agent of yours can run, so that alone is no reason to refuse.
+
+A Household from a release before the control socket's stop request (v0.27 and earlier, right after an update, say) isn't stopped either: stop it where it runs, or send its process SIGTERM, which is the same stop. `house stop` suggests a command to end a process by its pid only when Household itself confirmed it is that process.
 
 Stopping is a command in a terminal on this computer, not something the admin offers: once Household stops there is no admin left to start it again, and bots never get a way to stop it.
 
