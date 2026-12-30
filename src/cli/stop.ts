@@ -105,7 +105,7 @@ export async function stopHousehold(deps: StopCommandDeps): Promise<void> {
     if (now() - began >= limitMs) {
       const holds = deps.holder()?.pid === pid;
       deps.say(`! Household (pid ${pid}) is still running ${Math.round((now() - began) / 1000)} s after it was asked to stop: ${holds ? "its process is there and still holds its lock" : "it let go of its lock, but its process hasn't exited"}. `
-        + `That is past its own two-minute stop bound, so something holds it up: \`house logs --problems\` says what it was doing; \`kill -9 ${pid}\` ends it at once (a sign-in renewal under way is then lost)`);
+        + `That is past its own two-minute stop bound, so something holds it up: \`house logs --problems\` says what it was doing; \`kill -9 ${pid}\` ends it at once, without the rest of its stop`);
       deps.exitCode(1);
       return;
     }
