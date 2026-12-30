@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Bot, CalendarClock, ChevronDown, Inbox, KeyRound, MessageCircle, Plug, Puzzle, Search, Wrench, type LucideIcon } from "lucide-react";
 import { api, ApiError, type ConnectorPendingView, type WorkspaceAccountsView, type PluginSettingsView, type PluginToggleView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
-import { GRANT_WORDS, grantWords, outboundWords, processWords, pythonLine, RESTART_WORDS, type PluginGrant } from "../../src/core/plugin";
+import { outboundWords, processWords, pythonLine, RESTART_WORDS } from "../../src/core/plugin";
 import { accountsLine, outcomeLines } from "../../src/core/secret-sources";
 import { pluginPath } from "../router";
 import { PAGE_CLOCK, type PollClock } from "./chat-poll";
@@ -175,6 +175,10 @@ function PluginSettings({ plugin, notify }: { plugin: PluginView; notify: (text:
 /** How often the Plugins pages read the plugins again while one is turning off or finishing, and otherwise. */
 export const TURNING_OFF_REFRESH_MS = 3000;
 export const PLUGINS_EVERY_MS = 10_000;
+/** How long one read of the plugins may take before it is given up (and a read waiting behind it goes ahead). */
+export const READ_TIMEOUT_MS = 8000;
+/** The waits after one failed read, then after two or more in a row: never the fast pace while reads fail. */
+export const FAILED_BACKOFF_MS = [10_000, 30_000] as const;
 
 /** A plugin on its way somewhere (turning off, or finishing what it had under way): read again soon. */
 export const inTransit = (plugin: PluginView) => plugin.state === "disabling" || plugin.finishing === true;
@@ -187,24 +191,34 @@ interface Listenable {
 
 /**
  * Keeps the plugins shown current, since the CLI or another tab may turn one on or off meanwhile: `read` now, then
- * every PLUGINS_EVERY_MS while the tab is visible (every TURNING_OFF_REFRESH_MS while `fast` says one is in transit),
- * and at once when the window gets the focus or the tab is shown again. One read at a time; `now` reads (after the one
- * under way) and resolves when it has; `stop` ends it, its listeners removed.
+ * every PLUGINS_EVERY_MS while the tab is visible (every TURNING_OFF_REFRESH_MS while `fast` says one is in transit;
+ * FAILED_BACKOFF_MS after failed reads), and at once when the window gets the focus or the tab is shown again. One
+ * read at a time, each given up after READ_TIMEOUT_MS (its signal aborted), so a stalled one never holds back the one
+ * asked for after it; `now` reads (after the one under way) and resolves when it has; `stop` ends it, the read under
+ * way aborted and its listeners removed.
  */
-export function followPlugins(read: () => Promise<void>, fast: () => boolean, env: { clock: PollClock; window: Listenable; document: Listenable & { visibilityState: string } }): { now(): Promise<void>; stop(): void } {
+export function followPlugins(read: (signal: AbortSignal) => Promise<void>, fast: () => boolean, env: { clock: PollClock; window: Listenable; document: Listenable & { visibilityState: string } }): { now(): Promise<void>; stop(): void } {
   const { clock } = env;
-  let timer: unknown, reading: Promise<void> | undefined, next: Promise<void> | undefined, stopped = false;
+  let timer: unknown, reading: Promise<void> | undefined, next: Promise<void> | undefined, aborting: AbortController | undefined, stopped = false, failures = 0;
   const visible = () => env.document.visibilityState === "visible";
   const clear = () => { if (timer !== undefined) clock.clearTimeout(timer); timer = undefined; };
+  const wait = () => (failures > 0 ? FAILED_BACKOFF_MS[Math.min(failures, FAILED_BACKOFF_MS.length) - 1]! : fast() ? TURNING_OFF_REFRESH_MS : PLUGINS_EVERY_MS);
   const schedule = () => {
     clear();
-    if (!stopped) timer = clock.setTimeout(() => { timer = undefined; if (visible()) void run(); else schedule(); }, fast() ? TURNING_OFF_REFRESH_MS : PLUGINS_EVERY_MS);
+    if (!stopped) timer = clock.setTimeout(() => { timer = undefined; if (visible()) void run(); else schedule(); }, wait());
   };
   const run = (): Promise<void> => {
     if (stopped) return Promise.resolve();
     if (reading) return (next ??= reading.then(() => { next = undefined; return run(); }));
     clear();
-    reading = read().catch(() => {}).finally(() => { reading = undefined; if (!next) schedule(); });
+    const controller = new AbortController();
+    aborting = controller;
+    const deadline = clock.setTimeout(() => controller.abort(new Error(`reading the plugins took more than ${READ_TIMEOUT_MS / 1000} s`)), READ_TIMEOUT_MS);
+    // Given up when aborted even if `read` does not heed its signal.
+    const abandoned = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
+    reading = Promise.race([read(controller.signal), abandoned])
+      .then(() => { failures = 0; }, () => { failures++; })
+      .finally(() => { clock.clearTimeout(deadline); aborting = undefined; reading = undefined; if (!next) schedule(); });
     return reading;
   };
   const back = () => { if (visible()) void run(); };
@@ -213,7 +227,7 @@ export function followPlugins(read: () => Promise<void>, fast: () => boolean, en
   void run();
   return {
     now: run,
-    stop: () => { stopped = true; clear(); env.window.removeEventListener("focus", back); env.document.removeEventListener("visibilitychange", back); },
+    stop: () => { stopped = true; clear(); aborting?.abort(new Error("the page was left")); env.window.removeEventListener("focus", back); env.document.removeEventListener("visibilitychange", back); },
   };
 }
 
@@ -319,16 +333,13 @@ export function capabilityLines(plugin: Pick<PluginView, "grants" | "grantNames"
       if (names.pasteRedirects?.length) lines.push(`Takes a pasted address from: ${names.pasteRedirects.join(", ")}`);
     } else if (grant === "process" && names.processes?.length) {
       lines.push("Runs programs as you, with your files");
-    } else if (isGrant(grant)) {
-      lines.push(sentence(grantWords(grant, names)));
     } else {
+      // Without names to say it more simply: the daemon's own words, as `house plugin ls` says them.
       lines.push(sentence(words));
     }
   }
   return [...new Set(lines)];
 }
-
-const isGrant = (grant: string): grant is PluginGrant => Object.hasOwn(GRANT_WORDS, grant);
 
 /** A plugin's technical details: what an owner rarely needs, as `house plugin ls` says it, by name. */
 export function technicalRows(plugin: PluginView): { label: string; value: string; mono?: true }[] {
@@ -359,24 +370,39 @@ function pendingWords(row: NonNullable<PluginView["pending"]>[number]): string {
   return `${row.house}/${row.pet} (since ${new Date(row.since).toLocaleDateString()}): ${what}`;
 }
 
-/** A plugin's switch, and Try again beside it for a failed one household.yaml still has on (the switch turns it off). */
-function PluginSwitch({ plugin, onToggle, label }: { plugin: PluginView; onToggle: (on: boolean) => void; label?: string }) {
+/** A plugin as a confirmation, a switch or a button names it: its label and its id, which no other plugin has. */
+export const pluginName = (plugin: Pick<PluginView, "label" | "id">) => `${plugin.label} (${plugin.id})`;
+
+/**
+ * Whether a plugin's card shows its id: a local one always (anyone can label one alike), any whose label another
+ * plugin in the list has too.
+ */
+export const showsId = (plugin: PluginView, plugins: readonly PluginView[]) => plugin.source === "local" || plugins.some((other) => other.id !== plugin.id && other.label.trim().toLowerCase() === plugin.label.trim().toLowerCase());
+
+/**
+ * A plugin's switch, named for the plugin by its label and id whatever its state (`aria-checked` says on or off), and
+ * Try again beside it for a failed one household.yaml still has on (the switch turns it off). `state`: its state in a
+ * word beside it, not part of its name.
+ */
+function PluginSwitch({ plugin, onToggle, state }: { plugin: PluginView; onToggle: (on: boolean) => void; state?: boolean }) {
   return (
     <span className="cluster gap-3 plugin-switch">
-      {plugin.state === "failed" && plugin.enabled && <button type="button" className="btn small" onClick={() => onToggle(true)}>Try again</button>}
-      <Switch label={label ?? `${plugin.label} on`} hideLabel={label === undefined} on={plugin.enabled} onChange={onToggle} />
+      {plugin.state === "failed" && plugin.enabled && <button type="button" className="btn small" aria-label={`Try ${pluginName(plugin)} again`} onClick={() => onToggle(true)}>Try again</button>}
+      {state && <span className="switch-state" aria-hidden>{plugin.enabled ? "On" : "Off"}</span>}
+      <Switch label={pluginName(plugin)} hideLabel on={plugin.enabled} onChange={onToggle} />
     </span>
   );
 }
 
 /** A plugin in the list: its mark and name (a link to its page), what it is in a line or two, where from, its state, its switch. */
-export function PluginCard({ plugin, onToggle }: { plugin: PluginView; onToggle: (on: boolean) => void }) {
+export function PluginCard({ plugin, onToggle, showId = plugin.source === "local" }: { plugin: PluginView; onToggle: (on: boolean) => void; /** Its id beside its name (`showsId`). */ showId?: boolean }) {
   const status = pluginStatus(plugin);
   return (
     <li className="plugin-card" data-plugin={plugin.id}>
       <div className="plugin-card-head">
         <PluginIcon plugin={plugin} />
         <Link href={pluginPath(plugin.id)} className="plugin-card-name ellipsis">{plugin.label}</Link>
+        {showId && <span className="id plugin-card-id">{plugin.id}</span>}
       </div>
       <p className="plugin-card-description clamp-two" title={plugin.description}>{plugin.description}</p>
       <div className="plugin-card-foot">
@@ -399,20 +425,35 @@ export function filterPlugins(plugins: readonly PluginView[], query: string, kin
  * confirmed, it is turned, what was done said, and the plugins read again (one turning off then shows so as it goes).
  */
 export function toggleDialog(plugin: PluginView, on: boolean, act: { toggle: (id: string, on: boolean) => Promise<PluginToggleView>; notify: (text: string, warning?: boolean) => void; reload: () => Promise<void> }): DialogSpec {
+  const name = pluginName(plugin);
+  const can = capabilityLines(plugin);
+  const shown = can.slice(0, CONFIRM_LINES);
   return {
-    title: on ? `Turn ${plugin.label} on?` : `Turn ${plugin.label} off?`,
+    title: on ? `Turn ${name} on?` : `Turn ${name} off?`,
     body: on
-      ? plugin.state === "failed" ? "Household tries it again. A plugin runs as Household itself." : "A plugin runs as Household itself: it may do what it lists here."
-      : "Its code stops at once, but what it had under way finishes first (a sign-in renewal: up to 3 minutes). What it keeps (its data, its settings) stays, for when it is on again.",
+      ? `${plugin.state === "failed" ? "Household tries it again. " : ""}A plugin runs as Household itself. ${can.length ? `${name} can:` : `${name} asks for nothing beyond running inside Household.`}`
+      : `${name}'s code stops at once, but what it had under way finishes first (a sign-in renewal: up to 3 minutes). What it keeps (its data, its settings) stays, for when it is on again.`,
+    ...(on && can.length ? {
+      children: (
+        <ul className="plugin-can dialog-list">
+          {shown.map((line) => <li key={line}>{line}</li>)}
+          {can.length > shown.length && <li className="muted">and {can.length - shown.length} more on <Link className="text-link" href={pluginPath(plugin.id)}>its page</Link></li>}
+        </ul>
+      ),
+    } : {}),
     confirmLabel: on ? (plugin.state === "failed" ? "Try again" : "Turn on") : "Turn off",
     danger: !on,
     onConfirm: async () => {
       const answer = await act.toggle(plugin.id, on);
       act.notify(`${plugin.label}: ${answer.done}${answer.applying ? " (still applying)" : ""}`, answer.plugin.state === "failed");
-      await act.reload();
+      // Read again, but never waited for: the change is made, and a read that stalls must not hold the dialog open.
+      void act.reload().catch(() => {});
     },
   };
 }
+
+/** How many of a plugin's capabilities the switch's confirmation lists; the rest are on its page. */
+const CONFIRM_LINES = 5;
 
 /**
  * The plugins as a page keeps them: read, kept current (`followPlugins`), and turned on or off after a confirmation,
@@ -425,9 +466,9 @@ function usePlugins(notify: (text: string, warning?: boolean) => void) {
   const [error, setError] = useState("");
   const dialog = useDialog();
   const fast = useRef(false);
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      const view = await api.plugins();
+      const view = await api.plugins(signal);
       // A plugin turning off, or failed while a sign-in renewal finishes under its lease (its finish outside the reload,
       // up to 3 minutes), is shown as it goes: read again every few seconds until none is.
       fast.current = view.plugins.some(inTransit);
@@ -436,7 +477,8 @@ function usePlugins(notify: (text: string, warning?: boolean) => void) {
       setPython(pythonLine(view.python));
       setError("");
     } catch (e) {
-      setError((e as Error).message);
+      setError(signal?.aborted ? `The plugins can't be read now: ${(signal.reason as Error).message}` : (e as Error).message);
+      throw e; // the follower backs off
     }
   }, []);
   const follower = useRef<{ now(): Promise<void> }>(undefined);
@@ -445,7 +487,8 @@ function usePlugins(notify: (text: string, warning?: boolean) => void) {
     follower.current = following;
     return () => { following.stop(); follower.current = undefined; };
   }, [load]);
-  const reload = () => follower.current?.now() ?? load();
+  // Left the page: nothing more is read.
+  const reload = () => follower.current?.now() ?? Promise.resolve();
   const toggle = (plugin: PluginView, on: boolean) => dialog.open(toggleDialog(plugin, on, { toggle: api.togglePlugin, notify, reload }));
   /** The owner's way out when the archive keeps failing: their data deleted without it, after a confirmation. */
   const finish = (plugin: PluginView) => {
@@ -461,7 +504,7 @@ function usePlugins(notify: (text: string, warning?: boolean) => void) {
       onConfirm: async () => {
         await api.finishPluginPending(plugin.id, chosen.map((row) => row.id));
         notify(`${plugin.label}: the pending deletions are forgotten; its data of those bots stays`);
-        await reload();
+        void reload();
       },
     } : {
       title: `Delete ${plugin.label}'s data of deleted bots without archiving it?`,
@@ -471,7 +514,7 @@ function usePlugins(notify: (text: string, warning?: boolean) => void) {
       onConfirm: async () => {
         const answer = await api.finishPluginPending(plugin.id, chosen.map((row) => row.id));
         notify(answer.pending.length === 0 ? `${plugin.label}: the deleted bots' data is cleared` : `${plugin.label}: it is cleared without the archive when the plugin is next on`);
-        await reload();
+        void reload();
       },
     });
   };
@@ -486,7 +529,10 @@ export function PythonLine({ python }: { python: string | undefined }) {
 /** The list's search and kind filter, then its cards; a filter that leaves none says so. */
 export function PluginGrid({ plugins, onToggle, query = "", kind = "", onQuery, onKind }: { plugins: readonly PluginView[]; onToggle: (plugin: PluginView, on: boolean) => void; query?: string; kind?: PluginKind | ""; onQuery?: (query: string) => void; onKind?: (kind: PluginKind | "") => void }) {
   const kinds = KIND_ORDER.filter((each) => plugins.some((plugin) => pluginKind(plugin) === each));
-  const shown = filterPlugins(plugins, query, kind);
+  // A kind chosen that no plugin is any more (one turned into another, or removed): back to all, never a hidden filter.
+  const chosen = kind !== "" && kinds.length > 1 && kinds.includes(kind) ? kind : "";
+  useEffect(() => { if (chosen !== kind) onKind?.(""); }, [chosen, kind, onKind]);
+  const shown = filterPlugins(plugins, query, chosen);
   return (
     <>
       <div className="plugin-tools">
@@ -496,7 +542,7 @@ export function PluginGrid({ plugins, onToggle, query = "", kind = "", onQuery, 
         </label>
         {kinds.length > 1 && (
           <span className="select plugin-kind">
-            <select className="control" aria-label="Kind" value={kind} onChange={(event) => onKind?.(event.target.value as PluginKind | "")}>
+            <select className="control" aria-label="Kind" value={chosen} onChange={(event) => onKind?.(event.target.value as PluginKind | "")}>
               <option value="">All kinds</option>
               {kinds.map((each) => <option key={each} value={each}>{KIND_WORDS[each].many}</option>)}
             </select>
@@ -506,7 +552,7 @@ export function PluginGrid({ plugins, onToggle, query = "", kind = "", onQuery, 
       </div>
       {plugins.length > 0 && shown.length === 0 && <p className="muted">No plugin matches.</p>}
       <ul className="plugin-cards">
-        {shown.map((plugin) => <PluginCard key={plugin.id} plugin={plugin} onToggle={(on) => onToggle(plugin, on)} />)}
+        {shown.map((plugin) => <PluginCard key={plugin.id} plugin={plugin} showId={showsId(plugin, plugins)} onToggle={(on) => onToggle(plugin, on)} />)}
       </ul>
     </>
   );
@@ -559,7 +605,7 @@ export function PluginDetail({ plugin, onToggle, onFinish, notify }: { plugin: P
               <span className="id">{plugin.id}</span>
             </p>
           </div>
-          <PluginSwitch plugin={plugin} onToggle={onToggle} label={plugin.enabled ? "On" : "Off"} />
+          <PluginSwitch plugin={plugin} onToggle={onToggle} state />
         </div>
         {plugin.description && <p className="lead">{plugin.description}</p>}
         {status && (
@@ -602,15 +648,24 @@ export function PluginDetail({ plugin, onToggle, onFinish, notify }: { plugin: P
   );
 }
 
+/**
+ * A plugin's page whose plugin is not in the list: not installed, unless the local plugins can't be read now, which is
+ * said instead (one may be installed and not shown).
+ */
+export function MissingPlugin({ unknownLocal }: { unknownLocal?: string | undefined }) {
+  if (unknownLocal) return <p className="error">Local plugins are unknown now: {unknownLocal}. This one may be installed and not shown until they can be read.</p>;
+  return <p className="muted">No plugin of this id is installed.</p>;
+}
+
 /** Settings → Plugins → one plugin (`/settings/plugins/:id`): its page, kept current as the list is. */
 export function PluginPage({ id, notify }: { id: string; notify: (text: string, warning?: boolean) => void }) {
-  const { plugins, error, toggle, finish, dialog } = usePlugins(notify);
+  const { plugins, unknownLocal, error, toggle, finish, dialog } = usePlugins(notify);
   const plugin = plugins?.find((each) => each.id === id);
   const back = { href: "/settings", label: "Settings" };
   return (
-    <Page title={plugin?.label ?? (plugins ? `No plugin ${id}` : id)} back={back}>
+    <Page title={plugin?.label ?? (plugins && !unknownLocal ? `No plugin ${id}` : id)} back={back}>
       {error && <p className="error" role="alert">{error}</p>}
-      {plugins && !plugin && <p className="muted">No plugin of this id is installed.</p>}
+      {plugins && !plugin && <MissingPlugin unknownLocal={unknownLocal} />}
       {plugin && <PluginDetail plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} notify={notify} />}
       {dialog.element}
     </Page>
