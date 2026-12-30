@@ -315,10 +315,11 @@ function serviceOver(supervisor: Supervisor, options: { file?: string; services?
 }
 
 /** A fake supervisor: its state, and who supervises a pid (`supervision`, `none` by default). */
-function fakeSupervisor(state: SupervisorState, owner?: Supervising | "unknown", supervision: Awaited<ReturnType<Supervisor["supervision"]>> = "none") {
+function fakeSupervisor(state: SupervisorState, owner?: Supervising | "unknown", supervision: Awaited<ReturnType<Supervisor["supervision"]>> = "none", commands: Record<string, string> = {}) {
   const asked: string[] = [];
   const supervisor: Supervisor = {
     manager: "launchd", unusable: async () => undefined, state: async () => ({ ...state }), supervisorOf: async () => owner, supervision: async () => supervision, linger: async () => undefined,
+    commandOf: async (file) => commands[file],
     load: async () => { asked.push("load"); }, stop: async () => { asked.push("stop"); }, restart: async () => { asked.push("restart"); },
     unload: async () => { asked.push("unload"); }, reread: async () => { asked.push("reread"); },
   };
@@ -374,8 +375,14 @@ test("Opus B-M2: a service file of house start for this state folder elsewhere (
   expect(await stopOver(serviceOver(none.supervisor, { services: services({ user: [found(`${HOME}/Library/LaunchAgents/local.mine.plist`)] }) }), none.asked))
     .toBe(`Household (pid 77) runs under the service ${HOME}/Library/LaunchAgents/local.mine.plist, which starts it again when it exits: nothing was stopped. Stop it the way that service was set up`);
   expect(await stopOver(serviceOver(none.supervisor, { services: services({ system: [found("/Library/LaunchDaemons/other.plist", { stateDir: "/srv/other-state" })] }) }), none.asked)).toBe("✓ Household stopped (pid 77)");
-  expect(await stopOver(serviceOver(none.supervisor, { services: services({ unchecked: ["/Library/LaunchDaemons/com.vendor.plist"] }) }), none.asked))
-    .toBe("whether a service runs Household (pid 77) can't be told (/Library/LaunchDaemons/com.vendor.plist can't be read here, so whether it runs this Household can't be told), and one would start it again: nothing was stopped. `house service status` says what runs");
+  const unreadable = "whether a service runs Household (pid 77) can't be told (/Library/LaunchDaemons/com.vendor.plist can't be read here, so whether it runs this Household can't be told), and one would start it again: nothing was stopped. `house service status` says what runs";
+  expect(await stopOver(serviceOver(none.supervisor, { services: services({ unchecked: ["/Library/LaunchDaemons/com.vendor.plist"] }) }), none.asked)).toBe(unreadable);
+  // A root-only file its manager has under its name (a VPN's daemon, say): told by that command; one naming house is not.
+  const vendor = (command: string) => fakeSupervisor({ loaded: false }, undefined, "none", { "/Library/LaunchDaemons/com.vendor.plist": command });
+  const vpn = vendor("/usr/local/bin/vpnd /usr/local/bin/vpnd");
+  expect(await stopOver(serviceOver(vpn.supervisor, { services: services({ unchecked: ["/Library/LaunchDaemons/com.vendor.plist"] }) }), vpn.asked)).toBe("✓ Household stopped (pid 77)");
+  const ours = vendor(`/bin/sh -c exec ${HOUSE} start`);
+  expect(await stopOver(serviceOver(ours.supervisor, { services: services({ unchecked: ["/Library/LaunchDaemons/com.vendor.plist"] }) }), ours.asked)).toBe(unreadable);
   expect(await stopOver(serviceOver(none.supervisor, { services: services({ unclear: [`${HOME}/Library/LaunchAgents/runner.plist`] }) }), none.asked))
     .toBe(`whether a service runs Household (pid 77) can't be told (${HOME}/Library/LaunchAgents/runner.plist runs \`house\` some way Household doesn't read, so whether it runs this Household can't be told), and one would start it again: nothing was stopped. \`house service status\` says what runs`);
 });
@@ -390,7 +397,8 @@ const NOT_LOADED = `print) echo 'Could not find service "dev.agents-household.ho
 
 test("GPT B1, through the real launchd adapter (stub launchctl and ps): a job of the user's above the Household as a wrapper refuses; a process only under launchd is clear; launchctl list or ps failing can't be told", async () => {
   const dir = tempDir();
-  const launchctl = (list: string) => stub(dir, `launchctl-${Math.random().toString(36).slice(2)}`, `case "$1" in\n ${NOT_LOADED}\n list) ${list}; exit 0;;\nesac\nexit 1`);
+  // Its own job not loaded; local.wrapper runs `sh -c "house start"`.
+  const launchctl = (list: string) => stub(dir, `launchctl-${Math.random().toString(36).slice(2)}`, `[ "$2" = gui/501/local.wrapper ] && { printf '\\targuments = {\\n\\t\\t/bin/sh\\n\\t\\t-c\\n\\t\\thouse start\\n\\t}\\n'; exit 0; }\ncase "$1" in\n ${NOT_LOADED}\n list) ${list}; exit 0;;\nesac\nexit 1`);
   const ps = (table: string) => stub(dir, `ps-${Math.random().toString(36).slice(2)}`, `printf '${table}'`);
   const over = (list: string, table: string) => serviceOver(launchdSupervisor({ uid: 501, launchctl: launchctl(list), ps: ps(table) }));
   const wrapped = "printf 'PID\\tStatus\\tLabel\\n30\\t0\\tlocal.wrapper\\n-\\t0\\tcom.other\\n'";
@@ -400,6 +408,8 @@ test("GPT B1, through the real launchd adapter (stub launchctl and ps): a job of
   expect(await stopOver(over("printf 'PID\\tStatus\\tLabel\\n30\\t0\\tdev.agents-household.house\\n'", "    1     0\\n   30     1\\n   77    30\\n"))).toStartWith("Household (pid 77) runs under a login service set up by hand");
   // Reparented to launchd, no job of the user's above it (onboarding's background start): stopped.
   expect(await stopOver(over(wrapped, "    1     0\\n   30     1\\n   77     1\\n"))).toBe("✓ Household stopped (pid 77)");
+  // In a terminal window: only the terminal app's job above it, which restarts nothing.
+  expect(await stopOver(over("printf 'PID\\tStatus\\tLabel\\n40\\t0\\tapplication.com.apple.Terminal.1.2\\n'", "    1     0\\n   40     1\\n   41    40\\n   77    41\\n"))).toBe("✓ Household stopped (pid 77)");
   expect(await stopOver(over("exit 1", "   77     1\\n"))).toBe("whether a service runs Household (pid 77) can't be told (launchctl list didn't answer), and one would start it again: nothing was stopped. Try again in a moment; `house service status` says what runs");
   const psFails = serviceOver(launchdSupervisor({ uid: 501, launchctl: launchctl(wrapped), ps: stub(dir, "ps-fails", "echo 'ps: no' >&2; exit 1") }));
   expect(await stopOver(psFails)).toBe("whether a service runs Household (pid 77) can't be told (ps didn't answer: ps: no), and one would start it again: nothing was stopped. Try again in a moment; `house service status` says what runs");

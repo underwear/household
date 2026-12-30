@@ -401,10 +401,13 @@ Decisions (refuse rather than track):
   status or a hang is exit 1. It asks only when sure nothing supervises that Household (`LoginService.supervising`,
   reads only): its own job running it, or loaded (systemd: running) for this state folder while one outside it holds the
   lock; any service file of `house start` for this state folder, the user's or the system's (a system LaunchDaemon is
-  in no `launchctl list` of the user's), and any it can't read or doesn't read; then `Supervisor.supervision`, the
-  process's own supervisor, itself or a wrapper above it (launchd: a user job at the pid or a parent, up to pid 1, from
-  `launchctl list` and `ps`; systemd: the innermost unit of its cgroup, refused when its command runs `house start` or
-  it is the main process, unknown when it says neither, clear only in no service but the user manager). Anything
+  in no `launchctl list` of the user's), any whose command isn't read, and any it can't read unless its manager has a
+  command for it under the file's name that never names `house` (`Supervisor.commandOf`: a VPN's root-only plist);
+  then `Supervisor.supervision`, the process's own supervisor, itself or a wrapper above it (launchd: a user job at the
+  pid or a parent, up to pid 1, from `launchctl list` and `ps`, refused when its command names `house`, unknown when
+  it doesn't, skipped when it is an app Launch Services opened, `application.*`; systemd: the innermost unit of its
+  cgroup, refused when its command runs `house start` or it is the main process, unknown when it says neither, clear
+  only in no service but the user manager). Anything
   unclear refuses, but launchd's exact "Could not find domain for user gui: <uid>" (no gui session: no login agent can
   run). It never changes a service. Nothing running, or a command holding the lock, is exit 0. A daemon from before
   `/stop` (the control socket's 404) is told apart and not stopped. It is the owner's CLI alone: `/stop` is a control

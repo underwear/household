@@ -79,6 +79,7 @@ function machine(options: Machine = {}) {
     reread: async () => { asked.push("reread"); },
     supervisorOf: async () => options.owner,
     supervision: async () => options.supervision ?? "none",
+    commandOf: async () => undefined,
     linger: async () => undefined,
   };
   const io: ServiceFiles = {

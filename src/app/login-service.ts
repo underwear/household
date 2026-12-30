@@ -468,7 +468,14 @@ export function createLoginService(deps: LoginServiceDeps) {
     ];
     if (here.length) return { by: "other", name: here.join(" and ") };
     if (found.unclear?.length) return { by: "unknown", why: `${found.unclear.join(", ")} ${found.unclear.length === 1 ? "runs" : "run"} \`house\` some way Household doesn't read, so whether ${found.unclear.length === 1 ? "it runs" : "one runs"} this Household can't be told` };
-    if (found.unchecked.length) return { by: "unknown", why: `${found.unchecked.join(", ")} can't be read here, so whether ${found.unchecked.length === 1 ? "it runs" : "one runs"} this Household can't be told` };
+    // A file it can't read (a root-only system plist) is told by what its manager has for it under its name: a command
+    // that never names `house` is someone else's. Not found, or one that does: can't be told.
+    const untold: string[] = [];
+    for (const each of found.unchecked) {
+      const command = await supervisor.commandOf(each);
+      if (command === undefined || /house/i.test(command)) untold.push(each);
+    }
+    if (untold.length) return { by: "unknown", why: `${untold.join(", ")} can't be read here, so whether ${untold.length === 1 ? "it runs" : "one runs"} this Household can't be told` };
     const owner = await supervisor.supervision(pid);
     if (owner === "none") return undefined;
     if ("unknown" in owner) return { by: "unknown", why: owner.unknown, ...(owner.lasting ? {} : { passing: true as const }) };
