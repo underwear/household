@@ -483,12 +483,22 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   over the placeholder `app/release-scout-images.json` only when it goes with the image lock (`scoutLockProblem`), and
   the release publishes it in `SHA256SUMS`. `house images` and `house doctor` list them read-only
   (`app/scout-images.ts`: compiled, the embedded lock; a clean release-tag checkout, the published one; another
-  checkout, its folder; a missing folder, unavailable): nothing runs on them yet. Before scouts boot them (P1.3): the
-  Codex bridge passes its child a fixed list of variables, without `PLAYWRIGHT_BROWSERS_PATH`
-  (`plugins/codex/image/entrypoint.ts`), so a command Codex runs looks for browsers in a fresh home's cache; the fix
-  belongs there, and must hold for both harnesses through their real launch. And Playwright launches Chromium with its
-  own sandbox off by default: decide and test the browser sandbox policy inside the real VM before scouts browse
-  untrusted pages. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
+  checkout, its folder; a missing folder, unavailable); `house images pull` pulls them as it pulls harness images.
+  Every scout boots its harness's (see Scouts below). **Household's Playwright defaults** (`shim/household-playwright.cjs`):
+  the global `playwright` and `playwright-core` (Node's global folder) and the `playwright` command are the shim, not the
+  package (the `scout-image` repo rule checks the three links). It sets `PLAYWRIGHT_BROWSERS_PATH` to the image's
+  browsers before the package loads unless one is set, so a command finds them with no variable, as a harness that
+  passes its commands a fixed list of variables has it (the Codex bridge's, `plugins/codex/image/entrypoint.ts`) and
+  in a run's empty home: the fix is the image's, the same for every harness. Each browser type's launchers default to
+  Household's proxy for both schemes, with its credentials, from `HTTPS_PROXY`/`HTTP_PROXY` (Chromium takes no
+  credentials from the environment, and a managed policy can carry none, so a launcher default it is; guest services
+  play no part), and to Chromium's own sandbox off; a launch's own options win. **The Chromium sandbox stays off**, as
+  Playwright has it: the microVM is the boundary Household enforces, and a renderer escape lands as the agent's user,
+  which the scout's own agent already is (untrusted by design, with sudo in its VM); what such an escape could reach
+  (the run's values in its tmpfs, the hosts its network allows) the agent reaches anyway, and the proxy and gateway
+  hold for both. Turning it on would need unprivileged user namespaces or a setuid helper in a guest kernel Household
+  doesn't control, and a launch that fails there would fail every scout. `tools.sh --check` opens a page with no
+  `PLAYWRIGHT_BROWSERS_PATH` and an empty home too. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
   `playwright/`, then `browsers.lock` from the new playwright-core's `browsers.json` and download paths, each archive
   hashed) and keep `tools.sh` and `test/scripts/scout-image.test.ts` in step.
 - **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
@@ -910,7 +920,14 @@ Three checks, each in its own place:
    (`core/network-policy.ts`) says where an allowed name may resolve: an owner's exact allowlist entry may reach a
    private address; wildcards and permanent grants reach public addresses only; a regular bot's or sideworker's
    temporary grant is pinned to the addresses shown on the owner's card (a scout's to the public addresses its approved
-   name resolves to, see below). A denied bot gets one short line; the reason goes to the log.
+   name resolves to, see below). A denied bot gets one short line; the reason goes to the log. Besides CONNECT, an
+   absolute-form `http://` request to port 80 (scouts v2 amendment 8; scouts get `HTTP_PROXY`) is judged by the same
+   `decide()` as `host:80` and screened the same way (`Connection.place`, shared with tunnels), then sent on in origin
+   form (`forward`): never to the interceptor, so no secret is ever filled in over plain HTTP (a placeholder stays a
+   placeholder); `Proxy-Authorization`, `x-household-token`, the hop-by-hop headers and whatever `Connection` names are
+   stripped, `Host` is the target's, `Connection: close` (one request per connection); a body needs a Content-Length
+   within `PLAIN_MAX_BODY` (8 MiB; any Transfer-Encoding is refused); the answer is passed back as it comes. Its log
+   line is `host:80` with `plain: true`, never the path. CONNECT to port 80 is still a tunnel.
 2. **Caller (relay, `infra/relay-server.ts`).** The relay identifies the bot by its token, drops every
    `x-household-*` header the bot sent, sets the house, bot and agent-API secret itself, and limits open requests and
    body size per bot.
@@ -2059,12 +2076,30 @@ VM-booting keeper for `SourceValues`' suites.
   fails ends the request (the scout told), and `parent_send` is refused. The record keeps each secret's
   hosts as approved (`secretHosts`, marked `dropped` once taken away) for the owner's views. A scout's VM mounts its run's empty home and Household's scout skill alone, read-only
   (`SCOUT_SKILLS`, `src/scout-skills/household-scout-run`; `pet-plane.ts` refuses to make one without it), never the
-  workspace's skills. Until the standard scout image (P1.3) it boots its harness's image, named by `app/scout-image.ts`
-  (`scoutImageOf`: the seam P1.3 switches; a release's pinned config digest, whole, or `built: "checkout"` with no
-  digest claimed). The card's image is the runtime's own resolution (`ScoutDeps.image` → `PetPlane.scoutImage` →
-  `ContainerRuntime.imageSource`, once per image and process), and `pet-plane.ts` refuses a scout VM whose image is not
-  the one approved (a pin the cached prepared image is not, after a failed pull, is prepared afresh for that scout alone), with a setup that only links `/work`. Its messages reach the calling bot only
-  after the owner passes them; text is masked for its values first. Earlier releases' scouts are inert: the frozen
+  workspace's skills. It boots its harness's standard scout image (`household-scout-<harness>`), never the harness's:
+  the card's image is the runtime's own resolution (`ScoutDeps.image` → `PetPlane.scoutImage` →
+  `ContainerRuntime.scoutImageSource`, once per image and process: a release's scout-lock config digest, whole, or
+  `built: "checkout"` with no digest claimed; `app/scout-image.ts` `scoutImageOf` reads the embedded scout lock for a
+  runtime that can't say). After Run and before anything is placed, `ScoutDeps.imageReady` makes that image ready off
+  the reload queue (`app/scout-images.ts` `ScoutImageReadiness`, keyed by `scoutImageKey`: the image, release and digest
+  the card froze; `PetPlane.prepareScoutImage` → `MicrosandboxRuntime.prepareScoutImage`: a held pin only inspected, a
+  cold one pulled by digest, a checkout's built from `src/scout-image` `FROM` the harness image as resolved,
+  `--build-arg AGENT_IMAGE`). Runs waiting for one key share one preparation, each on its own signal (its run's end, via
+  `Scouts.controls`); the last waiter leaving aborts it (msb's pull killed, no further try), and the daemon's stop drains
+  it (`ScoutImageReadiness.stop` after `Scouts.stop`). The daemon prefetches each scouts-on workspace's image after each
+  reload (a waiter until the stop). What was made ready must be the image approved (`sameScoutImage`: a pin by its
+  config digest, a build only as built here), checked again in the reload: `PetPlane.vm` takes the prepared image
+  (`Pet.scout.prepared`) and never prepares, pulls or builds for a scout; right before the create, a bounded
+  `inspectImage` (never a pull, `--pull never`) refuses one gone or of other bytes (`ScoutImageMissing`, outcome
+  `image-missing`). A create that fails is that scout's alone (`ScoutCreateFailed`, `create-failed`): its unfinished VM
+  removed on its lineage, the reload going on; a bot's create failure is still the reload's. The daemon hands every
+  scout placement failure to `Scouts.placementFailed`, and the run ends after its launch with no task. A scout's VM has
+  no Docker disk (label `household.disk=none`: no disk in monitoring or in `deleteVm`), no guest services and no setup
+  or on-start exec (`ContainerSpec.noGuestServices`, `noEnvironmentPhases`; the trust setup and the skill links still
+  run); its image carries `/work`. Its environment adds `HTTP_PROXY`/`http_proxy` (bots' stays as it was). Its task goes
+  through the send gate (`Delivery.gateSend` before it can be placed, `openSend` with its task first, then what was
+  kept, at most `GATE_MAX`; `dropSend` when it ends without it): the gate orders delivery and approves nothing. Its
+  messages reach the calling bot only after the owner passes them; text is masked for its values first. Earlier releases' scouts are inert: the frozen
   reader (`infra/legacy-scout-config.ts`) parses their sections and `House.legacyScouts` carries names and counts only;
   `app/old-scouts.ts` lists them (`/api/scouts-legacy`) and keeps the one-time notice (KV `scouts.legacy-notice.v1`);
   run rows from before are kept as read, and new rows carry a v0.28-readable `definition` and `capabilities: []`.

@@ -27,6 +27,8 @@ The bot that started a scout can see how it is doing: how many steps it took, wh
 
 Either way a scout reaches public addresses only, never your local network or this computer, and always the hosts of its harness's provider (the card lists them). Mid-errand it can ask you for one more host, for that run only. Only your own start (below) may open every port.
 
+Plain `http://` sites on port 80 work too, in its browser and its command-line tools, under the same rules. Household passes such a request on as it is and never fills a secret into it: a secret's placeholder sent over plain HTTP stays a placeholder, since anyone on the way could read it. Its body is limited (8 MiB), and the scout's own proxy credentials never go with it.
+
 ## What it brings along
 
 **Workspace secrets, as placeholders.** A bot can name a workspace secret only if you turned on **Scouts may use** for it in **Secrets**. That switch is separate from **Hide from bots**: allowing scouts to use a secret changes nothing about which bots get it, and a secret only scouts should use is one you hide from bots (you can choose both when you add it). The scout gets a placeholder, never the token, and Household fills in the real value only on the secret's own hosts that the scout's network reaches, as the card showed. A host you allow later fills none in. Turning **Scouts may use** off, or changing where a secret goes, takes effect at once, even for a scout already running, and a secret taken away from a running scout stays away for the rest of that run; one taken away while a scout is still starting stops that start, even if you allow it again before the scout is up. A change to its hosts, header or variable turns the switch off for good, until you allow it again, even if you change it back, and even when you make the change with `house` while Household is stopped; a new value is just a rotation. Deleting a workspace takes its switches with it. A secret from a credential source, such as a [GitHub App](../github-app/), is never a scout's.
@@ -42,6 +44,12 @@ Since nothing of yours is in a scout but what you approved, give it the least: a
 You can start a scout without a bot: **Start a scout** on the Scouts page, or `house scout run`. It takes the same task, network, secrets and data, needs no card, may open every port, and its thread opens beside a bot of yours, which hears nothing of it: no status, no request, no report. When such a scout needs another credential, it asks you directly, privately; if what you give can't be confirmed or put into its VM, the request ends and the scout is told; nothing is sent again by itself. It has no bot to send its report to: it shows you its work in its thread. Since there is no card, Household tells you when you start it which secrets will be filled in on which hosts, and which won't because their hosts are outside its network.
 
 A run holds CPU and memory from the moment it waits for **Run**; see [Resources](../resources/).
+
+## How long it takes to start
+
+A scout boots its harness's standard scout image, which already holds its browser and tools: nothing is installed when it starts, and it runs no Docker. Once you press **Run**, the image is made ready first: when it is on your computer already, that is a quick check, and its VM boots in seconds. The first scout after an update, or after the image was removed, downloads it first (several hundred megabytes, once per release; Household usually has it ahead of time, see [Operating](../operating/)). Its card says what is happening. While it downloads, everything else goes on: your bots, other workspaces, restarts. Two scouts waiting for the same image share one download; stopping one leaves the other's download going, and the download stops once no scout waits for it.
+
+If the image goes missing between that check and its VM's start, the scout doesn't start and its card says so; run it again. A scout whose VM can't be made ends on its own, and a bot starting at the same time still starts. What you write in a scout's thread while it starts waits, and reaches it after its task.
 
 ## Scouts before v0.29
 
