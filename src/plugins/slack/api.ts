@@ -76,9 +76,10 @@ export async function slackCall(transport: SlackTransport, base: string, token: 
       headers: { Accept: "application/json", Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded" },
     });
   } catch (error) {
-    // Never reached Slack (no address, the connection refused): it was not sent. Anything else (a time-out, a cut
-    // connection) may have reached it.
-    const unsent = /does not resolve|may not reach|\((ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EAI_FAIL|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EHOSTDOWN|EADDRNOTAVAIL)\)/.test(error instanceof Error ? error.message : "");
+    // Never reached Slack (no address, the connection refused, or failed before anything was written: `ctx.net`'s
+    // `unsent`, an own property of its error): it was not sent. Anything else (a time-out, a cut connection) may have.
+    const flagged = !!error && typeof error === "object" && Object.hasOwn(error, "unsent") && (error as { unsent?: unknown }).unsent === true;
+    const unsent = flagged || /does not resolve|may not reach|\((ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EAI_FAIL|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EHOSTDOWN|EADDRNOTAVAIL)\)/.test(error instanceof Error ? error.message : "");
     return unsent ? { kind: "request", unsent: true } : { kind: "request" };
   }
   try {

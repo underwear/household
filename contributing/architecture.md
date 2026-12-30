@@ -77,7 +77,16 @@ web (own package) ──► /api of the daemon; types from src/
   alone), so a replacement's new hosts are shown at `house plugin add`. The seam is `OutboundIO`'s resolver and dialer,
   below every rule; `HOUSEHOLD_OUTBOUND_ORIGINS` sends a named host to a local test server. A socket's close waits
   `NET_CLOSE_WAIT_MS` for the server's answer, then is cut; `ping`, `onPong` and `terminate` let a messenger tell a dead
-  connection.
+  connection. No connection is kept (Bun pools kept ones process-wide, never per plugin, and nothing can empty its
+  pool), so a reset while one opens is met by one retry instead: the dialer says a failure sent nothing
+  (`DialFailure.unsent`: over TLS before the certificate was checked or when its name was refused, which Bun does on
+  every handshake before it writes the request; over a test origin's http, refused) and `ctx.net.fetch` dials it again
+  once after a jitter (`NET_RETRY_JITTER_MS`), within its time; one the plugin marks `idempotent` (Telegram's `get…`
+  methods) after any failure before an answer. The retry is pinned and admitted again (manifest, a fresh screening,
+  the generation, a monotonic deadline) before it counts as dispatched. Never a stream body, never twice, never with
+  less than half its time left; the options are read once, at the call. A failure that went nowhere carries
+  `unsent: true`, which messengers read for their `postFailure` (`unreachable`; any other connection failure is
+  `uncertain`, and Telegram words it "connection lost").
   `ctx.kv` (grant `storage`) is the records' key-value store through the host: `p.<id>.` keys and the exact keys and
   prefixes `LEGACY_GRANTS[<id>].kv` names (`list` only within its own or a granted prefix); a set of one of the five
   `house.connectors.<kind>.v1` lists passes the fail-closed shape check (`core/connector-lists.ts`, the shapes the

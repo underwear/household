@@ -212,6 +212,11 @@ test("Web API: a call that takes too long is request_failed; file redirects fail
   expect(await classOf(answering(() => new Response("bad gateway", { status: 502 })))).toBe("uncertain");
   expect(await classOf(answering(() => Response.json({ ok: false, error: "channel_not_found" })))).toBe("refused");
   expect(await classOf({ fetch: () => Promise.reject(new Error("plugin Slack could not reach slack.com (ECONNREFUSED)")), socket: (url) => bunTransport().socket(url) })).toBe("unreachable");
+  // A reset: sent nothing only when ctx.net says so (`unsent`, its error's own property: the connection failed before the
+  // request was written); else it may have reached Slack.
+  const reset = (unsent: boolean): SlackTransport => ({ fetch: () => Promise.reject(Object.assign(new Error("plugin Slack could not reach slack.com (ECONNRESET)"), unsent ? { unsent } : {})), socket: (url) => bunTransport().socket(url) });
+  expect(await classOf(reset(true))).toBe("unreachable");
+  expect(await classOf(reset(false))).toBe("uncertain");
 
   const fake = fakeSlack();
   stops.push(() => fake.stop());
