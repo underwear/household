@@ -8,7 +8,7 @@ export class UsageError extends HouseholdError {}
 
 /** The word a command's lines start with in the usage, for the words that name it otherwise (the code's, old forms). */
 const WORDS: Record<string, string> = {
-  pet: "bot", house: "workspace", scouts: "scout", capabilities: "capability",
+  pet: "bot", house: "workspace", scouts: "scout",
   create: "workspace", allow: "workspace", disallow: "workspace", show: "workspace", delete: "workspace", revoke: "workspace",
 };
 

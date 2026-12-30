@@ -35,8 +35,7 @@ test("an address-only edit writes the preview settings alone: no switch made exp
   const house = (await config.load()).houses.find((each) => each.name === "work")!;
   expect(house.features).toEqual({ scouts: true });
   expect(house.preview).toEqual({ bindAddress: "127.0.0.1", publicHost: "localhost" });
-  expect(house.scouts ?? []).toEqual([]);
-  expect(house.capabilities ?? []).toEqual([]);
+  expect(house.legacyScouts).toBeUndefined();
   expect(readFileSync(paths.configFile, "utf8")).toContain("scouts: true # mine");
 });
 
@@ -46,5 +45,5 @@ test("a combined edit writes only the switch asked for, beside the preview setti
   const house = (await config.load()).houses.find((each) => each.name === "work")!;
   expect(house.features).toEqual({ scouts: true, sideworkers: false });
   expect(house.preview).toEqual({ bindAddress: "0.0.0.0", publicHost: "mac-mini.local" });
-  expect(house.scouts ?? []).toEqual([]);
+  expect(house.legacyScouts).toBeUndefined();
 });

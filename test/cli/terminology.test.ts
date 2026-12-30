@@ -44,7 +44,7 @@ test("which options take a value comes from the parser's own options: every bool
   // A boolean never takes the number after it: the number is an operand.
   expect(read(["secret", "set", "work", "x", "--keep-value", "-100"]).operands).toEqual(["secret", "set", "work", "x", "-100"]);
   expect(read(["secret", "set", "work", "x", "--keep-value", "-100"]).values["keep-value"]).toBe(true);
-  for (const flag of ["--keep-keys", "--drop-keys", "--keep-files", "--delete-files", "--json", "--force"]) {
+  for (const flag of ["--open", "--all-ports", "--dismiss", "--keep-files", "--delete-files", "--json", "--force"]) {
     expect(cliArgs(["x", flag, "-7"], OPTIONS).marked.has(2)).toBe(true);
   }
 });

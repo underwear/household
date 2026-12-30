@@ -50,7 +50,7 @@ import { daemonWatch } from "./telegram/setup-watch";
 import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
-import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
+import { FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { editOrRoute, type EditPlan } from "../app/config-writes";
 import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "./stores";
@@ -119,6 +119,12 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  one there too; removing a host, or any other change, keeps it. With no option, the
                                  new value from stdin (piped in; nothing piped: nothing changes)
   house secret rm <workspace> <name>         remove a secret
+  house secret bots <workspace> <name> show|hide
+                                 hide: no bot or sideworker gets it, not even as a placeholder (show: they all do)
+  house secret scouts <workspace> <name> on|off
+                                 on: a bot may name it for a scout on a Run card you approve, and the scout gets its
+                                 placeholder, filled in on its hosts; a change to its hosts, header or variable turns it
+                                 off again (a new value keeps it on)
 ${SOURCE_USAGE}
   house workspace create <workspace>           add a workspace
   house workspace allow|disallow <workspace> <host>
@@ -170,13 +176,12 @@ ${PLUGIN_USAGE}
 ${INBOX_USAGE}
 ${VOLUME_USAGE}
 ${FEATURES_USAGE}
-${CAPABILITY_USAGE}
 ${SCOUT_USAGE}
 ${MIGRATE_USAGE}`;
 
 const USAGE = `usage:
 ${COMMANDS}
-  --json on features, capability and scout commands and house skills cat: what the daemon answered, as JSON: a
+  --json on features and scout commands and house skills cat: what the daemon answered, as JSON: a
                                  file's or a screen's exact text, which the plain form shows with its controls as codes
   house <command> --help (or house help <command>): that command's lines only`;
 
@@ -610,7 +615,7 @@ async function main(argv: string[]): Promise<void> {
   // A bot that cannot run holds up nothing else: the daemon's reload says which, and why (its warnings).
   if (command === "reload" && args.length === 0) return notifyDaemon(paths);
   // The old secret files: an agent's key and a bot's token moved into household.yaml.
-  if (command === "secret" && args.length > 0 && !["add", "set", "rm", "source"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
+  if (command === "secret" && args.length > 0 && !["add", "set", "rm", "source", "bots", "scouts"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
   if (command === "key" && args[0] === "add" && args.length === 2 && values.provider) {
     const houses = keyWorkspaces(values.houses);
     const value = await keyValue(values.value);
@@ -702,6 +707,25 @@ async function main(argv: string[]): Promise<void> {
     });
     say(`secret '${args[1]}/${args[2]}' changed`);
     return via === "here" ? notifyDaemon(paths) : undefined;
+  }
+  // The two switches, each on its own (amendment 5): hidden from bots (household.yaml, also without a daemon), and
+  // "Scouts may use" (the owner's record in Household's database: through the running daemon).
+  if (command === "secret" && args[0] === "bots" && args.length === 4) {
+    if (args[3] !== "show" && args[3] !== "hide") throw new UsageError("house secret bots <workspace> <name> show|hide");
+    const visible = args[3] === "show";
+    const { via } = await edit({
+      daemon: async (send) => { await send({ method: "PUT", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}/bots`, body: { visible }, expects: "secrets" }); },
+      here: async (store) => { await store.setSecretHidden(args[1]!, args[2]!, !visible); },
+    });
+    say(visible ? `secret '${args[1]}/${args[2]}' goes to every bot again (a placeholder, from their next VM)` : `secret '${args[1]}/${args[2]}' is hidden from bots and sideworkers`);
+    return via === "here" ? notifyDaemon(paths) : undefined;
+  }
+  if (command === "secret" && args[0] === "scouts" && args.length === 4) {
+    if (args[3] !== "on" && args[3] !== "off") throw new UsageError("house secret scouts <workspace> <name> on|off");
+    const on = args[3] === "on";
+    await api(paths, "PUT", `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}/scouts`, { on });
+    say(on ? `scouts may use '${args[1]}/${args[2]}': a bot may name it on a Run card, filled in on its hosts` : `scouts may no longer use '${args[1]}/${args[2]}': a run using it no longer gets it filled in`);
+    return;
   }
   if (command === "secret" && args[0] === "rm" && args.length === 3) {
     const { via } = await edit({
