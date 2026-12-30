@@ -316,7 +316,7 @@ async function started(f: HouseholdFixture) {
   f.runtime.output = () => "READY";
   const daemon = await f.start();
   await waitFor(() => f.runtime.containers.has(vmOf(FIXTURE.worker)), 5000);
-  const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scouts/meter/runs`, { task: "Read the meter" });
+  const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"] });
   expect(answer!.status).toBe(201);
   const scout = (answer!.body as { id: string }).id;
   await waitFor(() => f.runtime.containers.has(vmOf(scout)), 5000);

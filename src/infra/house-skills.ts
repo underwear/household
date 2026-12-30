@@ -20,6 +20,16 @@ export const GUEST_SKILLS = "/opt/household/skills";
 export const BUILTIN_SKILLS = COMPILED ? join(releaseShare(), "builtin-skills") : fileURLToPath(new URL("../builtin-skills", import.meta.url));
 export const GUEST_BUILTIN_SKILLS = "/opt/household/builtin-skills";
 /**
+ * The one skill a scout run gets (amendment 9): a folder holding only `household-scout-run`, mounted read-only where a
+ * VM's skills are (`GUEST_SKILLS`), with nothing else beside it (no workspace skills, no built-in or plugin tree). In this
+ * repository, or in a release's `share/`.
+ */
+export const SCOUT_SKILLS = COMPILED ? join(releaseShare(), "scout-skills") : fileURLToPath(new URL("../scout-skills", import.meta.url));
+/** The scout skill's own folder name in `SCOUT_SKILLS`. */
+export const SCOUT_SKILL = "household-scout-run";
+/** Whether `root` holds Household's scout skill: a scout's VM is never made without it (no fallback). */
+export const scoutSkillPresent = (root: string): boolean => existsSync(join(root, SCOUT_SKILL, "SKILL.md"));
+/**
  * The folder VMs mount at `GUEST_BUILTIN_SKILLS`: Household's own skills and its active plugins' copied there (in the
  * state folder, never mounted writable, never backed up: app/skills-assembly.ts builds it at each reload).
  */

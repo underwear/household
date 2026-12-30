@@ -3,10 +3,9 @@ import { Scouts } from "../../src/app/scouts";
 import { memoryAgents, seedAgents } from "../agent-records-helpers";
 import type { ScoutDeps } from "../../src/app/scouts";
 import type { ScoutFile, ScoutRun } from "../../src/core/scouts";
-import { scoutDefinitionSchema } from "../../src/infra/config-schema";
 import { waitFor } from "../helpers";
 
-const definition = { ...scoutDefinitionSchema.parse({ name: "browser", title: "Browser", description: "Test" }), agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
+const definition = { name: "browser", title: "Browser", description: "Test", instructions: "", capabilities: [], agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
 const files: ScoutFile[] = [{ id: "file-1", type: "pdf", size: 184320, sha256: "aa" }, { id: "file-2", type: "html", size: 12288, sha256: "bb" }];
 
 /** A running scout whose owner cards are answered in order by `answers` (undefined: left open). */
@@ -17,7 +16,7 @@ function fixture(answers: ("yes" | "no")[], names: Record<string, string> = { "f
   const deps: ScoutDeps = {
     registry, configured: async () => ({ daemon: {}, keys: [], secrets: [], houses: [] }),
     place: () => { throw new Error("not called"); }, choose: async (_caller, card) => { cards.push(card.text); return answers.shift(); },
-    prepare: async () => undefined, launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {},
+    prepare: async () => { throw new Error("not called"); }, harness: () => ({ problem: "not called" }), access: { eligible: () => ({ ok: false as const, reason: "not called" }), allowed: () => false }, launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {},
     send: (_h, _p, text) => { sent.push(text); }, secret: async () => {}, log: () => {},
     collect: async () => files, fileNames: async () => names,
     passFiles: async (_r, ids) => { passed.push(ids); return ids.map(id => `/home/agent/inbox/scout-${id}`); },

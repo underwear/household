@@ -1,4 +1,5 @@
-import { SECRET_HOSTS_MAX } from "../core/secrets";
+import { isSourceManaged, SECRET_HOSTS_MAX } from "../core/secrets";
+import type { ScoutSecretAccess } from "./scout-secret-access";
 import { randomBytes } from "node:crypto";
 import type { ConnectorSummary } from "../core/connectors";
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
@@ -195,6 +196,8 @@ export interface WebRoutesDeps {
   laterKeepers?: () => { id: string; label: string; removed?: true }[];
   /** Update gateway secret rules without restarting pet sessions. */
   applySecrets?: () => Promise<unknown>;
+  /** "Scouts may use" (app/scout-secret-access.ts): the owner's record of the secrets a bot may name for a scout. */
+  scoutAccess?: Pick<ScoutSecretAccess, "allowed" | "set">;
   petStates: () => Promise<PetStatus[]>;
   /** A key's allowance as its provider last said it (the gateway's meter); undefined when it never did. */
   allowances?: (key: string) => Allowance | undefined;
@@ -318,7 +321,7 @@ const optional = z.string().nullish();
 const petFields = { cpus: petCpuSchema.nullish(), memoryMiB: petMemorySchema.nullish(), enabled: z.boolean().optional(), title: optional, emoji: optional, aliases: z.array(z.string()).nullish(), agent: optional, model: optional, reasoningEffort: optional, mode: optional, settings: z.record(z.string(), z.string().nullable()).nullish(), key: optional, lifecycle: lifecycleSchema.nullish() };
 const newKeyBody = z.strictObject({ name: z.string(), provider: z.string(), value: z.string(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
 const keyBody = z.strictObject({ provider: z.string().optional(), value: z.string().optional(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
-const secretFields = { onlyForCapabilities: z.array(z.string()).nullish(), value: z.string().optional(), hosts: z.array(z.string()).max(SECRET_HOSTS_MAX).optional(), header: optional, env: z.string().optional(), note: optional };
+const secretFields = { value: z.string().optional(), hosts: z.array(z.string()).max(SECRET_HOSTS_MAX).optional(), header: optional, env: z.string().optional(), note: optional };
 // `from`: a secret whose value comes from an account of a plugin's credential source (no value typed, then): one the
 // workspace has (`account`), or a new one by the source's form (`fields`), added only once the secret checks.
 const newSecretBody = z.strictObject({
@@ -631,7 +634,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
   /** A workspace's secrets as the API shows them, likewise. */
   const secretsOf = (household: Household, houseName: string) => {
-    return secretViews(household.houses.find(house => house.name === houseName)!, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)), deps.sources && ((value) => deps.sources!.secretSource(houseName, value)));
+    return secretViews(household.houses.find(house => house.name === houseName)!, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)), deps.sources && ((value) => deps.sources!.secretSource(houseName, value)), deps.scoutAccess && ((secret) => deps.scoutAccess!.allowed(houseName, secret)));
   };
 
   /** After a write to the keys: the reload, and the keys as written. */
@@ -1365,6 +1368,24 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return secretsWritten(await config.updateSecret(houseName!, name!, fields, { variableProblem }), houseName!, `${houseName}/${name} changed`);
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!), houseName!, `${houseName}/${name} removed`)],
+    // The two switches, each on its own (amendment 5): "Hide from bots" (the config's legacy field, read alike by older
+    // releases) and "Scouts may use" (the owner's record in the database, bound to the secret as it is now).
+    ["PUT", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)\/bots$/, async ({ request, params: [houseName, name] }) => {
+      const { visible } = await bodyOf(request, z.strictObject({ visible: z.boolean() }));
+      return secretsWritten(await config.setSecretHidden(houseName!, name!, !visible), houseName!, `${houseName}/${name} ${visible ? "shown to" : "hidden from"} bots`);
+    }],
+    ["PUT", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)\/scouts$/, async ({ request, params: [houseName, name] }) => {
+      const { on } = await bodyOf(request, z.strictObject({ on: z.boolean() }));
+      if (!deps.scoutAccess) throw new HouseholdError("Scouts are unavailable");
+      const household = await config.load();
+      const house = findHouse(household, houseName!);
+      if (!house) throw new NotFoundError("workspace not found");
+      const secret = house.secrets?.find((each) => each.name === name);
+      if (!secret) throw new NotFoundError(`unknown secret '${name}'`);
+      if (on && isSourceManaged(secret.value)) throw new HouseholdError(`secret '${name}' comes from a credential source: scouts never use one`);
+      deps.scoutAccess.set(houseName!, secret, on);
+      return secretsWritten(household, houseName!, `${houseName}/${name}: scouts may ${on ? "" : "no longer "}use it`);
+    }],
     ["POST", /^\/api\/houses$/, async ({ request }) => {
       const { name } = await bodyOf(request, nameBody);
       // Refused while a workspace of that name deleted keeping its accounts has them (orphans), under the config's lock.

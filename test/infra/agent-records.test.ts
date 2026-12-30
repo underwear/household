@@ -87,14 +87,15 @@ test("both old shapes move into the agents' records: each entry a row in its ord
   try { expect(again.agentRecords.list()).toEqual(rows); } finally { again.close(); }
 });
 
-test("the moved runs load as before: a legacy run's blueprint from its template; one left running is cancelled, its cleanup asked", () => {
+test("the moved runs load as they were kept (scouts v2.2 amendment 11: an old run's `template` stays, nothing renamed); one left running is cancelled, its cleanup asked", () => {
   const path = join(tempDir(), "household.db");
   legacy(path);
   const store = new SqliteStore(path);
   try {
     const discarded: string[] = [];
     const scouts = new Scouts({ registry: store.agentRecords, discard: (run: { id: string }) => discarded.push(run.id), now: () => 99 } as never);
-    expect(scouts.run("work", "scout-legacy")).toMatchObject({ blueprint: "general", capabilities: [], files: [] });
+    expect(scouts.run("work", "scout-legacy")).toMatchObject({ template: "general", capabilities: [], files: [] });
+    expect(scouts.run("work", "scout-legacy")).not.toHaveProperty("blueprint");
     expect(scouts.run("work", "scout-live")).toMatchObject({ status: "cancelled", cleanupPending: true, endedAt: 99 });
     expect(discarded.sort()).toEqual(["scout-cleanup", "scout-live", "scout-probe"]);
     expect(store.agentRecords.get("scout-live")).toMatchObject({ state: "cleanup", status: "cancelled" });

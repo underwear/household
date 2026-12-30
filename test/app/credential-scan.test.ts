@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
 import { inboxesFor } from "../plugins/inbox-kit";
 import { withClaudeCode } from "../plugins/claude-code-kit";
 import { HomeAccess } from "../../src/app/homes";
@@ -163,6 +164,8 @@ function fixture() {
   const tasks = cronKit({ world: new World([{ house: "work", pet: "sibling" }]) });
   const tasksOn = tasks.start();
   const handle: ApiHandler = webRoutes({
+    // "Scouts may use": the owner's record, in a database of its own here.
+    scoutAccess: new ScoutSecretAccess(new SqliteStore(":memory:")),
     // Parked data: stand-ins (app/parked.ts is tested on its own); no credential in what they say.
     parked: { list: () => ({ entries: [], unreadable: [] }), restore: async () => [], remove: async () => {} },
     auth,
@@ -280,6 +283,11 @@ test("write-only credentials: every route of the web API, every method, answers 
   // A workspace secret.
   await scan("POST", `${W}/secrets`, { name: "github", value: SECRET, hosts: ["api.github.com"], env: "GITHUB_TOKEN" }, 201);
   await scan("PATCH", `${W}/secrets/github`, { note: "scan", value: " " }, 200);
+  // Its two switches: hidden from bots and back, Scouts may use on and off.
+  await scan("PUT", `${W}/secrets/github/bots`, { visible: false }, 200);
+  await scan("PUT", `${W}/secrets/github/bots`, { visible: true }, 200);
+  await scan("PUT", `${W}/secrets/github/scouts`, { on: true }, 200);
+  await scan("PUT", `${W}/secrets/github/scouts`, { on: false }, 200);
   await scan("GET", `${W}/secrets`, undefined, 200);
   // A credential source's account, added by its form (its secret field never answered), a secret from it, both removed.
   await scan("GET", `${W}/sources`, undefined, 200);

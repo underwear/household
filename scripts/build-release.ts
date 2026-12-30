@@ -74,6 +74,7 @@ for (const file of readdirSync(join(out, "msb"))) {
 
 console.log("share");
 cpSync(join(root, "src", "builtin-skills"), join(out, "share", "builtin-skills"), { recursive: true });
+cpSync(join(root, "src", "scout-skills"), join(out, "share", "scout-skills"), { recursive: true });
 for (const skill of copyPluginSkills(join(root, "src", "plugins"), join(out, "share"))) console.log(`  plugin skill ${skill}`);
 await writeWebBundle(await buildWebBundle(join(root, "web", "index.html")), join(out, "share", "web"));
 

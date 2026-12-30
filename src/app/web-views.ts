@@ -189,8 +189,11 @@ export interface KeysView {
 
 /** An owner's secret as the web UI shows it: never its value (write-only, as the keys'), only what tells it apart. */
 export interface SecretView {
-  onlyForCapabilities?: string[];
   name: string;
+  /** "Hide from bots": no bot or sideworker gets even its placeholder. */
+  hiddenFromBots: boolean;
+  /** "Scouts may use": whether a bot may name it on a scout's Run card (`unavailable`: a credential source's, never). */
+  scouts: "on" | "off" | "unavailable";
   /** Its value described: last four, length, fingerprint (nothing, for one a credential source gives). */
   credential: CredentialView;
   /** Where its value comes from when a plugin's credential source gives it ("from GitHub App"), and whether it gets one now. */

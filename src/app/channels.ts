@@ -29,12 +29,12 @@ export interface ChannelDeps {
 const BUILTIN: readonly { kind: string; chat: string }[] = [{ kind: "web", chat: WEB_CHAT }];
 
 /**
- * Who is in a built-in channel: every bot of the house, and every helper of one of them (a sideworker, a scout run),
- * but a probe (a capability's test install, which talks to nobody). Each in its own place.
+ * Who is in a built-in channel: every bot of the house, and every helper of one of them (a sideworker, a scout run).
+ * Each in its own place.
  */
 const builtinMember = (house: House) => {
   const bots = new Set(house.pets.filter((pet) => roleOf(pet) === "bot").map((pet) => pet.name));
-  return (pet: Pet) => roleOf(pet) === "bot" || (!pet.scout?.probe && bots.has(profileOf(pet).parent ?? ""));
+  return (pet: Pet) => roleOf(pet) === "bot" || bots.has(profileOf(pet).parent ?? "");
 };
 
 /**

@@ -7,7 +7,7 @@ import type { DiskUse, HostFree } from "../core/metrics";
 import type { FolderSize } from "../infra/host-storage";
 import type { PetInstructions } from "../infra/pet-instructions";
 import type { EventLog } from "../infra/event-log";
-import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS } from "../infra/house-skills";
+import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS, scoutSkillPresent } from "../infra/house-skills";
 import { harnessLayouts, knownAgents, withOwnLayout, type HarnessLayout } from "./agents";
 import { harnessImageName, type UtilityImage } from "./harness-images";
 import { createHash, randomBytes } from "node:crypto";
@@ -113,13 +113,15 @@ export interface PlannedMount { mount: Mount; writable?: WritableArea; volume?: 
 export function petMountPlan(placed: Pick<PlacedPet, "house" | "pet" | "scout" | "sideworker" | "volumes">, agentHome: string, skillsPath: string | undefined, disk: string, sources: { builtinSkills: string; caCert: string }): PlannedMount[] {
   const { house, pet } = placed;
   return [
-    ...(skillsPath ? [
-      { mount: { type: "bind" as const, source: skillsPath, target: GUEST_SKILLS }, writable: { area: placed.scout ? "scoutRuns" as const : "houseSkills" as const } },
+    // A scout's one skill (amendment 9): Household's scout skill folder, read-only where a VM's skills are, nothing else
+    // (no workspace skills, no built-in or plugin tree). A bot's: its house's skills and Household's built-in ones.
+    ...(placed.scout ? (skillsPath ? [{ mount: { type: "bind" as const, source: skillsPath, target: GUEST_SKILLS, readOnly: true } }] : []) : skillsPath ? [
+      { mount: { type: "bind" as const, source: skillsPath, target: GUEST_SKILLS }, writable: { area: "houseSkills" as const } },
       { mount: { type: "bind" as const, source: sources.builtinSkills, target: GUEST_BUILTIN_SKILLS, readOnly: true } },
     ] : []),
+    // A scout's home is its run's own folder; its values are in its VM's memory, never mounted from the host (amendment 7).
     ...(placed.scout ? [
       { mount: { type: "bind" as const, source: placed.scout.homePath, target: agentHome }, writable: { area: "scoutRuns" as const } },
-      { mount: { type: "bind" as const, source: `${placed.scout.homePath}/../secrets`, target: "/run/household/secrets", readOnly: true } },
     ] : [{ mount: { type: "volume" as const, source: homeVolume(house, pet), target: effectivePetHome(placed, agentHome) }, writable: { area: "homes" as const } }]),
     ...(placed.sideworker ? [{ mount: { type: "volume" as const, source: homeVolume(house, placed.sideworker.parent), target: placed.sideworker.parentHome ?? agentHome }, writable: { area: "homes" as const } }] : []),
     ...(placed.volumes ?? []).map((volume) => ({ mount: { type: "bind" as const, source: volume.path, target: volumeTarget(volume.name), readOnly: volume.access === "read" }, volume, writable: { area: "volume" as const, path: volume.path } })),
@@ -414,10 +416,6 @@ export class PetPlane {
   private note(level: "info" | "error", text: string) {
     try { this.log[level](text); } catch { /* the event log is the owner's record; the VM's start does not wait on it */ }
   }
-
-  /** A scout's install scripts have run: what was open for them closes before its agent starts (the daemon's). */
-  private scoutSetupDone: (house: string, pet: string) => Promise<void> = async () => {};
-  onScoutSetupDone(callback: (house: string, pet: string) => Promise<void>) { this.scoutSetupDone = callback; }
 
   /**
    * A launch of the pet took effect (made, started, adopted as it runs, or restarted), on what it was placed with: what
@@ -1240,7 +1238,9 @@ export class PetPlane {
     const token = this.transport.tokenFor({ house, pet });
     const proxy = `http://household:${token}@${host}:${proxyPort}`;
     const relay = `http://${host}:${relayPort}`;
-    const skillsPath = placed.scout?.skillsPath ?? (this.skills && agent.skillsDirectory ? await this.skills.ensure(house) : undefined);
+    // A scout's skill source must be there (amendment 9): never a fallback to the workspace's skills.
+    if (placed.scout && (placed.scout.skillsPath === undefined || !scoutSkillPresent(placed.scout.skillsPath))) throw new HouseholdError(`scout ${house}/${pet}: Household's scout skill is missing from this installation: reinstall Household`);
+    const skillsPath = placed.scout ? (agent.skillsDirectory ? placed.scout.skillsPath! : undefined) : (this.skills && agent.skillsDirectory ? await this.skills.ensure(house) : undefined);
     // The relay is on the house network itself; everything else goes through the proxy. The key is a placeholder of
     // its kind (its value is the gateway's): another key of the same kind changes nothing. Its house's secrets as
     // placeholders, under what Household and the agent set (their names cannot clash: core/secrets.ts reserves those).
@@ -1249,11 +1249,11 @@ export class PetPlane {
     // its driver is asked anything; the driver gets a copy of the settings, so nothing it does changes what core read.
     const connectors = connectorEnv(agent, settings, keyUse, roleOf(placed) === "scout");
     const harnessEnv = agent.env({ additionalDirectories: (placed.volumes ?? []).map(volume => volumeTarget(volume.name)), ...(placed.scout ? { home: agent.home, workspace: "/work", scout: true } : {}), ...(placed.sideworker ? { home: effectivePetHome(placed, agent.home), workspace: placed.sideworker.cwd } : {}), caCertPath: PET_CA_CERT, eventsUrl: `${relay}/events`, mcpUrl: `${relay}/mcp`, instructions: placed.instructions ?? "", model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(mode === undefined ? {} : { mode }), ...(settings === undefined ? {} : { settings: { ...settings } }) });
-    // A variable of its harness's that is also one of its secrets' or capability keys' keeps today's precedence (the
+    // A variable of its harness's that is also one of its secrets' keeps today's precedence (the
     // harness's wins): an existing config launches as it did. Status and doctor say it (`harnessVariableClashes`), and
     // an edit that adds one is refused.
+    // A scout's values never go into its environment (amendment 7): only into its VM's memory, after it is made.
     const env: Record<string, string> = {
-      ...(placed.scout?.env ?? {}),
       ...Object.fromEntries(secrets.map(({ env, placeholder }) => [env, placeholder])),
       // Where root's installs of per-user tools went (Playwright's browsers, rustup's toolchains).
       ...AGENT_TOOL_ENV,
@@ -1301,7 +1301,6 @@ export class PetPlane {
       cpus, limits: { ...PET_LIMITS, memory: `${memoryMiB}M` },
       ...(placed.environment?.onStart === undefined ? {} : { environmentOnStart: placed.environment.onStart }),
       ...(placed.scout?.setup !== undefined ? { environmentSetup: placed.scout.setup } : placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),
-      ...(placed.scout?.setupNetwork?.length ? { afterSetup: () => this.scoutSetupDone(house, pet) } : {}),
     };
     return { spec, identity, launch, env: whole, key: Object.keys(keyUse.env), secrets: [...secretVariables] };
   }

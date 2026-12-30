@@ -4,7 +4,8 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { join } from "node:path";
 import type { SecretView } from "../../src/app/web-views";
 import type { AccountsOutcome, SourceSummary, WorkspaceAccountsView } from "../../src/core/secret-sources";
-import { scoutVmSecret } from "../../src/core/secrets";
+import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
+import { SqliteStore } from "../../src/infra/sqlite-store";
 import { keyParts } from "../../src/plugins/github-app/jwt.ts";
 import { TABLE } from "../../src/plugins/github-app/store.ts";
 import { Database } from "bun:sqlite";
@@ -85,7 +86,11 @@ test("the daemon: the GitHub App off by default, then a secret from one of its i
     const vm = JSON.stringify([...f.runtime.containers.values()]);
     for (const part of [...keyParts(pem), first, "household-source:"]) expect(vm).not.toContain(part);
     const house = (await f.config.load()).houses.find((each) => each.name === FIXTURE.house)!;
-    expect(scoutVmSecret(house.secrets ?? [], { secret: "gh", via: "vm", env: "GH_TOKEN", capability: "deploy" } as never)).toBeUndefined();
+    // Nor may a scout name it: a credential source's secret is never eligible, even with "Scouts may use" recorded.
+    const access = new ScoutSecretAccess(new SqliteStore(":memory:"));
+    const gh = house.secrets!.find((each) => each.name === "gh")!;
+    access.set(house.name, gh, true);
+    expect(access.eligible(house.name, "gh", gh)).toEqual({ ok: false, reason: "gh comes from a credential source, which scouts never use" });
     // The gateway's files: no key, no marker.
     for (const name of readdirSync(dir)) {
       const text = readFileSync(join(dir, name), "utf8");

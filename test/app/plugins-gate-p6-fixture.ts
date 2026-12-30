@@ -235,7 +235,7 @@ export async function p6Gate(options: { due?: boolean } = {}) {
     messages: (pet: string) => f.read((store) => (store as unknown as { db: Database }).db.query("SELECT text, status FROM messages WHERE house = ? AND pet = ? ORDER BY id").all(W, pet) as { text: string; status: string }[]),
     /** A scout run of `meter` for B (on B's harness and key), started through the owner's API: its name, once its VM is there. */
     scoutRun: async () => {
-      const answer = (await f.api("POST", `/api/houses/${W}/scouts/meter/runs`, { task: "Read the meter", pet: B }))!;
+      const answer = (await f.api("POST", `/api/houses/${W}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"], pet: B }))!;
       if (answer.status !== 201) throw new Error(`the scout run answered ${answer.status}: ${JSON.stringify(answer.body)}`);
       const run = (answer.body as { id: string }).id;
       await waitFor(() => f.runtime.containers.has(VM(run)), 10_000);

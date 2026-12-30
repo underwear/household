@@ -17,9 +17,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -81,7 +78,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "3e578254b9b6403f95adb5f3a162760a4297a449be9bd30e27271808230dcfcb"
+      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
     },
     "sideworker": {
       "names": [
@@ -154,7 +151,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "scouts off": {
@@ -302,9 +299,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -366,7 +360,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "3e578254b9b6403f95adb5f3a162760a4297a449be9bd30e27271808230dcfcb"
+      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
     },
     "sideworker": {
       "names": [
@@ -439,7 +433,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "sideworkers off": {
@@ -460,9 +454,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -524,7 +515,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "3e578254b9b6403f95adb5f3a162760a4297a449be9bd30e27271808230dcfcb"
+      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
     },
     "sideworker": {
       "names": [
@@ -577,7 +568,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "inboxes off": {
@@ -598,9 +589,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -659,7 +647,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "d5ee27936c13fefe4964c0f853c2284788e81cc1aaa435b22ffcbee9dccf16fd"
+      "sha256": "a09737983940b96033489a9020c0b6ce87b2a7e1d8b8cf9c0a67e351b24cae73"
     },
     "sideworker": {
       "names": [
@@ -732,7 +720,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "http channels on": {
@@ -753,9 +741,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -817,7 +802,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "3e578254b9b6403f95adb5f3a162760a4297a449be9bd30e27271808230dcfcb"
+      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
     },
     "sideworker": {
       "names": [
@@ -890,7 +875,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "every feature off": {
@@ -1015,9 +1000,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -1073,7 +1055,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "7190f4267a93fc3fcf7c5e91545f80a2d375357354bf7e0716099cf11e10727c"
+      "sha256": "9d3aecb3c538020eefeff72571c1811e2167b532bcc88795206aadf6229e6645"
     },
     "sideworker": {
       "names": [
@@ -1140,7 +1122,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "memory plugin off": {
@@ -1161,9 +1143,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -1219,7 +1198,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "7190f4267a93fc3fcf7c5e91545f80a2d375357354bf7e0716099cf11e10727c"
+      "sha256": "9d3aecb3c538020eefeff72571c1811e2167b532bcc88795206aadf6229e6645"
     },
     "sideworker": {
       "names": [
@@ -1286,7 +1265,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "scheduled tasks off": {
@@ -1307,9 +1286,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -1366,7 +1342,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "2a8529290cee5fa268846a7a706b6c186a8b8e142730bebcca8d3d39f55491d4"
+      "sha256": "6df445c558f691c6a6373e918b65fc39c22fd3315f06169266cc4c31330bf270"
     },
     "sideworker": {
       "names": [
@@ -1439,7 +1415,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "scheduled tasks plugin off": {
@@ -1460,9 +1436,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -1519,7 +1492,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "2a8529290cee5fa268846a7a706b6c186a8b8e142730bebcca8d3d39f55491d4"
+      "sha256": "6df445c558f691c6a6373e918b65fc39c22fd3315f06169266cc4c31330bf270"
     },
     "sideworker": {
       "names": [
@@ -1592,7 +1565,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "preview plugin off": {
@@ -1613,9 +1586,6 @@
         "household_connectors_whatsapp_operations",
         "household_connectors_whatsapp_request",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -1674,7 +1644,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "ae881d524b3dbf1364a41e6523a428ede0ba0c8cfaf2046c8eb50efa4d7c9103"
+      "sha256": "a09dccca95ad4fef060b5e4117396716b01e327661f8b393611a21247002700a"
     },
     "sideworker": {
       "names": [
@@ -1744,7 +1714,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "bot revoked": {
@@ -1823,7 +1793,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "bot disabled": {
@@ -1833,9 +1803,6 @@
         "react",
         "history",
         "scout_secret_escalate",
-        "capabilities",
-        "capability_draft",
-        "scout_draft",
         "scouts",
         "scouts_running",
         "scout_spawn",
@@ -1888,7 +1855,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "a156067470f10c5fc0e4e6ac634c524f8b0763f6e0cdc119fe1af321f6c32a04"
+      "sha256": "bf45e26f9461e7c895878f117699485a41c010e5e7c6a6712a1373dde3ce27f0"
     },
     "sideworker": {
       "names": [
@@ -1941,7 +1908,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "e4e28d869479601711358584bdb02a1e3633295f2cb12c650ce729db3e3c4ecf"
+      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
     }
   },
   "harness gone": {

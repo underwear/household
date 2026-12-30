@@ -14,17 +14,16 @@ import type { ProxyLogEntry } from "../../src/infra/proxy-server";
 
 const anthropic = { host: "api.anthropic.com", port: 443 };
 const placed = (pet: string, extra: object = {}) => ({ house: "work", pet, keyUse: { wire: [{ target: anthropic }] }, ...extra }) as unknown as PlacedPet;
-const scoutRun = { definition: "naturgy", parent: "sibling", homePath: "/runs/sc-1/home", instructions: "", network: { kind: "allowlist", allow: [{ host: "omega.naturgy.es", port: 443 }] }, setupNetwork: [{ host: "deb.debian.org", port: 443, reach: "public" }] };
+const scoutRun = { definition: "scout", parent: "sibling", homePath: "/runs/sc-1/home", instructions: "", network: { kind: "allowlist", allow: [{ host: "omega.naturgy.es", port: 443 }] } };
 const bot = placed("sibling");
 const sideworker = placed("helper", { sideworker: { parent: "sibling" } });
 const scout = placed("sc-1", { scout: scoutRun });
 
-test("a scout's install hosts are in its policy only while its install scripts run", () => {
-  const solo = { ...scout, keyUse: { wire: [] } } as unknown as PlacedPet;
-  const hosts = (settingUp: boolean) => agentSubjects([solo], () => settingUp)[0]!.policy.allow.map(entry => entry.host);
-  expect(hosts(true)).toEqual(["omega.naturgy.es", "deb.debian.org"]);
-  expect(hosts(false)).toEqual(["omega.naturgy.es"]);
-  expect(agentSubjects([solo])[0]!.policy.allow.map(entry => entry.host)).toEqual(["omega.naturgy.es"]); // closed unless said otherwise
+test("a scout's subject is one union, every entry of it reaching public addresses only: its run's entries and its harness's providers (amendment 1)", () => {
+  expect(agentSubjects([scout])[0]!.policy.allow).toEqual([{ host: "omega.naturgy.es", port: 443, reach: "public" }, { host: "api.anthropic.com", port: 443, reach: "public" }]);
+  // Whatever the run's entries said of their reach (an exact one would default to `any`): public, every one.
+  const exact = placed("sc-2", { scout: { ...scoutRun, network: { kind: "allowlist", allow: [{ host: "db.example.com", port: 5432 }, { host: "api.anthropic.com", port: 443 }] } } });
+  expect(agentSubjects([exact])[0]!.policy.allow.every((entry) => entry.reach === "public")).toBe(true);
 });
 
 test("only a pet with a network of its own is an agent subject: a scout, never a bot or a sideworker", () => {
@@ -35,7 +34,7 @@ test("only a pet with a network of its own is an agent subject: a scout, never a
 test("the gateway's decisions for a bot, a sideworker, a scout and a sign-in VM, from the rules the daemon builds", () => {
   const house = { name: "work", network: { allow: [{ host: "github.com", port: 443 }] } } as unknown as House;
   const pets = [bot, sideworker, scout];
-  const rules = [houseSubject(house, pets), ...agentSubjects(pets, () => true), utilitySubject("u-1", SIGNIN_HOSTS)];
+  const rules = [houseSubject(house, pets), ...agentSubjects(pets), utilitySubject("u-1", SIGNIN_HOSTS)];
   const targets = ["api.anthropic.com:443", "github.com:443", "omega.naturgy.es:443", "deb.debian.org:443", "platform.claude.com:443"];
   const callers = [["work", "sibling"], ["work", "helper"], ["work", "sc-1"], ["household-auth", "u-1"], ["household-auth", "u-2"]] as const;
   const table = Object.fromEntries(callers.map(([h, p]) => [`${h}/${p}`, targets.map(target => {
@@ -45,7 +44,8 @@ test("the gateway's decisions for a bot, a sideworker, a scout and a sign-in VM,
   expect(table).toEqual({
     "work/sibling": ["allow intercept any", "allow any", "deny: host omega.naturgy.es:443 is not allowed by Household for workspace 'work'", "deny: host deb.debian.org:443 is not allowed by Household for workspace 'work'", "deny: host platform.claude.com:443 is not allowed by Household for workspace 'work'"],
     "work/helper": ["allow intercept any", "allow any", "deny: host omega.naturgy.es:443 is not allowed by Household for workspace 'work'", "deny: host deb.debian.org:443 is not allowed by Household for workspace 'work'", "deny: host platform.claude.com:443 is not allowed by Household for workspace 'work'"],
-    "work/sc-1": ["allow intercept any", "deny: host github.com:443 is not allowed by Household for scout 'work'", "allow any", "allow public", "deny: host platform.claude.com:443 is not allowed by Household for scout 'work'"],
+    // A scout reaches public addresses only, its provider host too (amendment 1); nothing installs, so no install host.
+    "work/sc-1": ["allow intercept public", "deny: host github.com:443 is not allowed by Household for scout 'work'", "allow public", "deny: host deb.debian.org:443 is not allowed by Household for scout 'work'", "deny: host platform.claude.com:443 is not allowed by Household for scout 'work'"],
     // A sign-in VM's declared hosts reach public addresses only (never the local network, whatever DNS answers).
     "household-auth/u-1": ["allow public", "deny: host github.com:443 is not allowed by Household for a sign-in VM", "deny: host omega.naturgy.es:443 is not allowed by Household for a sign-in VM", "deny: host deb.debian.org:443 is not allowed by Household for a sign-in VM", "allow public"],
     "household-auth/u-2": targets.map(() => "deny: the caller's workspace has no network policy"),

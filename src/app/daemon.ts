@@ -25,9 +25,11 @@ import { scoutRunTools, scoutTools } from "./scouts";
 import { wireScouts } from "./wiring/scouts";
 import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf } from "../core/agent-profile";
 import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
-import { Capabilities, capabilityTools } from "./capabilities";
-import { mayDraft, ScoutDrafts, scoutDraftTools } from "./scout-drafts";
-import { CapabilityTests } from "./capability-test";
+import { SCOUT_ACCESS_PREFIX, ScoutSecretAccess } from "./scout-secret-access";
+import { scoutImageOf } from "./scout-image";
+import { builtLock } from "./agent-images";
+import { CAPABILITY_DRAFTS, OldScouts, oldScoutsSummary, SCOUT_DRAFTS } from "./old-scouts";
+import { legacySkillFolders } from "../infra/scout-storage";
 import { scoutsBlock } from "../core/scouts";
 import { joinContext } from "../core/context";
 import { CORE_TAGS } from "../core/tags";
@@ -122,9 +124,9 @@ import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
-import { sourceUseOf, withdrawnKeyUse, type AgentAdapter } from "../core/agent";
+import { placedKeyUse, sourceUseOf, withdrawnKeyUse, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, harnessOffNotice, knownAgents, variableClashWarning, knownCredentialSources, knownDataContributors, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, signinSourceOf, sourceOffNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
+import { agentOf, DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, harnessOffNotice, knownAgents, variableClashWarning, knownCredentialSources, knownDataContributors, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, signinSourceOf, sourceOffNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -568,7 +570,12 @@ export interface StatusReport {
   orphanedSourceAccounts?: string[];
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
   outboundOverrides?: string[];
-  /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
+  /**
+   * Earlier releases' scouts, inert since v0.29 (app/old-scouts.ts): the one-time notice's lines while it is shown
+   * (`house status`, until dismissed), and one line of what is left (`house doctor`, info). Absent when none is left.
+   */
+  oldScouts?: { notice?: string[]; summary: string };
+  /** Workspace secrets' variables a harness sets itself, one line each (`variableClashWarning`). */
   variableClashes?: string[];
   /** Plugins off whose records an older Household would misread: turn each on before going back (`downgradeWarnings`). */
   downgrade?: string[];
@@ -1221,31 +1228,28 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
   }, delivery, (house, from, to, text) => chat.peerMessage(house, from, to, text));
-  const { scouts, scoutStorage, settingUp } = wireScouts({
+  // "Scouts may use": the owner's record of the secrets a bot may name for a scout (in the database, never the config).
+  const scoutAccess = new ScoutSecretAccess(records);
+  const scoutImages = { lock: builtLock(), release: VERSION };
+  const { scouts } = wireScouts({
     deps, allocations: allocationsOf, paused: (house, household) => pausedReason(house, household), chat, delivery, homeAccess, inboxes, deletions, active,
     enqueue: (job) => enqueue(job), launch: () => applyConfig(), discardVm, lastPlacement,
-    setupDone: async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); },
     applied: () => appliedHousehold, placed: () => placed, unavailable: () => unavailable,
     secretsRetired: (values) => secretsSeen.remember(values),
+    access: scoutAccess,
+    // A workspace's scout harness as a run would be placed on it now (the config as last applied): its provider hosts,
+    // each reaching public addresses only, and the image it boots (the harness's, until P1.3's standard image).
+    harness: (house, agent) => {
+      const household = appliedHousehold ?? lastRead;
+      if (!household) return { problem: "Household is not ready" };
+      const found = agentOf(agents, { name: "scout", ...agent }, household.keys, house);
+      if ("problem" in found) return { problem: found.problem };
+      const providers = placedKeyUse(found.use, found.agent, found.settings, true).wire.map((wire) => ({ ...wire.target, reach: "public" as const }));
+      return { label: found.agent.label, providers, image: scoutImageOf(found.agent.name, found.agent.label, scoutImages) };
+    },
   });
-  const capabilities = new Capabilities(config, records, () => applyConfig());
-  // Scouts bots propose: a notice in the bot's chat when one is saved, an internal notice to it once the owner decides.
-  const scoutDrafts = new ScoutDrafts({ config, store: records, capabilities, applied: () => applyConfig(),
-    admit: (house, pet) => chat.admission(house, pet),
-    announce: (house, pet, text, at) => chat.announce(house, pet, text, undefined, undefined, at),
-    rewrite: (house, notice, text) => chat.rewrite(house, notice, text),
-    send: (house, pet, text) => { delivery.send(house, pet, { origin: "internal", text }); },
-    title: (house, pet) => { const found = appliedHousehold?.houses.find(h => h.name === house)?.pets.find(p => p.name === pet); return found ? petDisplay(found) : pet; },
-  });
-  const drafting = mayDraft(() => appliedHousehold?.houses);
-  // A test's output is its install log: whatever went into the VM (a `via: "vm"` key) is masked, by the run while it
-  // lives and by the workspace's secrets as configured, before it is kept and again when it is read.
-  const capabilityTests = new CapabilityTests({store:records,
-    secrets:()=>savedSecrets(),
-    launch:async(house,capability)=>{const r=await scouts.launchProbe(house,capability);return {
-    result: async()=>{const setup=pets.environmentSetupResult(house,r.id);const log=await pets.exec(house,r.id,30_000)(["bash","-lc","tail -n 200 ~/environment/setup.log 2>/dev/null"]).catch(()=>undefined);return {ok:setup?.status!=="failed",output:scouts.redact(house,r.id,log?.output??"")};},
-    close:()=>scouts.end(r,"cancelled"),
-  };}});
+  // Earlier releases' scouts, inert: their names and counts for the owner, and the one-time notice.
+  const oldScouts = new OldScouts({ store: records, skillFolders: () => legacySkillFolders(paths.stateDir), scoutsMayUse: (house, name) => { const secret = (lastRead ?? appliedHousehold)?.houses.find((each) => each.name === house)?.secrets?.find((each) => each.name === name); return !!secret && scoutAccess.allowed(house, secret); } });
   const histories = new History((house, pet) => chat.conversation(house, pet), records, history);
   // The credential sources (each harness's sign-ins), started once. A source that signs in or renews in a throwaway VM
   // boots one of its harness's image, reaching that source's sign-in hosts alone.
@@ -1717,6 +1721,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(() => { const lines = sourceAccountLines(); return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
       ...(() => { const lines = plugins.downgradeWarnings(); return lines.length ? { downgrade: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
+      ...((): Pick<StatusReport, "oldScouts"> => { try { const view = lastRead ? oldScouts.view(lastRead) : undefined; return view?.workspaces.length ? { oldScouts: { ...(view.notice ? { notice: view.notice.lines } : {}), summary: oldScoutsSummary(view) } } : {}; } catch { return {}; } })(),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
       ...(() => {
@@ -2083,7 +2088,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // A paused workspace publishes no grant: its bots have no token. One that runs again publishes its grants in force
       // in the same reload that places its bots.
       return { ...spec, grants: paused.has(house.name) ? [] : grantsOf(house.name).filter(g=>!scouts.isScout({house:house.name,pet:g.pet})) };
-    }), ...agentSubjects(wanted, settingUp).map((spec) => ({ ...spec, grants: paused.has(spec.subject.house) ? [] : grantsOf(spec.subject.house).filter((g) => g.pet === spec.subject.pet) }))];
+    }), ...agentSubjects(wanted).map((spec) => ({ ...spec, grants: paused.has(spec.subject.house) ? [] : grantsOf(spec.subject.house).filter((g) => g.pet === spec.subject.pet) }))];
   };
   /**
    * The bots a reload keeps as they are (`Effective.kept`, p6-design.md §2.10): each on its last committed placement
@@ -2437,6 +2442,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     const applied = (house: House) => (appliedHousehold?.houses.find(each => each.name === house.name)?.secrets ?? []).filter(secret => (house.secrets ?? []).some(each => same(each, secret)));
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
+    // "Scouts may use" bound to a secret changed since is void (amendment 6); a scout run using it ends as it is placed.
+    for (const house of latest.houses) if (pausedReason(house, written) === undefined) scoutAccess.voidStale(house.name, house.secrets ?? []);
     // A workspace deleted and made again under its name since the config was last applied (its revision moved): its new
     // secrets are never merged into its earlier namesake's bots, still placed. They get none until the full reload this
     // queues places the new one's.
@@ -2463,7 +2470,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         if (pausedReason(house) !== undefined) return undefined;
         const configured = appliedHousehold?.houses.find(({ name }) => name === house);
         const own = placed.find((p) => p.house === house && p.pet === pet && profileOf(p).network === "own");
-        if (own) return agentSubjects([own], settingUp)[0]?.policy;
+        if (own) return agentSubjects([own])[0]?.policy;
         return configured?.pets.some(({ name }) => name === pet) ? houseSubject(configured, placed).policy : undefined;
       },
       changed: (staged) => enqueue(async () => {
@@ -2782,7 +2789,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const contextOf = (house: string, pet: string) => {
     if (scouts.isScout({ house, pet })) return { revision: 0, text: "" };
     // Only pets call scouts: a sideworker gets its memory without them.
-    const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {}, pet);
+    const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {});
     return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
   };
   const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet, incarnation) => records.forgetBot(house, pet, incarnation) }, [
@@ -2800,8 +2807,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     { scope: "secret requests", forgetBot: (house, pet) => secretRequests.forget(house, pet) },
     { scope: "folder requests", forgetBot: (house, pet) => volumeRequests.forget(house, pet) },
     { scope: "connector writes", forgetBot: (house, pet, incarnation) => connectorWrites.forgetBot(house, pet, incarnation) },
-    { scope: "scout drafts", forgetBot: (house, pet) => scoutDrafts.forget(house, pet) },
-    { scope: "capability drafts", forgetBot: (house, pet) => capabilities.forgetDrafts(house, pet) },
+    // Earlier releases' drafts (inert): a deleted bot's go, so going back a bot made later under its name finds none.
+    { scope: "scout drafts", forgetBot: (house, pet) => oldScouts.forgetBot(SCOUT_DRAFTS, house, pet) },
+    { scope: "capability drafts", forgetBot: (house, pet) => oldScouts.forgetBot(CAPABILITY_DRAFTS, house, pet) },
     { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
     { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
     // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).
@@ -3362,8 +3370,13 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // configured.
         const keep = composed.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name })));
         networkRequests.setPets(keep, frozen);
-        // Nor drafts, nor their outcome notices: a bot made again under its name inherits none. Never in a reload's way.
-        try { scoutDrafts.prune(configured, frozen); } catch (error) { events.error(`scout drafts not pruned: ${(error as Error).message}`); }
+        // "Scouts may use" bound to a secret that has changed since (hosts, header, variable, source) is void (amendment 6):
+        // the owner allows it again. Never in a reload's way.
+        // A workspace gone from the config takes its record with it: one made again under its name starts with none.
+        try {
+          for (const house of configured.houses) if (!frozen.has(house.name)) scoutAccess.voidStale(house.name, house.secrets ?? []);
+          for (const key of records.keysWithPrefix(SCOUT_ACCESS_PREFIX)) { const name = key.slice(SCOUT_ACCESS_PREFIX.length); if (!configured.houses.some((house) => house.name === name)) scoutAccess.forget(name); }
+        } catch (error) { events.error(`scouts' secret access not checked: ${(error as Error).message}`); }
         secretRequests.setPets(keep, frozen);
         volumeRequests.setPets(keep, frozen);
         countPreviewsClosed(await previews.reconcile(houses));
@@ -3694,7 +3707,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           // values credential sources keep now.
           secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds(), [], describeInboxKind) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()], describeInboxKind) : [],
         }),
-        scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
+        scoutRoutes: scoutRoutes({config,scouts,oldScouts,apply:applyConfig,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
             screen:async(house,id)=>{const current=placed.find(p=>p.house===house&&p.pet===id);return current?pets.terminalSnapshot(current):undefined;}}}),
         auth,
@@ -3730,6 +3743,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         removal,
         laterKeepers: () => plugins.laterKeepers(),
         applySecrets,
+        scoutAccess,
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates(), ...sparedStates()],
         allowances: (key) => allowances.of(key),
         sourceSignins,
@@ -4009,8 +4023,6 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => allConnectors().flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
         ...connectorToolProviders(connectors),
         { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
-        { id: "capabilities", tools: () => capabilityTools(capabilities, (house, secret) => appliedHousehold?.houses.find(item => item.name === house)?.secrets?.find(item => item.name === secret)?.env, drafting) },
-        { id: "scout-drafts", tools: () => scoutDraftTools(scoutDrafts, drafting) },
         { id: "scouts", feature: "scouts", tools: () => scoutTools(scouts) },
         { id: "scout-runs", tools: () => scoutRunTools(scouts) },
         { id: "secret-requests", tools: () => [secretRequestTool(secretRequests)] },
@@ -4229,6 +4241,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   sideworkers.start();
   // A run from before runs were bound to their bot: bound to it as it is now (D-39), before any of it is acted on.
   scouts.stampParents((house, pet) => records.incarnations.current(house, pet)?.id);
+  // Earlier releases' scouts left in the config, the database or on disk: one log line, once ever (the notice stays).
+  try { oldScouts.logOnce(oldScouts.view(await config.load()), (line) => events.info(line)); } catch (error) { events.error(`old scouts not looked at: ${(error as Error).message}`); }
   scouts.start();
   monitoring?.start();
   harnessWatch.start();

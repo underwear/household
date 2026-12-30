@@ -3527,13 +3527,12 @@ test("guests' presses never act: on every Household card in a group, with topics
 /** The web chat's own place of `pet` in work (its channel is minted after the configured ones). */
 const webPlace = (pet: string) => petPlaceKey(pet, "web:admin");
 
-test("the web chat: every bot and every helper of one has its own place there, a probe none; no inbox, no shared place", async () => {
+test("the web chat: every bot and every helper of one has its own place there; no inbox, no shared place", async () => {
   const { chat, webs, calls, headers } = setup();
   const house = work();
   house.pets.push(
     { name: "sw-same", chatPlace: SIBLING, sideworker: { parent: "sibling", cwd: "/tmp" } },
     { name: "scout-1", scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } },
-    { name: "scout-probe", scout: { probe: true, definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } },
   );
   house.channels = [{ ...DM, pets: [...DM.pets, "sw-same", "scout-1"] }];
   await chat.setHouses([house]);
@@ -3547,8 +3546,6 @@ test("the web chat: every bot and every helper of one has its own place there, a
   await chat.hostWrite("work", "sibling", "and you?");
   expect(calls.map((call) => call.split(" ")[1])).toEqual(["work/sw-same", "work/sibling"]);
   expect(headers.map((header) => header.place.id)).toEqual(["pet:sw-same@c2", "pet:sibling@c2"]);
-  // A probe (a capability's test install) talks to nobody: no place there.
-  expect([web("scout-probe"), chat.conversation("work", "scout-probe")?.channels.some((channel) => channel.kind === "web")]).toEqual([[], false]);
   // The web chat's inbox is no place: neither to reply in nor to spawn from.
   await expect(chat.reply("work", "sibling", "everyone", undefined, undefined, "regular", "inbox@c2")).rejects.toThrow("The web chat has no shared place");
   expect(() => chat.spawnPlace("work", "sibling", "inbox@c2")).toThrow("The web chat has no shared place");

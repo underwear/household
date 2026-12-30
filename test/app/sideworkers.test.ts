@@ -566,15 +566,15 @@ test("simultaneous scout and sideworker spawns cannot spend the same remaining C
   house.resources = { cpus: 6, memoryMiB: 8192 };
   house.features = { scouts: true, sideworkers: true };
   house.scoutAgent = { agent: "codex-app-server", key: "openai" };
-  house.scouts = [{ name: "helper", description: "QA", instructions: "", capabilities: [] }];
   const scouts = new Scouts({
     registry: f.store.agentRecords, place: f.deps.place, configured: f.deps.configured,
-    choose: async () => "yes", prepare: async run => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: [] } }),
+    choose: async () => "yes", prepare: async (run, decision) => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: decision.network.entries } }),
+    harness: () => ({ label: "Codex", providers: [], image: { label: "Codex image", release: "0.29.0", digest: "sha256:0123456789ab" } }), access: { eligible: () => ({ ok: false as const, reason: "none" }), allowed: () => false },
     launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {}, send: () => {}, secret: async () => {}, log: () => {},
   });
   const results = await Promise.allSettled([
     f.workers.spawn(parent, { ...task, cpus: 2, memoryMiB: 1024 }),
-    scouts.spawn(parent, { scout: "helper", task: "Check", cpus: 2, memoryMiB: 1024 }),
+    scouts.spawn(parent, { network: "open", task: "Check", cpus: 2, memoryMiB: 1024 }),
   ]);
   expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
   expect(results.filter(r => r.status === "rejected")).toHaveLength(1);
@@ -660,17 +660,17 @@ test("a scout spawned while a reused name's old session is reset cannot spend th
   let scoutSpawn: Promise<unknown> | undefined;
   let scouts: InstanceType<typeof Scouts> | undefined;
   // The scout asks exactly while the reused worker's old session is being reset.
-  const f = fixture({ resetSession: async () => { scoutSpawn = scouts!.spawn(parent, { scout: "helper", task: "Check", cpus: 2, memoryMiB: 1024 }); await scoutSpawn.catch(() => {}); } });
+  const f = fixture({ resetSession: async () => { scoutSpawn = scouts!.spawn(parent, { network: "open", task: "Check", cpus: 2, memoryMiB: 1024 }); await scoutSpawn.catch(() => {}); } });
   const house = f.config.houses[0]!;
   house.resources = { cpus: 6, memoryMiB: 8192 };
   house.features = { scouts: true, sideworkers: true };
   house.scoutAgent = { agent: "codex-app-server", key: "openai" };
-  house.scouts = [{ name: "helper", description: "QA", instructions: "", capabilities: [] }];
   await spawned(f, parent, { ...task, cpus: 2, memoryMiB: 1024 });
   await f.workers.close(parent, task.name);
   scouts = new Scouts({
     registry: f.store.agentRecords, place: f.deps.place, configured: f.deps.configured,
-    choose: async () => "yes", prepare: async run => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: [] } }),
+    choose: async () => "yes", prepare: async (run, decision) => ({ definition: run.scout, parent: run.parent, homePath: "/tmp/test", instructions: "", network: { kind: "allowlist", allow: decision.network.entries } }),
+    harness: () => ({ label: "Codex", providers: [], image: { label: "Codex image", release: "0.29.0", digest: "sha256:0123456789ab" } }), access: { eligible: () => ({ ok: false as const, reason: "none" }), allowed: () => false },
     launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {}, send: () => {}, secret: async () => {}, log: () => {},
   });
   const free = (await f.workers.resources(parent)).available.cpus;

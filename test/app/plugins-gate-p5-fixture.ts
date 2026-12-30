@@ -315,7 +315,7 @@ export async function p5Gate() {
     },
     /** A scout run of `meter` in W1, started through the owner's API: its name, once its VM is there. */
     scoutRun: async () => {
-      const answer = await g.api("POST", `/api/houses/${W1}/scouts/meter/runs`, { task: "Read the meter" });
+      const answer = await g.api("POST", `/api/houses/${W1}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"] });
       expect(answer!.status).toBe(201);
       const run = (answer!.body as { id: string }).id;
       await waitFor(() => g.runtime.containers.has(VM_OF(run)), 10_000);

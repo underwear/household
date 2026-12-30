@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { describedSourceProblem, isSourceManaged, refKey, sourceContributionsProblem, sourceHeaderProblem, sourceMarker, sourceMarkerOf, sourceRefOf, sourceValueProblem, SOURCE_VALUE_MAX } from "../../src/core/secret-sources";
-import { hostsOutside, scoutVmSecret, type Secret } from "../../src/core/secrets";
+import { hostsOutside, type Secret } from "../../src/core/secrets";
+import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
+import { SqliteStore } from "../../src/infra/sqlite-store";
 import { configSchemas } from "../../src/infra/config-schema";
 
 /*
@@ -53,11 +55,13 @@ test("a published value: a token a header can carry, never empty, a marker, or w
   for (const bad of ["", "short", "two words", "line\r\nX-Injected: 1", "tab\there", "x".repeat(SOURCE_VALUE_MAX + 1), "household-source:vault:a", "é-not-ascii", 42, undefined]) expect(sourceValueProblem(bad)).toBeDefined();
 });
 
-test("a scout's key inside its VM is never a source's secret: neither the marker nor the value goes in", () => {
-  const secret = (value: string): Secret => ({ name: "gh", value, hosts: [{ host: "api.vault-fixture.com", port: 443 }], header: "authorization", env: "GH", onlyForCapabilities: ["git"] });
-  const key = { secret: "gh", via: "vm" as const, env: "GH", capability: "git" };
-  expect(scoutVmSecret([secret("ghp_literal-token")], key)?.value).toBe("ghp_literal-token");
-  expect(scoutVmSecret([secret("household-source:vault:acct-1")], key)).toBeUndefined();
+test("a scout never uses a source's secret: allowed for scouts or not, it is not eligible (a literal one is, once allowed)", () => {
+  const secret = (value: string): Secret => ({ name: "gh", value, hosts: [{ host: "api.vault-fixture.com", port: 443 }], header: "authorization", env: "GH" });
+  for (const [value, verdict] of [["ghp_literal-token", { ok: true }], ["household-source:vault:acct-1", { ok: false, reason: "gh comes from a credential source, which scouts never use" }]] as const) {
+    const access = new ScoutSecretAccess(new SqliteStore(":memory:"));
+    access.set("work", secret(value), true);
+    expect(access.eligible("work", "gh", secret(value))).toEqual(verdict);
+  }
 });
 
 describe("what a source describes and gives", () => {

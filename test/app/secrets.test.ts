@@ -57,13 +57,12 @@ test("secrets live inside a house; values and headers change in place", async ()
   await expect(config.addSecret("work", "github", { value: "x", hosts: ["a.com"], env: "A" })).rejects.toThrow("already exists");
   await expect(config.addSecret("work", "wild", { value: "x", hosts: ["*.github.com"], env: "A" })).rejects.toThrow("never a wildcard");
   await expect(config.addSecret("work", "proxy", { value: "x", hosts: ["a.com"], env: "HTTPS_PROXY" })).rejects.toThrow("set by Household");
-  // A name a harness keeps for itself, as the Household's config store has them (`householdConfig`): in a secret, in a
-  // capability's key, or written into the file by hand.
+  // A name a harness keeps for itself, as the Household's config store has them (`householdConfig`): in a secret,
+  // or written into the file by hand.
   const live = householdConfig(join(tempDir(), "household.yaml"));
   await live.createHouse("work");
   await expect(live.addSecret("work", "harness", { value: "x", hosts: ["a.com"], env: "ANTHROPIC_BASE_URL" })).rejects.toThrow("ANTHROPIC_BASE_URL is set by Household or the agent itself");
   await expect(live.addSecret("work", "harness", { value: "x", hosts: ["a.com"], env: "CODEX_HOME" })).rejects.toThrow("set by Household");
-  expect(() => live.schemas.capabilityDefinition.parse({ name: "c", keys: [{ secret: "k", via: "vm", env: "OPENAI_API_KEY" }] })).toThrow("set by Household");
   await expect(config.updateSecret("mars", "github", { note: "unknown" })).rejects.toThrow("unknown workspace 'mars'");
   await config.removeSecret("work", "github");
   expect((await config.load()).houses[0]!.secrets ?? []).toEqual([]);
@@ -118,7 +117,7 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   expect((await call("PATCH", "/api/houses/work/secrets/npm", { houses: ["home"] })).status).toBe(400);
   expect((await call("POST", "/api/houses/home/secrets", { name: "npm", value: "home-token", hosts: ["registry.npmjs.org"], env: "NPM_TOKEN" })).status).toBe(201);
   // Write-only: never the value, only what tells it apart (a short one: its length alone).
-  expect(added.body.secrets).toEqual([{ name: "npm", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["registry.npmjs.org"], header: "authorization", env: "NPM_TOKEN", placeholder: "household-secret-npm", note: null }]);
+  expect(added.body.secrets).toEqual([{ name: "npm", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["registry.npmjs.org"], header: "authorization", env: "NPM_TOKEN", placeholder: "household-secret-npm", hiddenFromBots: false, scouts: "off", note: null }]);
   const work = (await call("GET", "/api/houses/work")).body;
   expect(work.allow.some((entry: { host: string }) => entry.host === "registry.npmjs.org")).toBe(false);
   expect((await call("GET", "/api/houses/home")).body.allow.some((entry: { bySecret?: string }) => entry.bySecret)).toBe(false);
