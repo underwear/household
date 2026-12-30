@@ -272,7 +272,7 @@ type Step = "unsent" | "ambiguous" | "thrown" | "ok" | "hang" | { after: number;
  * `ctx.net.fetch` for a plugin declaring `HOST`, over a dialer that plays `steps` in turn (the last one again after);
  * `io` in place of the resolver's parts; `onDial` told each dial (its number) before it plays.
  */
-function scripted(steps: Step[], options: { end?: { atDial: number }; resolve?: Resolve; ownAddresses?: () => string[]; resolveTimeoutMs?: number; onDial?: (nth: number) => void; admit?: () => boolean } = {}) {
+function scripted(steps: Step[], options: { end?: { atDial: number }; resolve?: Resolve; ownAddresses?: () => string[]; resolveTimeoutMs?: number; onDial?: (nth: number) => void; admit?: () => boolean; drainAt?: number } = {}) {
   const gen = new Generation(1);
   const ledger: OutboundLedger = { dispatched: 0, refused: 0 };
   const entry = parseOutboundEntry(HOST, { wildcards: false });
@@ -287,6 +287,8 @@ function scripted(steps: Step[], options: { end?: { atDial: number }; resolve?: 
       addresses.push(pinned.address);
       options.onDial?.(dials);
       if (options.end?.atDial === dials) gen.end();
+      // Its generation ends here (step 1) and drains: the host admits a call that entered before (`admit`).
+      if (options.drainAt === dials) gen.endDraining(Date.now());
       const body = dialed.body instanceof Uint8Array ? new TextDecoder().decode(dialed.body) : dialed.body ? "(stream)" : "";
       bodies.push(body);
       if (typeof step === "object") { await Bun.sleep(step.after); throw new DialFailure("ECONNRESET", false); }
@@ -299,7 +301,7 @@ function scripted(steps: Step[], options: { end?: { atDial: number }; resolve?: 
     socket() { throw new Error("no sockets here"); },
   };
   const scope: NetScope = {
-    label: "Fixture", entries: [entry], alive: () => gen.alive, admit: () => gen.alive && (options.admit?.() ?? true), park: (error) => Promise.reject(error), onEnd: (fn) => gen.onFinish(fn),
+    label: "Fixture", entries: [entry], alive: () => gen.alive, admit: () => (options.admit ? options.admit() : gen.alive), park: (error) => Promise.reject(error), onEnd: (fn) => gen.onFinish(fn),
     offWords: () => "plugin Fixture is turned off", redact: (text) => text, enter: (_what, fn) => fn(), ledger,
   };
   const net = pluginNet(scope, {
@@ -508,6 +510,13 @@ describe("a retry is checked again as the first try was", () => {
     expect((await failed(net.fetch({ method: "POST", body: "{}" }))).message).toBe("plugin Fixture is turned off");
     expect(resolves).toBe(1);
     expect(net.dials()).toBe(1);
+  });
+
+  test("a call admitted before its plugin's end, still draining, is retried through the drain, as the host still admits it", async () => {
+    const net = scripted(["unsent", "ok"], { drainAt: 1, admit: () => true });
+    expect(await (await net.fetch({ method: "POST", body: "{}" })).text()).toBe("answered {}");
+    expect(net.dials()).toBe(2);
+    expect(net.ledger).toEqual({ dispatched: 2, refused: 0 });
   });
 
   test("its second lookup gets no answer in time: it fails as a name that does not resolve, never dialed again", async () => {
