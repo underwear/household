@@ -940,9 +940,10 @@ Three checks, each in its own place:
    stripped, `Host` is the target's, `Connection: close` (one request per connection); a body needs a Content-Length
    within `PLAIN_MAX_BODY` (8 MiB; any Transfer-Encoding, more than one Content-Length, a header line with a bare CR
    or LF or folded, userinfo in the URL, and bytes past the body that came with it are refused); once the body is
-   whole the upstream's write side ends and the rest of the caller's input is read and dropped; the answer is passed
-   back as it comes, and once the upstream closes the caller's side is ended and both legs let go (the caller's after
-   `lingerMs`). Its log line is `host:80` with `plain: true`, never the path nor userinfo. CONNECT to port 80 is still
+   whole, or the caller's side ends first (an upload cut short), or the origin's answer ends first (a final answer before
+   the body: a 417 to `Expect: 100-continue`), the upstream's write side ends and the rest of the caller's input is read
+   and dropped; the answer is passed back as it comes, and once the origin's side has ended the caller's side is ended
+   too and both legs are destroyed after `lingerMs` (a half-open leg never holds them). Its log line is `host:80` with `plain: true`, never the path nor userinfo. CONNECT to port 80 is still
    a tunnel.
 2. **Caller (relay, `infra/relay-server.ts`).** The relay identifies the bot by its token, drops every
    `x-household-*` header the bot sent, sets the house, bot and agent-API secret itself, and limits open requests and
@@ -2100,7 +2101,7 @@ VM-booting keeper for `SourceValues`' suites.
   the reload queue (`app/scout-images.ts` `ScoutImageReadiness`, keyed by `scoutImageKey`: the image, release and digest
   the card froze; `PetPlane.prepareScoutImage` → `MicrosandboxRuntime.prepareScoutImage`: a held pin only inspected, a
   cold one pulled by digest, a checkout's built from `src/scout-image` `FROM` the harness image as resolved,
-  `--build-arg AGENT_IMAGE`). The production runtime gets its resolver and folder in `app/runtime-services.ts`
+  `--build-arg AGENT_IMAGE`; a pin is pulled or the run fails, never built around). The production runtime gets its resolver and folder in `app/runtime-services.ts`
   (`microvmRuntime`: `scoutImageSources`, `scoutImageContext`), the same functions `house images` and doctor read.
   Runs waiting for one key share one preparation, each on its own signal (its run's end, via `Scouts.controls`); the
   last waiter leaving aborts it (msb's pull killed, no further try; a checkout's build, export and import on that
@@ -2109,20 +2110,23 @@ VM-booting keeper for `SourceValues`' suites.
   the stop, so a run cancelled meanwhile doesn't stop it). Until it is placed, an approved run's record still says
   `waiting_approval` (v0.28 reads it); `Scouts.live` adds `stage: "preparing"` (and why a start failed) to the owner's
   views, the resources view and its bot's `scout_status`, and its launch card says how it goes (`announce`) until its
-  thread is there. What was made ready must be the image approved (`sameScoutImage`: a pin by its
+  thread is there: its edits one at a time (`cardEdit`, the thread link among them), and every end before the thread
+  (a cancel, a change of what was approved, a failure) its last word, the specific reason kept (`cardsFinal`). What was made ready must be the image approved (`sameScoutImage`: a pin by its
   config digest, a build only as built here), checked again in the reload: `PetPlane.vm` takes the prepared image
   (`Pet.scout.prepared`) and never prepares, pulls or builds for a scout; right before the create, a bounded
   `inspectImage` (never a pull, `--pull never`) refuses one gone or of other bytes (`ScoutImageMissing`, outcome
   `image-missing`). A create that fails is that scout's alone (`ScoutCreateFailed`, `create-failed`): its unfinished VM
   removed on its lineage, the reload going on; a bot's create failure is still the reload's. A look that gets no answer
   in time is `unknown` (`create-failed`), never "gone". The daemon hands every scout placement failure to
-  `Scouts.placementFailed`: a run still starting ends after its launch with no task; one started already (a remake that
-  failed) ends at once, scheduled outside the reload job that said so (its cleanup asks for a reload of its own). A scout's VM has
+  `Scouts.placementFailed`: a failure of its initial placement (the launch its start waits for, `placing`) ends it after
+  that launch returns, with no task; any later one (a remake that failed, even while its start still waits, say on its
+  "starts on the task" notice) marks it `lost` at once, so its task is never queued and its gate never opens, and ends
+  it outside the reload job that said so (its cleanup asks for a reload of its own). A scout's VM has
   no Docker disk (label `household.disk=none`: no disk in monitoring or in `deleteVm`), no guest services and no setup
   or on-start exec (`ContainerSpec.noGuestServices`, `noEnvironmentPhases`; the trust setup and the skill links still
   run); its image carries `/work`. Its environment adds `HTTP_PROXY`/`http_proxy` (bots' stays as it was). Its task goes
   through the send gate (`Delivery.gateSend` before it can be placed, `openSend` with its task first, then what was
-  kept, a repeat of one kept (same ref) kept once, at most `GATE_MAX`, past which one is dropped and logged; `dropSend`
+  kept, a repeat of one kept (same ref) kept once, at most `GATE_MAX`, past which one is dropped, logged and said back (`dropped`: a message its calling bot passed is told to it); `dropSend`
   when it ends without it): the gate orders delivery and approves nothing. Its
   messages reach the calling bot only after the owner passes them; text is masked for its values first. Earlier releases' scouts are inert: the frozen
   reader (`infra/legacy-scout-config.ts`) parses their sections and `House.legacyScouts` carries names and counts only;
