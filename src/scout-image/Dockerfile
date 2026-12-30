@@ -62,9 +62,10 @@ COPY --from=downloads /yt-dlp /usr/local/bin/yt-dlp
 # Playwright at the version and checksums of playwright/package-lock.json (bump with `npm install --package-lock-only`
 # there, and browsers.lock with it), no package scripts run; its browsers where AGENT_TOOL_ENV says (core/install-env.ts).
 COPY playwright/package.json playwright/package-lock.json /opt/household/scout-tools/
-# Household's defaults for Playwright (shim/household-playwright.cjs): the global `playwright` and `playwright-core` and
-# the `playwright` command load it, so the browsers are found with no variable (a harness may pass its commands a fixed
-# list of them) and Chromium goes through Household's proxy, with its credentials, for http:// and https:// alike.
+# Household's defaults for Playwright (shim/household-playwright.cjs): the global `playwright` and `playwright-core`
+# (every export of theirs, made by shim/forwarders.cjs from the installed packages) and the `playwright` command load
+# it, so the browsers are found with no variable (a harness may pass its commands a fixed list of them) and every
+# browser launched goes through Household's proxy, with its credentials, for http:// and https:// alike.
 COPY shim/ /opt/household/scout-tools/shim/
 COPY --chmod=755 apt-snapshot.sh /usr/local/bin/household-apt-snapshot
 COPY --chmod=755 tools.sh /usr/local/bin/household-scout-tools
@@ -79,6 +80,7 @@ RUN household-apt-snapshot "$DEBIAN_SNAPSHOT" /etc/household/scout-apt/apt.conf 
  && apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg git jq python3 python3-pip ripgrep unzip \
  && npm ci --prefix /opt/household/scout-tools --omit=dev --ignore-scripts --no-audit --no-fund \
+ && node /opt/household/scout-tools/shim/forwarders.cjs /opt/household/scout-tools/shim /opt/household/scout-tools playwright playwright-core \
  && chmod 755 /opt/household/scout-tools/shim/playwright-cli.sh \
  && ln -sf /opt/household/scout-tools/shim/playwright-cli.sh /usr/local/bin/playwright \
  && mkdir -p /opt/household/node/lib/node \

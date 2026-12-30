@@ -1,6 +1,0 @@
-{
-  "name": "playwright-core",
-  "private": true,
-  "description": "playwright-core with Household's defaults, for the standard scout image (household-playwright.cjs).",
-  "main": "index.js"
-}
