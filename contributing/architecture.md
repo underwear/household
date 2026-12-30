@@ -980,10 +980,24 @@ Three checks, each in its own place:
   as they are: neither remove them as a "leak" nor extend them to bots.
 - **Hidden from bots** (`hiddenFromBots`, `core/secrets.ts`) is any legacy restriction field on a secret
   (`onlyForCapabilities`, an empty list included, or an older `onlyForScouts`): such a secret is never placed for a bot
-  or sideworker. The admin's switch writes `onlyForCapabilities: []`, which v0.28 reads the same way. **Scouts may use**
+  or sideworker. The admin's switch (and a new secret's `hidden`, written in the same edit) writes
+  `onlyForCapabilities`, which v0.28 reads the same way: `[]`, or the old scouts' capabilities whose keys name it
+  (`hiddenList` in `infra/config-store.ts`), since v0.28 pauses a workspace whose capability key names a secret gone
+  or not restricted to it. A list already there is never replaced; showing or deleting a secret a capability key names
+  needs `confirmed` (`OldScoutsConfirm`; `confirm: "old-scouts"` in the API, `--yes` in the CLI). The tests run a frozen
+  copy of v0.28's checks (`test/fixtures/v028/workspace-problems.ts`) on what each edit writes. **Scouts may use**
   is the owner's record in the database (`app/scout-secret-access.ts`, KV `scouts.secret-access.v1.<workspace>`), each
   entry bound to the secret's `secretBinding` (its hosts, header, variable and source): a new value keeps it, any other
-  change voids it (`voidStale`, on every reload and secrets apply).
+  change voids it (`voidStale`: on every reload, secrets apply and config write, paused workspaces included). Its record
+  holds at most `SCOUT_ACCESS_MAX` entries: one more opt-in is refused in words, never made room for; an unreadable
+  record allows nothing and refuses every edit, left as it is. Every placement of a scout asks it: a fresh one
+  (`Scouts.placeable`), a kept one (`keptSecrets` with `scoutMay`) and a hot refresh alike; a secret dropped from a
+  running run leaves its frozen decision, so allowing it again never brings it back for that run.
+- **Legacy text kept.** The YAML library writes a whole document in its own layout; `keepLegacyText`
+  (`infra/legacy-scout-config.ts`) puts back the text of each legacy section (`capabilities`, `scouts`,
+  `defaultScout`) an edit left alone, entry by entry where an edit changed something in it, each splice kept only when
+  the document still reads the same with the same comments. A routine list's alias (`*name`) is resolved when a deleted
+  bot is taken off it (`removeItems`), and the result is checked on the parsed list.
 
 ## Talking to bots: channels, chat and delivery
 
@@ -1993,7 +2007,9 @@ VM-booting keeper for `SourceValues`' suites.
   `network` (`scoutNetworkOf`: "open" is `*:443` and `*:80`; a list of up to 32 names, `name:port` or `*.domain`; every
   entry `reach: "public"`; "all-ports" only on the owner's start), `secrets` (workspace secret names, each eligible by
   `ScoutSecretAccess.eligible`) and `values`; earlier releases' arguments are refused in words. The Run card
-  (`runCard`) shows the whole decision, and the run keeps it in memory as its `ScoutDecision`: the entries, the harness's
+  (`runCard`) shows the whole decision, built from the task with every value masked in it first (a value in a host or
+  a value's name is refused), so the card, its stored copy (`announcement.text`) and its rewrites hold none; the run
+  keeps the decision in memory as its `ScoutDecision`: the entries, the harness's
   provider targets (`ScoutDeps.harness`), each secret frozen to its usable hosts (`usableHosts` of the run's entries and
   providers) with its binding, the values' names, sizes and digest, the harness, key, model, size, image and place.
   `recheck`/`authority` compare it with the config, the record, the opt-ins, the harness and image, the bot's admission
@@ -2002,11 +2018,15 @@ VM-booting keeper for `SourceValues`' suites.
   rebound; `agents.ts` `stillBound` and `keys.ts` `petKeys` (which checks a placed secret's `binding` against the
   secret it looks up by name) hold the same without the service. The subject (`agentSubjects`) is the run's entries and
   the providers, every one public; grants come on top, pinned. Values go in after the VM is up, through its exec on
-  stdin (`scoutValueCommand`), into a tmpfs at `/run/household/secrets`; nothing of them is in create arguments, a host
-  file or a record. A scout's VM mounts its run's empty home and Household's scout skill alone, read-only
+  stdin (`scoutValueCommand`), into a tmpfs at `/run/household/secrets`, the decision rechecked after each one;
+  nothing of them is in create arguments, a host file or a record. The owner's own run (`byOwner`, `ownerSpawn`) has no
+  calling bot: the bot its thread opens beside is told nothing (`toParent`), can't act as its caller (`parent`), and the
+  scout's `secret_ask` goes to the owner (`onOwnerAsk` → `ScoutSecretRequests.ask`). The record keeps each secret's
+  hosts as approved (`secretHosts`, marked `dropped` once taken away) for the owner's views. A scout's VM mounts its run's empty home and Household's scout skill alone, read-only
   (`SCOUT_SKILLS`, `src/scout-skills/household-scout-run`; `pet-plane.ts` refuses to make one without it), never the
   workspace's skills. Until the standard scout image (P1.3) it boots its harness's image, named by `app/scout-image.ts`
-  (`scoutImageOf`: the seam P1.3 switches), with a setup that only links `/work`. Its messages reach the calling bot only
+  (`scoutImageOf`: the seam P1.3 switches; a release's pinned config digest, whole, or `built: "checkout"` with no
+  digest claimed), with a setup that only links `/work`. Its messages reach the calling bot only
   after the owner passes them; text is masked for its values first. Earlier releases' scouts are inert: the frozen
   reader (`infra/legacy-scout-config.ts`) parses their sections and `House.legacyScouts` carries names and counts only;
   `app/old-scouts.ts` lists them (`/api/scouts-legacy`) and keeps the one-time notice (KV `scouts.legacy-notice.v1`);
