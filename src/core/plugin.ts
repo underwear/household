@@ -1010,11 +1010,13 @@ export interface PluginFetchInit {
   /** The most the response's body may be, decompressed: `NET_BODY_BYTES` unless said, at most `NET_BODY_MAX_BYTES`. */
   maxBytes?: number;
   /**
-   * Sending it twice does no harm (a read, or a call the service takes once however often it comes, as Telegram's
-   * getUpdates by its offset): a connection that fails before any answer came is tried again once, at once (after a
-   * moment's jitter, `NET_RETRY_JITTER_MS`), within the same `timeoutMs`. Whatever this says, a request whose connection
-   * failed before any byte of it was written is tried again so, once: it cannot have taken effect. Never a stream body
-   * (it is sent once), never after an answer came, the time ran out or the request was cancelled.
+   * Sending it twice does no harm (a read, or a request the service applies once however often it comes, such as one
+   * asking for what came after an item it names): a connection that fails before any answer came is tried again once,
+   * at once (after a moment's jitter, `NET_RETRY_JITTER_MS`), within the same `timeoutMs`. Whatever this says, a request
+   * whose connection failed before any byte of it was written is tried again so, once: it cannot have taken effect. The
+   * retry is checked as the first try was (the host declared, its addresses screened again). Never a stream body (it is
+   * sent once), never once less than half of `timeoutMs` is left, never after an answer came, the time ran out or the
+   * request was cancelled. Read when the request starts: changing the object afterwards changes nothing of it.
    */
   idempotent?: boolean;
 }

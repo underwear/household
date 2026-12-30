@@ -174,7 +174,10 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
    * `ctx.net.fetch`: the exchange, its failure marked `unsent` (an own property) when nothing of it can have reached a
    * server: refused, not resolved, ended or failed to connect before anything was written (`exchange`'s `reached`).
    */
-  async function netFetch(input: string | URL, init: PluginFetchInit = {}): Promise<Response> {
+  async function netFetch(input: string | URL, given: PluginFetchInit = {}): Promise<Response> {
+    // Its options as they are now, once: a caller that changes the object afterwards (reusing it for its next request)
+    // changes nothing of this one, least of all whether it may be sent twice.
+    const init: PluginFetchInit = given !== null && typeof given === "object" ? { ...given } : {};
     const progress = { reached: false };
     try {
       return await exchange(input, init, progress);
@@ -184,8 +187,13 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     }
   }
 
-  /** One request and the hops it follows. `progress.reached`: a dial was made that may have reached its server. */
-  async function exchange(input: string | URL, init: PluginFetchInit, progress: { reached: boolean }): Promise<Response> {
+  /**
+   * One request and the hops it follows, `init` read once (`netFetch`). `progress.reached`: a dial was made that may
+   * have reached its server.
+   */
+  async function exchange(input: string | URL, init: Readonly<PluginFetchInit>, progress: { reached: boolean }): Promise<Response> {
+    const signal = init.signal;
+    const idempotent = init.idempotent === true;
     if (!scope.admit()) return scope.park(off());
     let target = checked(outboundTarget(urlText(input), "https:"));
     const { timeoutMs, follow, maxBytes } = fetchBounds(init);
@@ -199,7 +207,6 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     // The host header is Household's; the connection's own headers too (one connection per request, nothing upgraded).
     for (const name of HOP_HEADERS) headers.delete(name);
     let body = await bodyOf(init.body, headers, method);
-    const signal = init.signal;
     if (signal?.aborted) throw signal.reason;
 
     // One controller for the whole exchange: the plugin's signal, the time, the generation's end.
@@ -208,6 +215,8 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     let ended = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     timer.unref?.();
+    // The same time on a monotonic clock, read where a timer may not have fired yet (a busy event loop): before a dial.
+    const deadline = performance.now() + timeoutMs;
     const onAbort = () => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     let closeBody: (() => void) | undefined;
@@ -233,13 +242,16 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
 
     try {
       for (let hop = 0; ; hop++) {
-        let pinned: PinnedTarget;
-        try { pinned = await pin(target, controller.signal); } catch (error) { throw error === CUT ? stopped(undefined) : error; }
-        if (ended || !scope.admit()) throw off();
-        if (controller.signal.aborted) throw stopped(undefined);
-        const request: DialRequest = { method, path: target.path, headers, body, signal: controller.signal };
         let response: Response;
         for (;;) {
+          // Every attempt, its retry too, checked as the first was: the host declared, its addresses screened now (an
+          // address that has become this machine's own, or private, since the first is refused), within the time.
+          let pinned: PinnedTarget;
+          try { pinned = await pin(target, controller.signal); } catch (error) { throw error === CUT ? stopped(undefined) : error; }
+          if (ended || !scope.admit()) throw off();
+          if (!controller.signal.aborted && performance.now() >= deadline) { timedOut = true; controller.abort(); }
+          if (controller.signal.aborted) throw stopped(undefined);
+          const request: DialRequest = { method, path: target.path, headers, body, signal: controller.signal };
           scope.ledger.dispatched++;
           scope.dispatched?.();
           const before = progress.reached;
@@ -253,11 +265,12 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
             const unsent = unsentDial(error);
             if (unsent) progress.reached = before;
             // Once, and only for what cannot do harm twice: nothing of it was written, or its plugin says it may go twice.
-            // A stream may have been read from already; the time, a cancellation or the end stop it as ever.
-            if (retried || body instanceof ReadableStream || !(unsent || init.idempotent === true) || controller.signal.aborted) throw stopped(error);
+            // A stream may have been read from already; the time, a cancellation or the end stop it as ever. Only while
+            // half its time is left: a retry of a request that failed late (a long poll reset well into its wait) would
+            // mostly run out of time, turning a prompt failure into a late one.
+            if (retried || body instanceof ReadableStream || !(unsent || idempotent) || controller.signal.aborted || deadline - performance.now() < timeoutMs / 2) throw stopped(error);
             retried = true;
             try { await pause(Math.random() * NET_RETRY_JITTER_MS, controller.signal); } catch { throw stopped(undefined); }
-            if (ended || !scope.admit()) throw off();
           }
         }
         const location = response.headers.get("location");

@@ -17,11 +17,13 @@ import { checkServerIdentity, type PeerCertificate } from "node:tls";
 
 /**
  * A request the dialer could not complete (no answer came). `unsent`: provably no byte of it was written, so it cannot
- * have taken effect. Its connection was refused, or, over TLS, it failed before the server's certificate was checked:
+ * have taken effect. Over TLS: it failed before the server's certificate was checked, or the check refused the name.
  * Bun checks the certificate within the handshake (`checkServerIdentity`, which it calls on every connection: it resumes
- * no session) and writes the request only once the handshake is done. Anything else (a reset after the certificate, a
- * close mid-answer) may have reached the server. `code`: the transport's own (ECONNRESET…), when it gave one. Its message
- * never holds the URL.
+ * no session), waits for that check to return, and writes the request only once the handshake is done and the check
+ * passed (measured on Bun 1.4.4, held by test/app/plugin-net-retry.test.ts). Over plain http (a test origin): its
+ * connection was refused. Anything else (a reset after the certificate passed, a close mid-answer) may have reached the
+ * server; a code (ECONNREFUSED) never overrides a certificate that passed. `code`: the transport's own (ECONNRESET…),
+ * when it gave one. Its message never holds the URL.
  */
 export class DialFailure extends Error {
   constructor(readonly code: string | undefined, readonly unsent: boolean) {
@@ -78,12 +80,19 @@ export function pinnedDialer(options: { ca?: string } = {}): OutboundDialer {
     async fetch(target, request) {
       const headers = new Headers(request.headers);
       headers.set("host", target.authority);
-      // Whether the handshake got as far as the certificate: until then, nothing of the request can have been written.
-      // The check itself is the standard one, against the name (Bun's own when none is given; the chain is Bun's still).
+      // Whether the handshake got as far as the certificate, and whether its name passed: until it has, nothing of the
+      // request can have been written. The check itself is the standard one, against the name (Bun's own when none is
+      // given, which this one replaces; the chain is Bun's still).
       let certified = false;
+      let refusedName = false;
       const checked = target.scheme === "https" ? { tls: {
         serverName: target.serverName, ...(options.ca ? { ca: options.ca } : {}),
-        checkServerIdentity: (_host: string, cert: PeerCertificate) => { certified = true; return checkServerIdentity(target.serverName, cert); },
+        checkServerIdentity: (_host: string, cert: PeerCertificate) => {
+          certified = true;
+          const refusal = checkServerIdentity(target.serverName, cert);
+          if (refusal) refusedName = true;
+          return refusal;
+        },
       } } : {};
       try {
         return await fetch(`${target.scheme}://${urlHost(target.address)}:${target.port}${request.path}`, {
@@ -101,7 +110,7 @@ export function pinnedDialer(options: { ca?: string } = {}): OutboundDialer {
         if (request.signal.aborted) throw error;
         const code = (error as { code?: unknown } | null)?.code;
         const known = typeof code === "string" ? code : undefined;
-        throw new DialFailure(known, known === "ECONNREFUSED" || (target.scheme === "https" && !certified));
+        throw new DialFailure(known, target.scheme === "https" ? !certified || refusedName : known === "ECONNREFUSED");
       }
     },
     socket(target, path, protocols) {

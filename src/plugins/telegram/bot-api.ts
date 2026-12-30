@@ -17,7 +17,8 @@ export interface TelegramError extends Error {
   /**
    * A call that got no answer (code 0): why, as `ctx.net` said it, rebuilt from known parts (Telegram's host, a fixed
    * phrase, a transport code or a bounded number); none when it is not `ctx.net`'s or the caller cancelled. `description`
-   * stays the short class ("unreachable", "no answer in time").
+   * stays the short class: "unreachable" (nothing of it reached Telegram), "connection lost" (it may have), "no answer in
+   * time".
    */
   readonly reason?: string;
   /** A call that got no answer (code 0): how long it ran before it failed, in ms. */
@@ -34,7 +35,7 @@ export interface NoAnswer {
 
 /**
  * A TelegramError: `lib.userError`'s, with what was refused. One that got no answer says why and after how long:
- * "Telegram getUpdates failed: unreachable (could not reach api.telegram.org (ECONNRESET), after 3.2 s)".
+ * "Telegram getUpdates failed: connection lost (could not reach api.telegram.org (ECONNRESET), after 3.2 s)".
  */
 export function telegramError(lib: PluginLib, method: string, code: number, description: string, retryAfter?: number, noAnswer?: NoAnswer): TelegramError {
   const clean = lib.sanitizeDescription(description);
@@ -96,7 +97,10 @@ function netReason(lib: PluginLib, error: unknown): string | undefined {
   return undefined;
 }
 
-/** The class of a call that got no answer: cancelled by its caller or out of time ("no answer in time"), else "unreachable". */
+/**
+ * The class of a call that got no answer: cancelled by its caller or out of time ("no answer in time"), else a failure to
+ * reach Telegram ("unreachable"), told as "connection lost" by `noAnswerError` unless `ctx.net` says nothing was sent.
+ */
 export const noAnswerClass = (error: unknown, aborted: boolean): string =>
   aborted || /longer than|timed? ?out|abort/i.test(String((error as Error)?.message ?? error)) ? "no answer in time" : "unreachable";
 
@@ -109,7 +113,9 @@ export function noAnswerError(lib: PluginLib, method: string, words: string, err
   const reason = aborted ? undefined : netReason(lib, error);
   // Read as data, an own property of `ctx.net`'s error (errors cross Household's wrapping as they are).
   const unsent = !aborted && !!error && typeof error === "object" && Object.hasOwn(error, "unsent") && (error as { unsent?: unknown }).unsent === true;
-  return telegramError(lib, method, 0, words, undefined, { ...(reason === undefined ? {} : { reason: redact(reason) }), elapsedMs: Date.now() - started, ...(unsent ? { unsent } : {}) });
+  // "Unreachable" says nothing reached Telegram (a bot may send it again): only when `ctx.net` says so.
+  const shown = words === "unreachable" && !unsent ? "connection lost" : words;
+  return telegramError(lib, method, 0, shown, undefined, { ...(reason === undefined ? {} : { reason: redact(reason) }), elapsedMs: Date.now() - started, ...(unsent ? { unsent } : {}) });
 }
 
 /** Whether `error` is a TelegramError (by what it carries: errors cross Household's wrapping as they are). */
