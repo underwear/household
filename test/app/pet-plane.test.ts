@@ -1,4 +1,6 @@
 import { PetInstructions } from "../../src/infra/pet-instructions";
+import type { ImageSource } from "../../src/core/image-lock";
+import type { ScoutImage } from "../../src/core/scouts";
 import { HouseSkills } from "../../src/infra/house-skills";
 import { tempDir, waitFor } from "../helpers";
 import { expect, test } from "bun:test";
@@ -1150,6 +1152,30 @@ test("a scout whose skill source is missing is never made: no fallback to the wo
     expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-b"))).toEqual([]);
     expect(result.failed.map(each=>[each.pet,each.what,(each.error as Error).message])).toEqual([["sc-b","place","scout work/sc-b: Household's scout skill is missing from this installation: reinstall Household"]]);
   }
+});
+
+test("a scout's card and its VM use one image: the runtime's resolution is what the card shows, and a VM that would boot another is never made", async () => {
+  const {runtime,plane}=setup();
+  const skills=scoutSkills();
+  const digest=`sha256:${"4".repeat(64)}`;
+  let source: ImageSource = { kind: "pinned", pin: { ref: "registry.example/household-agent-fake@sha256:1", manifest: `sha256:${"1".repeat(64)}`, config: digest, index: `sha256:${"5".repeat(64)}` } };
+  let resolved = 0;
+  Object.assign(runtime, { imageSource: async () => { resolved++; return source; } });
+  expect(await plane.scoutImage("fake", undefined, "Fake", "1.0.0")).toEqual({ label: "Fake image", release: "1.0.0", digest });
+  source = { kind: "build" };
+  expect(await plane.scoutImage("fake", undefined, "Fake", "1.0.0")).toEqual({ label: "Fake image", release: "1.0.0", built: "checkout" });
+  source = { kind: "unavailable", reason: "no pinned image" };
+  expect(await plane.scoutImage("fake", undefined, "Fake", "1.0.0")).toEqual({ problem: "no pinned image" });
+  expect(resolved).toBe(3);
+  // Approved on a pinned digest, the runtime gives another (built here after a failed pull): refused, nothing made.
+  const scout=(image: ScoutImage)=>({...pets[0]!,pet:"sc-c",scout:{definition:"scout",parent:"sibling",homePath:"/private/c/home",skillsPath:skills,instructions:"",image,network:{kind:"allowlist" as const,allow:[]}}});
+  const refused=await plane.reconcile({ wanted: [scout({ label: "Fake image", release: "1.0.0", digest })] });
+  expect(refused.failed.map(each=>(each.error as Error).message)).toEqual(["scout work/sc-c: its VM would boot another image than its Run card approved; nothing was started"]);
+  expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-c"))).toEqual([]);
+  // Approved as built here, and built here: made.
+  const made=await plane.reconcile({ wanted: [scout({ label: "Fake image", release: "1.0.0", built: "checkout" })] });
+  expect(made.failed).toEqual([]);
+  expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-c"))).toHaveLength(1);
 });
 
 test("staged reductions remain reserved across daemon adoption until the VM restarts", async () => {

@@ -2852,7 +2852,7 @@
   },
   {
    "name": "secret_ask",
-   "description": "Ask your calling bot for one named secret, without commentary. It decides: gives it, refuses, or brings in your human. The only way to get a credential; never ask your human for one in chat.",
+   "description": "Ask for one named secret, by its name only, without commentary. Household puts it to whoever decides for this run (your brief says who), who gives it or refuses. The only way to get a credential; never ask for one in chat.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,

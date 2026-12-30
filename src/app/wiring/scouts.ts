@@ -45,6 +45,7 @@ export interface ScoutWiring {
   access: ScoutSecretAccess;
   /** A workspace's scout harness as a run would be placed on it now: its provider hosts and image (the daemon's). */
   harness: ScoutDeps["harness"];
+  image?: ScoutDeps["image"];
   /** A run's secret values as the scouts forget them (`ScoutDeps.secretsRetired`). */
   secretsRetired?: (values: readonly string[]) => void;
   /** Where Household's scout skill is (`SCOUT_SKILLS` unless a test says). */
@@ -69,6 +70,7 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
     place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
     choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     harness: (house,agent)=>wiring.harness(house,agent),
+    ...(wiring.image?{image:wiring.image}:{}),
     access: { eligible: (house,name,secret)=>wiring.access.eligible(house,name,secret), allowed: (house,secret)=>wiring.access.allowed(house,secret) },
     prepare: async (run,decision)=>{
       // A workspace paused, or one its config as read now would pause, gets nothing prepared.

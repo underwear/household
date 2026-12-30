@@ -1,6 +1,7 @@
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { AGENT_TOOL_ENV } from "../core/install-env";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
+import type { ScoutImage } from "../core/scouts";
 import { petResources, type ResourceAllocation } from "../core/resources";
 import type { EnvironmentPhase } from "../core/environment";
 import type { DiskUse, HostFree } from "../core/metrics";
@@ -251,7 +252,7 @@ function counted(runtime: ExecutionRuntime, changes: Map<string, VmChanges>, hel
 /** An agent's image being prepared or ready, and who waits to hear that it is being downloaded. */
 interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: boolean; /** Still being prepared: only then does it take listeners. */ pending: boolean; listeners: Set<() => void> }
 
-type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage">;
+type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage" | "imageSource">;
 
 /** What the runtime answers from the host's own files, without its CLI: allowed whatever its storage did. */
 const HOST_ONLY = new Set(["spawnStream", "mountedShares", "msbReach", "msbOverlap", "msbShareRefusal", "msbIsolation", "trackShares", "executable", "msbEnv", "storageIdentities", "storageMoved", "storageAtStart", "vmFolderId", "runtimeBootId", "diskUse", "homeMountTag", "homeUse", "homeFree", "hostFree", "cancel", "configureEnvironmentSetup", "environmentSetupResult"]);
@@ -935,6 +936,18 @@ export class PetPlane {
    * sign-in VM of one harness share it (a failed one is tried again next time). `fetching` hears when it has to be
    * downloaded or built, also when another caller's download is already under way.
    */
+  /**
+   * The image a scout of harness `name` (`label`: what people call it) boots, as the runtime resolves it for its VM
+   * (`imageSource`, once per process): its release's pinned config digest, or built from this checkout. Undefined
+   * when the runtime can't say before it makes one.
+   */
+  async scoutImage(name: string, context: string | undefined, label: string, release: string): Promise<ScoutImage | { problem: string } | undefined> {
+    if (!this.runtime.imageSource) return undefined;
+    const source = await this.runtime.imageSource(harnessImageName(name), context);
+    if (source.kind === "unavailable") return { problem: source.reason };
+    return { label: `${label} image`, release, ...(source.kind === "pinned" ? { digest: source.pin.config } : { built: "checkout" as const }) };
+  }
+
   private image({ name, context }: { name: string; context?: string | undefined }, fetching?: () => void): Promise<{ ref: string; id: string }> {
     let entry = this.images.get(name);
     if (!entry) {
@@ -1233,6 +1246,10 @@ export class PetPlane {
   private async vm(placed: PlacedPet, current: ContainerInfo | undefined): Promise<PetVm> {
     const { house, pet, agent, model, reasoningEffort, mode, settings, keyUse, secrets = [] } = placed;
     const image = await this.image({ name: agent.name, context: agent.imageContext });
+    // A scout boots the image its Run card approved: a pinned one by that very config digest (never one built here
+    // instead, after a failed pull), one built here only as built here.
+    const approved = placed.scout?.image;
+    if (approved && (approved.digest !== undefined ? image.id !== approved.digest : approved.built === "checkout" && image.ref !== harnessImageName(agent.name))) throw new HouseholdError(`scout ${house}/${pet}: its VM would boot another image than its Run card approved; nothing was started`);
     const name = petContainer(house, pet);
     const { host, proxyPort, relayPort } = this.transport;
     const token = this.transport.tokenFor({ house, pet });

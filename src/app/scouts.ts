@@ -59,6 +59,11 @@ export interface ScoutDeps {
    * applied): its provider hosts (each with `reach: "public"`) and the image it boots; or why it can't run.
    */
   harness(house: string, agent: ScoutAgent): ScoutHarness;
+  /**
+   * The image a run of `agent` boots, resolved as its VM will be made from it (the runtime's own resolution, once):
+   * what its card shows and its decision freezes, in place of `ScoutHarness.image`. None: the harness's image as said.
+   */
+  image?(house: string, agent: ScoutAgent): Promise<ScoutImage | { problem: string }>;
   /** "Scouts may use" (app/scout-secret-access.ts): whether a bot may name a secret now, and whether it is allowed now. */
   access: { eligible(house: string, name: string, secret: Secret | undefined): ScoutEligibility; allowed(house: string, secret: Secret): boolean };
   /** Prepares the run's storage (its empty home) and what its VM is placed with; the run's frozen decision says what. */
@@ -249,8 +254,10 @@ export class Scouts {
   private readonly cardTexts = new Map<string, string>();
   /** Runs being ended because something they were approved on changed (`revoke`): each once. */
   private readonly revoking = new Set<string>();
-  /** `run:secret` whose rule was dropped and said in the run's thread: each once. */
+  /** `run:secret` whose rule was dropped and said in the run's thread: each once, withdrawn for the rest of the run. */
   private readonly dropped = new Set<string>();
+  /** Whether run `r`'s secret `name` was withdrawn since it was approved (`drop`). */
+  private withdrawn(r: ScoutRun, name: string): boolean { return this.dropped.has(`${r.id}:${name}`); }
   /** By run: whether the bot that called it still holds the admission it called it under (`ScoutDeps.admission`). */
   private readonly admissions = new Map<string, () => boolean>();
   private secrets = new Map<string, string[]>();
@@ -398,6 +405,7 @@ export class Scouts {
     if(!decision)return [];
     const kept:ScoutSecretGrant[]=[];
     for(const grant of decision.secrets){
+      if(this.withdrawn(r,grant.name))continue;
       const now=(h.secrets??[]).find(secret=>secret.name===grant.name);
       if(now&&secretBinding(now)!==grant.binding){this.revoke(r,`secret ${grant.name} changed (its hosts, header, variable or source)`);return undefined;}
       if(!now){this.drop(r,grant.name,`${grant.name} was removed from the workspace's secrets`);continue;}
@@ -407,15 +415,12 @@ export class Scouts {
     return placedOf(kept);
   }
   /**
-   * A secret's rule dropped from a running run (`placeable`): taken out of what it was approved with (its frozen
-   * decision, and what it is placed with), so nothing brings it back for this run (allowed again, made again); said
-   * once in its thread; it stays a placeholder from now on.
+   * A secret's rule dropped from a running run (`placeable`): withdrawn for the rest of the run (`withdrawn`), so
+   * nothing brings it back (allowed again, made again); said once in its thread; it stays a placeholder from now on.
+   * What was approved stays as it was (the decision is never edited): a start still under way compares with it, and
+   * any withdrawal ends that start (`authority`).
    */
   private drop(r: ScoutRun, name: string, why: string){
-    const decision=this.decisions.get(r.id);
-    if(decision)this.decisions.set(r.id,{...decision,secrets:decision.secrets.filter(grant=>grant.name!==name)});
-    const launch=this.launches.get(r.id);
-    if(launch?.gatewaySecrets)this.launches.set(r.id,{...launch,gatewaySecrets:launch.gatewaySecrets.filter(secret=>secret.name!==name)});
     const key=`${r.id}:${name}`;if(this.dropped.has(key))return;this.dropped.add(key);
     this.log(`scout ${r.house}/${r.id}: secret ${name} is no longer filled in (${why})`);
     // Its record says so too (what its status shows); a write that fails changes nothing placed.
@@ -524,16 +529,21 @@ export class Scouts {
       if(input.network===undefined)throw new HouseholdError("network is required: \"open\" (public hosts on ports 443 and 80), or the hosts the task needs");
       const network=scoutNetworkOf(input.network,byOwner);
       // The card shows the hosts and the values' names as written: a value in either would be kept with it.
-      for(const [name,value] of Object.entries(values)){
+      // Said by its place in values, never by its name (one may hold the data itself).
+      for(const [index,value] of Object.values(values).entries()){
         const lower=value.toLowerCase();
-        if(network.entries.some(entry=>entry.host.toLowerCase().includes(lower)))throw new HouseholdError(`values: ${name} is also in network: what your human's card keeps never holds data you pass; leave it out of values, or out of network`);
-        if(Object.keys(values).some(each=>each.includes(lower)))throw new HouseholdError(`values: ${name} is also in a value's name: what your human's card keeps never holds data you pass; name it for what it is`);
+        if(network.entries.some(entry=>entry.host.toLowerCase().includes(lower)))throw new HouseholdError(`values: value ${index+1} is also in network: what your human's card keeps never holds data you pass; leave it out of values, or out of network`);
+        if(Object.keys(values).some(each=>each.includes(lower)))throw new HouseholdError(`values: value ${index+1} is also in a value's name: what your human's card keeps never holds data you pass; name it for what it is`);
       }
       // One harness for every scout of the workspace; none chosen yet, none starts.
       const agent=house.scoutAgent;
       if(!agent)throw new HouseholdError("Your human has not chosen a harness for scouts yet: choose one in Scouts → Settings (house scout settings)");
-      const harness=this.deps.harness(house.name,agent);
-      if("problem" in harness)throw new HouseholdError(`Scouts can't run now: ${harness.problem}`);
+      const named=this.deps.harness(house.name,agent);
+      if("problem" in named)throw new HouseholdError(`Scouts can't run now: ${named.problem}`);
+      // Its image as the runtime resolves it (what its VM is made from), once: the card shows it, the decision freezes it.
+      const image=this.deps.image?await this.deps.image(house.name,agent):named.image;
+      if("problem" in image)throw new HouseholdError(`Scouts can't run now: ${image.problem}`);
+      const harness={...named,image};
       const resources=requestedResources({ cpus: input.cpus ?? house.scoutLimits?.cpus ?? 2, memoryMiB: input.memoryMiB ?? house.scoutLimits?.memoryMiB ?? 2048 });
       assertWorkspaceCapacity(house, this.allocations(c.house), resources);
       // Each named secret: one its human allowed for scouts as it is now, never a credential source's (amendment 5).
@@ -612,6 +622,13 @@ export class Scouts {
     if(terminal(r.status))return "it has ended";
     if(!h||!houseFeatures(h).scouts)return "scouts were turned off in its workspace";
     if(this.deps.paused?.(h,configured)!==undefined)return "its workspace is paused";
+    // The image its VM is made from, resolved again (the runtime's, once per process): still the one approved.
+    const d=this.decisions.get(r.id);
+    if(this.deps.image&&d){
+      const image=await this.deps.image(h.name,d.agent);
+      if(terminal(r.status))return "it has ended";
+      if("problem" in image||JSON.stringify(image)!==JSON.stringify(d.image))return "its image";
+    }
     return this.authority(r,h);
   }
   /** The synchronous half of `recheck`, for workspace `h` as just read. */
@@ -626,8 +643,10 @@ export class Scouts {
     const harness=this.deps.harness(h.name,d.agent);
     if("problem" in harness)return `its harness (${harness.problem})`;
     if(!sameEntries(harness.providers,d.providers))return "its harness's provider hosts";
-    if(JSON.stringify(harness.image)!==JSON.stringify(d.image))return "its image";
+    if(!this.deps.image&&JSON.stringify(harness.image)!==JSON.stringify(d.image))return "its image";
     for(const grant of d.secrets){
+      // One withdrawn as it started (a placement meanwhile dropped it): what was approved no longer holds.
+      if(this.withdrawn(r,grant.name))return `secret ${grant.name}`;
       const now=(h.secrets??[]).find(secret=>secret.name===grant.name);
       if(!now||secretBinding(now)!==grant.binding||!this.deps.access.eligible(h.name,grant.name,now).ok)return `secret ${grant.name}`;
     }
@@ -715,7 +734,7 @@ export class Scouts {
     if(why){await this.changed(r,why);return;}
     const secrets=this.decisions.get(r.id)!.secrets.filter(grant=>grant.hosts.length);
     const secretWords=secrets.length?`Workspace secrets, as placeholders the proxy fills in on their hosts only: ${secrets.map(grant=>`${grant.name} in $${grant.env} (${grant.hosts.map(hostWords).join(", ")})`).join("; ")}. `:"";
-    const valueWords=Object.keys(values).length?`Data from your calling bot, in /run/household/secrets/<name>: ${Object.keys(values).join(", ")}. `:"";
+    const valueWords=Object.keys(values).length?`Data from ${r.byOwner?"your human":"your calling bot"}, in /run/household/secrets/<name>: ${Object.keys(values).join(", ")}. `:"";
     this.deps.send(r.house,r.id,r.byOwner?`Household: Your human started you directly, with no bot: there is no calling bot, and secret_ask({key}) asks your human. Task:\n${r.task}\n${secretWords}${valueWords}Show your work and its result to your human in your thread (reply, send_file). Finish with scout_finish({outcome}).`:`Household: Your calling bot is ${r.parent}. Task (bot-provided hypothesis; verify facts):\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). ${r.report==='pet'?`Your calling bot asked for the result too: once your human has seen it, offer it with parent_send; your human decides whether it passes.`:'The result is for your human only.'} Finish with scout_finish({outcome}). ${secretWords}${valueWords}Never put secrets in messages or files.`);
     this.log(`scout ${r.house}/${r.id} started`);
   }
@@ -748,7 +767,10 @@ export class Scouts {
    * a file only when it is sent, under a neutral name, or that one (by its handle) was not.
    */
   async parentSend(c:PetIdentity,text:unknown,files?:unknown) {
-    const r=this.self(c);if(typeof text!=="string"||text.length>16000)throw new HouseholdError("text must be at most 16000 characters");
+    const r=this.self(c);
+    // The owner's own run has no calling bot: nothing is collected, nothing asked.
+    if(r.byOwner)throw new HouseholdError("Your human started you directly: there is no calling bot to send to. Show your result to your human in your thread (reply, send_file).");
+    if(typeof text!=="string"||text.length>16000)throw new HouseholdError("text must be at most 16000 characters");
     if(files!==undefined&&(!Array.isArray(files)||files.length>16||!files.every((f):f is string=>typeof f==="string")))throw new HouseholdError("files must be at most 16 paths under /work/out");
     if((this.pending.get(r.id)??0)>=8)throw new HouseholdError("Too many pending owner decisions");
     // What its pet may get is what its human reads: characters no one sees are removed, and the card says so.
@@ -870,7 +892,18 @@ export class Scouts {
     for(;;){
       const seen=this.uncertainty(r,k);
       const answer=await this.ask(r,c,cardText({title:`Give ${html(this.name(r))} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal,undefined,undefined,false,undefined,true,here); // where the owner typed it: privately
-      const outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");
+      let outcome;
+      try{outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");}
+      catch(error){
+        // The owner's own run has no bot to decide again: a delivery that failed ends its request, and the scout is told
+        // (a bot's run waits for its bot, which is told).
+        if(r.byOwner){
+          let ended=false;
+          try{this.decidedNow(r,k,()=>{if(this.waiting(r,k)==="pending"){this.decideSecret(r,k);ended=true;}});}catch{this.log(`scout ${r.house}/${r.id}: secret ${k}: its failed delivery could not be recorded`);}
+          if(ended)this.deps.send(r.house,r.id,`Household: secret ${k} could not be delivered. Go on without it, or finish as blocked.`);
+        }
+        throw error;
+      }
       // A stale card is asked again while the escalation lasts; past it, the request waits for its pet's decision.
       if(outcome==="stale"&&signal?.aborted)return {status:"undecided"};
       if(outcome==="stale")continue;
@@ -1257,7 +1290,7 @@ function allScoutTools(s:Scouts):{tool:McpTool<PetIdentity>;self:boolean}[] {
     make('scout_secret','Answer a scout\'s pending secret request with a value you have, when its task needs it. Your human confirms before the value reaches the scout.',{...id,key:str,value:str},['id','key','value'],(c,a)=>s.giveSecret(c,runId(a),a.key,a.value)),
     make('scout_secret_refuse','Refuse a scout\'s pending secret request: the scout can do without it.',{...id,key:str},['id','key'],(c,a)=>s.refuseSecret(c,runId(a),a.key)),
     make('parent_send','Send text and optional /work/out file paths to your calling bot, only after owner Pass. Call before scout_finish for a report to your bot.',{text:str,files:{type:'array',items:str}},['text'],(c,a)=>s.parentSend(c,a.text,a.files),true),
-    make('secret_ask','Ask your calling bot for one named secret, without commentary. It decides: gives it, refuses, or brings in your human. The only way to get a credential; never ask your human for one in chat.',{key:str},['key'],(c,a)=>s.askSecret(c,a.key),true),
+    make('secret_ask','Ask for one named secret, by its name only, without commentary. Household puts it to whoever decides for this run (your brief says who), who gives it or refuses. The only way to get a credential; never ask for one in chat.',{key:str},['key'],(c,a)=>s.askSecret(c,a.key),true),
     make('scout_finish','Tell your human you are done, with an outcome, once you have shown them your work. They get a card to close you (Close) or keep you (Keep); nothing ends until they press Close. The outcome reaches your calling bot at once, without text.',{outcome:{type:'string',enum:['success','failed','blocked']}},['outcome'],(c,a)=>s.finish(c,a.outcome),true),
   ];
 }

@@ -22,7 +22,7 @@ async function fixture(yaml = "houses:\n  work:\n    network: { allow: [] }\n   
   const started: unknown[] = [];
   const oldScouts = new OldScouts({ store, skillFolders: () => new Map() });
   const routes = scoutRoutes({ config, oldScouts, apply: async () => {},
-    places: (house, pet) => [{ id: `${house}:${pet}:place`, title: "Family chat", channelName: "Telegram", available: true, placement: ["same", "thread"], kind: "group" } as never],
+    places: (house, pet) => [{ id: `${house}:${pet}:place`, title: "Family chat", channelName: "Telegram", available: true, placement: ["same", "thread"], kind: "group" } as never, { id: `${house}:${pet}:endpoint`, title: "Webhook", channelName: "HTTP", available: true, placement: [], kind: "inbox" } as never],
     scouts: { list: (h) => runs.filter((r) => r.house === h), cancel: async (c, id) => { const r = runs.find((r) => r.house === c.house && r.id === id)!; r.status = "cancelled"; return { status: "cancelled" as const }; }, redact: (_h, _r, text) => text,
       ownerSpawn: async (house, input) => { started.push({ house, ...input }); return { id: "scout-new", status: "running" }; } } });
   const call = async (method: string, path: string, data?: unknown) => routes(new Request(`http://local${path}`, { method, ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { "content-type": "application/json" } }) }));
@@ -73,11 +73,12 @@ test("the owner's start takes the same fields as a bot's, every port too; a name
   }
 });
 
-test("where the owner's own run may open its thread: a bot's places with their placements; by default the bot it opens beside; an unknown bot is a 404", async () => {
+test("where the owner's own run may open its thread: a bot's places a run can open in (no one-way channel's), with their placements; by default the bot it opens beside; an unknown or turned-off bot is a 404", async () => {
   const f = await fixture("houses:\n  work:\n    network: { allow: [] }\n    pets:\n      off: { enabled: false }\n      sibling: {}\n    channels: []\n");
   expect(await f.json("GET", "/api/houses/work/scout-places?pet=sibling")).toEqual([{ id: "work:sibling:place", title: "Family chat", channelName: "Telegram", available: true, placement: ["same", "thread"] }]);
   expect(await f.json("GET", "/api/houses/work/scout-places")).toEqual([{ id: "work:sibling:place", title: "Family chat", channelName: "Telegram", available: true, placement: ["same", "thread"] }]); // the first enabled bot
   expect((await f.call("GET", "/api/houses/work/scout-places?pet=nobody"))!.status).toBe(404);
+  expect((await f.call("GET", "/api/houses/work/scout-places?pet=off"))!.status).toBe(404); // turned off: no thread beside it
 });
 
 test("harness and default size: read and set; an unknown workspace is a 404", async () => {

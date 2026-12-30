@@ -151,7 +151,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "scouts off": {
@@ -433,7 +433,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "sideworkers off": {
@@ -568,7 +568,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "inboxes off": {
@@ -720,7 +720,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "http channels on": {
@@ -875,7 +875,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "every feature off": {
@@ -1122,7 +1122,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "memory plugin off": {
@@ -1265,7 +1265,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "scheduled tasks off": {
@@ -1415,7 +1415,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "scheduled tasks plugin off": {
@@ -1565,7 +1565,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "preview plugin off": {
@@ -1714,7 +1714,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "bot revoked": {
@@ -1793,7 +1793,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "bot disabled": {
@@ -1908,7 +1908,7 @@
         "network_list",
         "network_request"
       ],
-      "sha256": "1ffdfd59f777fc53d20aef8a16dafdd8b57e2fec6bb7e8a0a17bcef879d9323f"
+      "sha256": "6e8673d3a5c993958f5fc6008b003dc51c180382ba49504e00f8efed94cc4755"
     }
   },
   "harness gone": {

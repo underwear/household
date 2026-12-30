@@ -2951,6 +2951,20 @@ test("closing words come only from the turn going on: a queued turn that ends fi
   await chat.stop();
 });
 
+test("a one-way channel's places offer no placement: no sideworker or scout is ever placed there, and the list says so", async () => {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
+  const { chat, byKey } = setup();
+  await chat.setHouses([work([HTTP, DM])]);
+  byKey.get(`work/${channelKey(HTTP)}`)!.oneWay = true;
+  const places = chat.places("work", "sibling");
+  const endpoint = places.filter((place) => place.channelKind === "http-endpoint");
+  expect(endpoint.length).toBeGreaterThan(0);
+  expect(endpoint.every((place) => place.placement.length === 0)).toBe(true);
+  for (const place of endpoint) expect(() => chat.spawnPlace("work", "sibling", place.id)).toThrow("Sideworkers and scouts cannot be placed in a one-way channel");
+  expect(places.some((place) => place.channelKind !== "http-endpoint" && place.placement.length > 0)).toBe(true);
+  await chat.stop();
+});
+
 test("a bot whose only channel is one-way gets its secret prompt in the web chat", async () => {
   const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const { chat, byKey, records } = setup();

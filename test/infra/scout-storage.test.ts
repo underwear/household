@@ -28,7 +28,8 @@ test("a value goes into the VM on stdin, never among the command's arguments, in
   const script = command[2]!;
   expect(script).toContain("sudo -n sh -c");
   expect(script).toContain("mount -t tmpfs");
-  expect(script).toContain('[ "$(stat -f -c %T "$dir" 2>/dev/null || true)" != tmpfs ]'); // a tmpfs already (a /run on one) is used as it is
+  expect(script).toContain('fs=$(stat -f -c %T "$dir") ||'); // a query that fails stops it
+  expect(script).not.toContain("|| true");
   expect(script).toContain('chmod 0700 "$dir"');
   expect(script).toContain("chmod 0600");
   expect(script).toContain("cat >"); // the value is read from stdin
@@ -41,18 +42,23 @@ test("root's part writes a value only into a memory-backed folder: not one after
     const bin = join(dir, "bin"), values = join(dir, "secrets");
     await mkdir(bin);
     // Fakes for what only a VM has: `stat -f` says what `FS` holds; `mount` records that it ran.
-    await writeFile(join(bin, "stat"), `#!/bin/sh\n[ -n "$FS" ] || exit 1\necho "$FS"\n`, { mode: 0o755 });
+    // `stat -f` prints what `FS` holds and fails when `FAIL` is set (printing first: only its success counts).
+    await writeFile(join(bin, "stat"), `#!/bin/sh\n[ -n "$FS" ] && echo "$FS"\n[ -z "$FAIL" ] && [ -n "$FS" ]\n`, { mode: 0o755 });
     await writeFile(join(bin, "mount"), `#!/bin/sh\necho mounted >> "${join(dir, "mounts")}"\n`, { mode: 0o755 });
-    const run = async (fs: string) => {
-      const proc = Bun.spawn(["sh", "-c", SCOUT_VALUE_ROOT, "household", values, String(process.getuid!()), String(process.getgid!()), "city"], { env: { PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`, FS: fs }, stdin: new TextEncoder().encode("Andorra"), stdout: "pipe", stderr: "pipe" });
+    const run = async (fs: string, fail = false) => {
+      const proc = Bun.spawn(["sh", "-c", SCOUT_VALUE_ROOT, "household", values, String(process.getuid!()), String(process.getgid!()), "city"], { env: { PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`, FS: fs, ...(fail ? { FAIL: "1" } : {}) }, stdin: new TextEncoder().encode("Andorra"), stdout: "pipe", stderr: "pipe" });
       return { code: await proc.exited, err: await new Response(proc.stderr).text() };
     };
-    for (const fs of ["ext2/ext3", ""]) {
-      const refused = await run(fs);
-      expect([fs, refused.code, refused.err]).toEqual([fs, 1, `household: ${values} is not memory-backed: nothing written\n`]);
-      expect(await readdir(values)).toEqual([]);
+    // Not a tmpfs even after mounting: refused.
+    const other = await run("ext2/ext3");
+    expect([other.code, other.err]).toEqual([1, `household: ${values} is not memory-backed: nothing written\n`]);
+    expect((await Bun.file(join(dir, "mounts")).text()).trim().split("\n")).toEqual(["mounted"]); // it tried
+    // A query that fails, whatever it printed ("tmpfs" too), or prints nothing: refused before anything is read.
+    for (const [fs, fail] of [["tmpfs", true], ["", false]] as const) {
+      const refused = await run(fs, fail);
+      expect([fs, refused.code, refused.err]).toEqual([fs, 1, `household: what ${values} is on can't be told: nothing written\n`]);
     }
-    expect((await Bun.file(join(dir, "mounts")).text()).trim().split("\n")).toEqual(["mounted", "mounted"]); // it tried, each time
+    expect(await readdir(values)).toEqual([]);
     const written = await run("tmpfs");
     expect(written.code).toBe(0);
     expect(await Bun.file(join(values, "city")).text()).toBe("Andorra");

@@ -167,7 +167,7 @@ test("the owner starts a scout themself: no Run card, the pet hears nothing of i
 });
 
 test("the owner's own run: its secret requests go to the owner, its end too; the bot beside it is no calling bot and hears none of it", async () => {
-  const { scouts, sent } = fixture(false);
+  const { scouts, sent, cards } = fixture(false);
   const asked: { pet: string; key: string }[] = [];
   scouts.onOwnerAsk(async (scout, key) => { asked.push({ pet: scout.pet, key }); });
   const { id } = await scouts.ownerSpawn("work", { network: "open", task: "Find a route" });
@@ -182,6 +182,10 @@ test("the owner's own run: its secret requests go to the owner, its end too; the
   for (const act of acts) {
     await expect(Promise.resolve().then(act)).rejects.toThrow("Your human started this scout themself: it has no calling bot");
   }
+  // Nor is anything of its sent to that bot: parent_send is refused before a file is collected or a card shown.
+  const cardsBefore = cards.length;
+  await expect(scouts.parentSend(self, "the report", ["/work/out/route.txt"])).rejects.toThrow("Your human started you directly: there is no calling bot to send to.");
+  expect(cards.length).toBe(cardsBefore);
   // One that can't be put to the owner is refused, and the scout told.
   scouts.onOwnerAsk(async () => { throw new Error("no private chat"); });
   expect(await scouts.askSecret(self, "date")).toEqual({ key: "date", status: "refused" });

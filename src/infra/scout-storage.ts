@@ -18,15 +18,19 @@ export const GUEST_SCOUT_VALUES = "/run/household/secrets";
 /**
  * What root runs to put one value into a run's VM (`scoutValueCommand`; its arguments: the folder, the agent's user and
  * group ids, the value's name; the value on stdin): makes the folder, mounting a tmpfs there unless it is one already
- * (as under a tmpfs `/run`), then reads nothing unless the folder is a tmpfs now (an answer it can't get counts as
- * none: it fails closed), owned by that user with mode 0700; writes the value to a file there with mode 0600,
+ * (as under a tmpfs `/run`), then reads nothing unless the folder is a tmpfs now, by a filesystem query that succeeded
+ * and says exactly `tmpfs` (one that fails stops it: it fails closed), owned by that user with mode 0700; writes the value to a file there with mode 0600,
  * replacing one of that name.
  */
 export const SCOUT_VALUE_ROOT = String.raw`set -eu
 dir="$1"; u="$2"; g="$3"; name="$4"
 mkdir -p "$dir"
-if [ "$(stat -f -c %T "$dir" 2>/dev/null || true)" != tmpfs ]; then mount -t tmpfs -o size=1m,mode=0700 household-secrets "$dir"; fi
-if [ "$(stat -f -c %T "$dir" 2>/dev/null || true)" != tmpfs ]; then echo "household: $dir is not memory-backed: nothing written" >&2; exit 1; fi
+fs=$(stat -f -c %T "$dir") || { echo "household: what $dir is on can't be told: nothing written" >&2; exit 1; }
+if [ "$fs" != tmpfs ]; then
+  mount -t tmpfs -o size=1m,mode=0700 household-secrets "$dir"
+  fs=$(stat -f -c %T "$dir") || { echo "household: what $dir is on can't be told: nothing written" >&2; exit 1; }
+fi
+if [ "$fs" != tmpfs ]; then echo "household: $dir is not memory-backed: nothing written" >&2; exit 1; fi
 chown "$u:$g" "$dir"; chmod 0700 "$dir"
 rm -f "$dir/.$name.part"
 (umask 077; cat > "$dir/.$name.part")

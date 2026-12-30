@@ -634,6 +634,16 @@ test("a pinned image is pulled by its digest only, checked, not built; a held on
   expect(offline.pulls()).toBe(0);
 });
 
+test("an image's source is resolved once per process: what a scout's card was shown is what its VM is made from", async () => {
+  let asked = 0, source: ImageSource = { kind: "pinned", pin: PIN };
+  const env = setup();
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: env.run, images: async () => { asked++; return source; } });
+  expect(await runtime.imageSource("house-agent:test", "/context")).toEqual({ kind: "pinned", pin: PIN });
+  source = { kind: "build" }; // what a later resolution would say: never asked, the first answer holds
+  expect(await runtime.imageSource("house-agent:test", "/context")).toEqual({ kind: "pinned", pin: PIN });
+  expect(asked).toBe(1);
+});
+
 test("a pulled image whose digest or config digest is not the pin's is refused and removed: never booted, never built around", async () => {
   for (const served of [{ digest: PIN.manifest, config: D("e") }, { digest: D("f"), config: PIN.config }]) {
     // A checkout too (buildable): a mismatch is no failure to download, so nothing is built in its place.

@@ -158,8 +158,10 @@ test("a value its bot also wrote into the task is masked before the card: the ca
   expect(rewrites.some((text) => text.includes("was deleted"))).toBe(true);
   for (const text of [...launches, ...rewrites, row()]) expect(text).not.toContain("X1234567Z");
   // A value in a host, or in a value's name, would be shown as written: refused in words.
-  await expect(scouts.spawn(parent, { task: "x", network: ["x1234567z.example.com"], values: { passport_number: "X1234567Z" } })).rejects.toThrow("values: passport_number is also in network");
-  await expect(scouts.spawn(parent, { task: "x", network: "open", values: { x1234567z: "X1234567Z" } })).rejects.toThrow("values: x1234567z is also in a value's name");
+  await expect(scouts.spawn(parent, { task: "x", network: ["x1234567z.example.com"], values: { passport_number: "X1234567Z" } })).rejects.toThrow("values: value 1 is also in network");
+  const named = await scouts.spawn(parent, { task: "x", network: "open", values: { city: "Paris", x1234567z: "X1234567Z" } }).catch((error: Error) => error.message);
+  expect(named).toBe("values: value 2 is also in a value's name: what your human's card keeps never holds data you pass; name it for what it is");
+  expect(named).not.toContain("x1234567z"); // said by its place, never by the name that holds it
   await scouts.stop();
 });
 
@@ -324,6 +326,53 @@ test("rechecks before every step of a start (amendment 4): a secret rebound, the
   // During the image pull (the reload that makes its VM): an opt-out, a rebinding.
   await steps((f) => { f.access.set("work", f.house.secrets!.find((each) => each.name === "github")!, false); }, "opted out during the pull", "pull");
   await steps((f) => { f.house.secrets!.find((each) => each.name === "github")!.header = "x-other"; }, "rebound during the pull", "pull");
+});
+
+test("an opt-out while it starts ends the start even when a placement refresh drops the rule first: what was approved stays as approved until the task is sent", async () => {
+  for (const during of ["delivery", "launch", "and back"] as const) {
+    let f!: ReturnType<typeof fixture>;
+    const github = () => f.house.secrets!.find((each) => each.name === "github")!;
+    // Opted out, a refresh drops the rule; "and back": allowed again before the next check, the rule still withdrawn.
+    const optOutAndRefresh = () => { f.access.set("work", github(), false); f.scouts.expanded(f.config); if (during === "and back") f.access.set("work", github(), true); };
+    f = fixture({ extra: {
+      secret: async (_r, key, value) => { f.delivered.push({ key, value }); if (during !== "launch" && key === "city") optOutAndRefresh(); },
+      ...(during === "launch" ? { launch: async () => { if (f.scouts.list("work").some((run) => run.status === "running")) optOutAndRefresh(); } } : {}),
+    } });
+    f.access.set("work", f.house.secrets!.find((each) => each.name === "github")!, true);
+    const { id } = await f.scouts.spawn(parent, { task: "Find a route", network: "open", secrets: ["github"], values: { city: "Andorra", date: "tomorrow" } }); await settle();
+    expect([during, f.scouts.run("work", id)!.status]).toEqual([during, "cancelled"]);
+    expect(f.delivered.map((each) => each.key)).toEqual(during === "launch" ? [] : ["city"]);
+    expect(f.notices.some((text) => text.includes("is ready"))).toBe(false);
+    expect(f.sent.filter((each) => each.pet === id)).toEqual([]);
+    await f.scouts.stop();
+  }
+});
+
+test("the owner's own run: a value the owner gave that can't be delivered ends its request, and the scout is told; nothing waits for a decision no one can make", async () => {
+  const f = fixture({ extra: { secret: async () => { throw new Error("exec failed"); } } });
+  f.scouts.onOwnerAsk(async () => {});
+  const { id } = await f.scouts.ownerSpawn("work", { task: "Find a route", network: "open" }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "city");
+  await expect(f.scouts.ownerSecret(self, "city", "Andorra", undefined, async () => "yes")).rejects.toThrow("exec failed");
+  expect(f.scouts.run("work", id)!.secretRequests).toEqual([{ key: "city", status: "refused" }]);
+  expect(f.sent.at(-1)).toEqual({ pet: id, text: "Household: secret city could not be delivered. Go on without it, or finish as blocked." });
+  await f.scouts.stop();
+});
+
+test("the image on the card is the one the runtime resolves for its VM, resolved as it starts again; another by then ends it", async () => {
+  let resolved: ScoutDecision["image"] | { problem: string } = { label: "Claude Code image", release: "0.29.0", digest: `sha256:${"4".repeat(64)}` };
+  const f = fixture({ run: false, extra: { image: async () => resolved } });
+  const { id } = await f.scouts.spawn(parent, { task: "x", network: "open" }); await settle();
+  expect(f.launches[0]).toContain(`🧰 Image: Claude Code image (v0.29.0 · <code>sha256:444444444444</code>)`);
+  expect(f.launches[0]).not.toContain("0123456789ab"); // never the harness's own say
+  resolved = { label: "Claude Code image", release: "0.29.0", built: "checkout" };
+  f.cards[0]!.resolve("yes"); await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("cancelled");
+  expect(f.prepared).toEqual([]);
+  resolved = { problem: "no pinned image for this machine" };
+  await expect(f.scouts.spawn(parent, { task: "x", network: "open" })).rejects.toThrow("Scouts can't run now: no pinned image for this machine");
+  await f.scouts.stop();
 });
 
 test("values go into the VM after it is ready and before anything else reaches it: the ready notice and the task come after the last one", async () => {

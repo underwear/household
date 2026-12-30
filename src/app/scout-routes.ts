@@ -91,8 +91,9 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
       if (area === "scout-places" && !name && request.method === "GET") {
         if (!deps.places) return json({ error: "Scouts are unavailable" }, 503);
         const pet = url.searchParams.get("pet") ?? ownerRunBot(house) ?? "";
-        if (!house.pets.some((each) => each.name === pet)) throw new NotFoundError(pet ? `unknown bot '${pet}'` : "A scout's thread opens beside a bot: this workspace has no enabled bot");
-        return json(deps.places(houseName, pet).map(({ id, title, channelName, available, placement }) => ({ id, title, ...(channelName ? { channelName } : {}), available, placement })));
+        // An enabled bot of the workspace only (one turned off opens no thread); only places a run can open in.
+        if (!house.pets.some((each) => each.name === pet && each.enabled !== false)) throw new NotFoundError(pet ? `no enabled bot '${pet}'` : "A scout's thread opens beside a bot: this workspace has no enabled bot");
+        return json(deps.places(houseName, pet).filter((place) => place.placement.length > 0).map(({ id, title, channelName, available, placement }) => ({ id, title, ...(channelName ? { channelName } : {}), available, placement })));
       }
 
       if (area === "scout-runs") {
