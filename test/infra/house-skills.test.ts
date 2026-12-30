@@ -96,3 +96,11 @@ test("a workspace's skill writes run under its lock, which a backup's copy of th
   await writing;
   expect(order).toEqual(["lock work", "written"]);
 });
+
+test("Household's scout skill speaks to every scout: a bot's run and the owner's own (no calling bot there, the owner decides)", async () => {
+  const { SCOUT_SKILLS, SCOUT_SKILL } = await import("../../src/infra/house-skills");
+  const text = await Bun.file(`${SCOUT_SKILLS}/${SCOUT_SKILL}/SKILL.md`).text();
+  expect(text).not.toContain("Your bot decides");
+  expect(text).toContain("started by your human directly");
+  expect(text).toContain("there is no calling bot: `parent_send` is not for you");
+});

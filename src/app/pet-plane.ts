@@ -1245,10 +1245,13 @@ export class PetPlane {
   /** `current`: its VM now, whose disk a recreation keeps; none, and it gets a new disk named for this instance. */
   private async vm(placed: PlacedPet, current: ContainerInfo | undefined): Promise<PetVm> {
     const { house, pet, agent, model, reasoningEffort, mode, settings, keyUse, secrets = [] } = placed;
-    const image = await this.image({ name: agent.name, context: agent.imageContext });
+    let image = await this.image({ name: agent.name, context: agent.imageContext });
     // A scout boots the image its Run card approved: a pinned one by that very config digest (never one built here
     // instead, after a failed pull), one built here only as built here.
     const approved = placed.scout?.image;
+    // Approved on a pin the image prepared earlier is not (a pull that failed then, built here instead): prepared afresh
+    // for this scout alone, the bots' prepared image left as it is (their VMs never change for it).
+    if (approved?.digest !== undefined && image.id !== approved.digest) image = await this.runtime.prepareImage(harnessImageName(agent.name), agent.imageContext);
     if (approved && (approved.digest !== undefined ? image.id !== approved.digest : approved.built === "checkout" && image.ref !== harnessImageName(agent.name))) throw new HouseholdError(`scout ${house}/${pet}: its VM would boot another image than its Run card approved; nothing was started`);
     const name = petContainer(house, pet);
     const { host, proxyPort, relayPort } = this.transport;

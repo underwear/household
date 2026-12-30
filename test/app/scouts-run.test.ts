@@ -357,6 +357,12 @@ test("the owner's own run: a value the owner gave that can't be delivered ends i
   await expect(f.scouts.ownerSecret(self, "city", "Andorra", undefined, async () => "yes")).rejects.toThrow("exec failed");
   expect(f.scouts.run("work", id)!.secretRequests).toEqual([{ key: "city", status: "refused" }]);
   expect(f.sent.at(-1)).toEqual({ pet: id, text: "Household: secret city could not be delivered. Go on without it, or finish as blocked." });
+  // Its private confirmation card could not be shown: the request ends the same, nothing delivered, the scout told.
+  await f.scouts.askSecret(self, "date");
+  await expect(f.scouts.ownerSecret(self, "date", "tomorrow", undefined, async () => { throw new Error("card not shown"); })).rejects.toThrow("card not shown");
+  expect(f.scouts.run("work", id)!.secretRequests.find((each) => each.key === "date")).toEqual({ key: "date", status: "refused" });
+  expect(f.sent.at(-1)).toEqual({ pet: id, text: "Household: secret date could not be delivered. Go on without it, or finish as blocked." });
+  expect(f.delivered).toEqual([]);
   await f.scouts.stop();
 });
 
@@ -366,12 +372,23 @@ test("the image on the card is the one the runtime resolves for its VM, resolved
   const { id } = await f.scouts.spawn(parent, { task: "x", network: "open" }); await settle();
   expect(f.launches[0]).toContain(`🧰 Image: Claude Code image (v0.29.0 · <code>sha256:444444444444</code>)`);
   expect(f.launches[0]).not.toContain("0123456789ab"); // never the harness's own say
+  expect((await f.scouts.catalog(parent) as { image: unknown }).image).toEqual(resolved); // the bot's catalog says the same
   resolved = { label: "Claude Code image", release: "0.29.0", built: "checkout" };
   f.cards[0]!.resolve("yes"); await settle();
   expect(f.scouts.run("work", id)!.status).toBe("cancelled");
   expect(f.prepared).toEqual([]);
   resolved = { problem: "no pinned image for this machine" };
   await expect(f.scouts.spawn(parent, { task: "x", network: "open" })).rejects.toThrow("Scouts can't run now: no pinned image for this machine");
+  await f.scouts.stop();
+});
+
+test("a bot's run: an escalated value whose private card could not be shown leaves the request to its bot, which is told to decide again", async () => {
+  const f = fixture();
+  const { id } = await f.scouts.spawn(parent, { task: "Find a route", network: "open" }); await settle();
+  await f.scouts.askSecret({ house: "work", pet: id }, "city");
+  await expect(f.scouts.ownerSecret({ house: "work", pet: id }, "city", "Andorra", undefined, async () => { throw new Error("card not shown"); })).rejects.toThrow("card not shown");
+  expect(f.scouts.run("work", id)!.secretRequests).toEqual([{ key: "city", status: "pending" }]);
+  expect(f.sent.at(-1)).toMatchObject({ pet: "parent", text: expect.stringContaining(`scout ${id}'s secret city: your human's answer could not be taken. Decide again`) });
   await f.scouts.stop();
 });
 

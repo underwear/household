@@ -256,6 +256,14 @@ export class Scouts {
   private readonly revoking = new Set<string>();
   /** `run:secret` whose rule was dropped and said in the run's thread: each once, withdrawn for the rest of the run. */
   private readonly dropped = new Set<string>();
+  /**
+   * A permission withdrawn as it is written (`ScoutSecretAccess.onWithdraw`: "Scouts may use" turned off, or void): every
+   * run of workspace `house` approved with secret `name` that has not ended loses it for good, at once, before any
+   * refresh places it; a start under way ends (`authority`). Allowing it again later never brings it back for them.
+   */
+  withdraw(house: string, name: string, why = `your human no longer allows scouts to use ${name}`): void {
+    for (const r of this.runs) if (r.house === house && !terminal(r.status) && this.decisions.get(r.id)?.secrets.some((grant) => grant.name === name)) this.drop(r, name, why);
+  }
   /** Whether run `r`'s secret `name` was withdrawn since it was approved (`drop`). */
   private withdrawn(r: ScoutRun, name: string): boolean { return this.dropped.has(`${r.id}:${name}`); }
   /** By run: whether the bot that called it still holds the admission it called it under (`ScoutDeps.admission`). */
@@ -354,7 +362,10 @@ export class Scouts {
    */
   async catalog(c: PetIdentity) {
     const house=await this.house(c);
-    const harness=house.scoutAgent?this.deps.harness(house.name,house.scoutAgent):{problem:"your human has not chosen a harness for scouts yet (Scouts → Settings)"};
+    const named=house.scoutAgent?this.deps.harness(house.name,house.scoutAgent):{problem:"your human has not chosen a harness for scouts yet (Scouts → Settings)"};
+    // The image as a Run card would show it: the runtime's resolution, the one its VM is made from.
+    const image="problem" in named||!this.deps.image||!house.scoutAgent?undefined:await this.deps.image(house.name,house.scoutAgent);
+    const harness=image&&"problem" in image?{problem:image.problem}:image?{...named,image}:named;
     const limits={cpus:house.scoutLimits?.cpus??2,memoryMiB:house.scoutLimits?.memoryMiB??2048};
     const secrets=(house.secrets??[]).filter(secret=>this.deps.access.eligible(house.name,secret.name,secret).ok).map(secret=>({name:secret.name,hosts:secret.hosts.map(formatAllowEntry),header:secret.header}));
     return {
@@ -891,17 +902,19 @@ export class Scouts {
     const r=this.self(c),k=secretKey(key),v=runValues({[k]:value})[k]!;
     for(;;){
       const seen=this.uncertainty(r,k);
-      const answer=await this.ask(r,c,cardText({title:`Give ${html(this.name(r))} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal,undefined,undefined,false,undefined,true,here); // where the owner typed it: privately
       let outcome;
-      try{outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");}
+      try{
+        const answer=await this.ask(r,c,cardText({title:`Give ${html(this.name(r))} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal,undefined,undefined,false,undefined,true,here); // where the owner typed it: privately
+        outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");
+      }
       catch(error){
-        // The owner's own run has no bot to decide again: a delivery that failed ends its request, and the scout is told
-        // (a bot's run waits for its bot, which is told).
+        // Its card could not be shown, or the delivery failed: nothing is sent again by itself. The owner's own run has no
+        // bot to decide again: its request ends, and the scout is told. A bot's run waits for its bot, which is told.
         if(r.byOwner){
           let ended=false;
           try{this.decidedNow(r,k,()=>{if(this.waiting(r,k)==="pending"){this.decideSecret(r,k);ended=true;}});}catch{this.log(`scout ${r.house}/${r.id}: secret ${k}: its failed delivery could not be recorded`);}
           if(ended)this.deps.send(r.house,r.id,`Household: secret ${k} could not be delivered. Go on without it, or finish as blocked.`);
-        }
+        }else if(this.waiting(r,k)==="pending")this.toParent(r,`Household: scout ${r.id}'s secret ${k}: your human's answer could not be taken. Decide again: scout_secret gives it, scout_secret_escalate asks your human again, scout_secret_refuse refuses it. This is an internal notice, not a message from your human.`);
         throw error;
       }
       // A stale card is asked again while the escalation lasts; past it, the request waits for its pet's decision.

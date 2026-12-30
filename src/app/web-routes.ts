@@ -637,7 +637,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
   /** A workspace's secrets as the API shows them, likewise. */
   const secretsOf = (household: Household, houseName: string) => {
-    return secretViews(household.houses.find(house => house.name === houseName)!, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)), deps.sources && ((value) => deps.sources!.secretSource(houseName, value)), deps.scoutAccess && ((secret) => deps.scoutAccess!.allowed(houseName, secret)));
+    return secretViews(household.houses.find(house => house.name === houseName)!, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)), deps.sources && ((value) => deps.sources!.secretSource(houseName, value)), deps.scoutAccess && ((secret) => { try { return deps.scoutAccess!.allowed(houseName, secret); } catch { return undefined; } }));
   };
 
   /** After a write to the keys: the reload, and the keys as written. */

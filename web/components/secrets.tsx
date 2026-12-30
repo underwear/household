@@ -273,7 +273,7 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
   const moved = secret !== undefined && !sourced && !value.trim() && secretMoves(secret.hosts.flatMap((host) => { const found = secretHost(host); return "problem" in found ? [] : [found]; }), hostList);
   const placeholder = secretPlaceholder(name.trim() || "name");
   // Its variable changed on a secret an old scout is tied to: said here, and saving it is the owner's confirmation.
-  const tied = secret?.oldScouts?.length && env.trim() !== secret.env ? `${oldScoutSecretWords(house, secret.name, secret.oldScouts)} Its variable may then clash there.` : undefined;
+  const tied = secret?.oldScoutTies?.length && env.trim() !== secret.env ? `${oldScoutSecretWords(house, secret.name, secret.oldScoutTies)} Its variable may then clash there.` : undefined;
   const variableField = <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} warning={tied} hint={hidden ? "Where a scout allowed to use it finds it." : "Where bots find it."} />;
   return (
     <Dialog

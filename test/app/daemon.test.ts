@@ -1,3 +1,4 @@
+import { scoutAccessKey } from "../../src/app/scout-secret-access";
 import { SWEEP_MS } from "../../src/app/approvals";
 import { homesRoot } from "../../src/app/homes";
 import { saveThroughDaemon } from "../../src/app/export";
@@ -1972,6 +1973,63 @@ test("a paused workspace admits no scout or sideworker, by its bot or its owner,
     await daemon.stop();
   }
 }, 15_000);
+
+test("a reload holding an older config never undoes an opt-in made since: a new workspace's secret, a secret rebound and allowed again", async () => {
+  const { paths, config, deps } = setup();
+  await Bun.write(paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(paths.configFile).text()}`);
+  await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.addSecret("work", "sample", { value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true });
+  const daemon = await startDaemon(deps);
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  const scouts = async (house: string, name: string) => ((await api("GET", `/api/houses/${house}/secrets`))!.body as { name: string; scouts: string }[]).find((each) => each.name === name)?.scouts;
+  // The next reload is held right after it read the config.
+  const paused = async (during: () => Promise<void>) => {
+    const read = config.loadWithDigest.bind(config);
+    const gate = Promise.withResolvers<void>(), reached = Promise.withResolvers<void>();
+    let once = true;
+    config.loadWithDigest = async () => { const got = await read(); if (once) { once = false; reached.resolve(); await gate.promise; } return got; };
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await reached.promise;
+    await during();
+    gate.resolve();
+    await reloading;
+    config.loadWithDigest = read;
+  };
+  try {
+    await paused(async () => {
+      await config.createHouse("lab");
+      const added = api("POST", "/api/houses/lab/secrets", { name: "sample", value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true, scouts: true });
+      await waitFor(() => deps.records.get(scoutAccessKey("lab")) !== undefined, 5000);
+      void added;
+    });
+    expect(await scouts("lab", "sample")).toBe("on");
+    await paused(async () => {
+      void api("PATCH", "/api/houses/work/secrets/sample", { header: "x-other" });
+      await waitFor(() => readFileSync(paths.configFile, "utf8").includes("x-other"), 5000);
+      void api("PUT", "/api/houses/work/secrets/sample/scouts", { on: true });
+      await waitFor(() => deps.records.get(scoutAccessKey("work")) !== undefined, 5000);
+    });
+    expect(await scouts("work", "sample")).toBe("on");
+    // The same for a secrets apply that read the config before a workspace and its opt-in were made.
+    const load = config.load.bind(config);
+    const gate = Promise.withResolvers<void>(), reached = Promise.withResolvers<void>();
+    let armed = true;
+    config.load = async (...args: Parameters<typeof load>) => { const got = await load(...args); if (armed) { armed = false; reached.resolve(); await gate.promise; } return got; };
+    void api("PATCH", "/api/houses/work/secrets/sample", { note: "applies the secrets" });
+    await reached.promise;
+    config.load = load;
+    await config.createHouse("dev");
+    void api("POST", "/api/houses/dev/secrets", { name: "sample", value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true, scouts: true });
+    await waitFor(() => deps.records.get(scoutAccessKey("dev")) !== undefined, 5000);
+    gate.resolve();
+    await waitFor(() => readFileSync(paths.configFile, "utf8").includes("applies the secrets"), 5000);
+    await Bun.sleep(200);
+    expect(await scouts("dev", "sample")).toBe("on");
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
 
 test("a workspace whose config cannot apply at the start is paused: its bots unavailable, stopped and kept, nothing of it opens, its queue and inbox events kept; once fixed it starts and gets them", async () => {
   const { paths, config, runtime, deps, network } = setup();

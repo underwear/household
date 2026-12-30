@@ -1264,6 +1264,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       return (await pets.scoutImage(found.agent.name, found.agent.imageContext, found.agent.label, VERSION)) ?? scoutImageOf(found.agent.name, found.agent.label, scoutImages);
     },
   });
+  // A permission withdrawn reaches the runs using it as it is written, never only at the next placement.
+  scoutAccess.onWithdraw((house, name) => scouts.withdraw(house, name));
   // Earlier releases' scouts, inert: their names and counts for the owner, and the one-time notice.
   const oldScouts = new OldScouts({ store: records, skillFolders: () => legacySkillFolders(paths.stateDir), scoutsMayUse: (house, name) => { const secret = (lastRead ?? appliedHousehold)?.houses.find((each) => each.name === house)?.secrets?.find((each) => each.name === name); return !!secret && scoutAccess.allowed(house, secret); } });
   const histories = new History((house, pet) => chat.conversation(house, pet), records, history);
@@ -2460,7 +2462,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
     // "Scouts may use" bound to a secret changed since is void (amendment 6), in a paused workspace too (its config as
     // written: voiding only narrows); a scout run using it ends as it is placed.
-    for (const house of written.houses) scoutAccess.voidStale(house.name, house.secrets ?? []);
+    // Against the config as it is now, under its lock (never `written`, which an opt-in made since may postdate).
+    try { await config.withCurrent((current) => scoutAccess.follow(current.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX))); }
+    catch (error) { events.error(`scouts' secret access not checked: ${(error as Error).message}`); }
     // A workspace deleted and made again under its name since the config was last applied (its revision moved): its new
     // secrets are never merged into its earlier namesake's bots, still placed. They get none until the full reload this
     // queues places the new one's.
@@ -3390,8 +3394,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // "Scouts may use" bound to a secret that has changed since (hosts, header, variable, source) is void (amendment 6):
         // the owner allows it again; a paused workspace's too (voiding only narrows). Never in a reload's way.
         // A workspace gone from the config takes its record with it: one made again under its name starts with none.
+        // Against the config as it is now, under its lock: this reload's snapshot may be older than an opt-in made since.
         try {
-          scoutAccess.follow(configured.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX));
+          await config.withCurrent((current) => scoutAccess.follow(current.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX)));
         } catch (error) { events.error(`scouts' secret access not checked: ${(error as Error).message}`); }
         secretRequests.setPets(keep, frozen);
         volumeRequests.setPets(keep, frozen);

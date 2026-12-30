@@ -8,7 +8,7 @@ import type { PetKeys } from "./gateway";
 import type { KeyView, SecretView, SigninView } from "./web-views";
 import { formatHosts, hiddenFromBots, isSourceManaged, secretPlaceholder } from "../core/secrets";
 import { secretBinding } from "./scout-secret-access";
-import { oldScoutTies } from "../core/scouts";
+import { legacyKeyUsers, oldScoutTies } from "../core/scouts";
 import type { SourcedSecrets } from "./source-values";
 import { sourceMarker, type SecretSourceView } from "../core/secret-sources";
 import { shownName } from "../core/names";
@@ -134,7 +134,7 @@ function keyUseOf(agents: HarnessMap, key: AgentKey) {
 }
 
 /** The owner's secrets as the web UI and the API show them: never a value, only its description. */
-export function secretViews(house: House, times: CredentialTimesOf = noTimes, sourced?: (value: string) => SecretSourceView | undefined, scouts?: (secret: Secret) => boolean): SecretView[] {
+export function secretViews(house: House, times: CredentialTimesOf = noTimes, sourced?: (value: string) => SecretSourceView | undefined, scouts?: (secret: Secret) => boolean | undefined): SecretView[] {
   return (house.secrets ?? []).map((secret) => ({
     name: secret.name,
     // A credential source's: where it comes from, and whether it gets a value now; its marker is no credential to describe.
@@ -148,8 +148,12 @@ export function secretViews(house: House, times: CredentialTimesOf = noTimes, so
     // The two switches, each its own (amendment 5): hidden from bots (the legacy field present), and "Scouts may use"
     // (the owner's record, bound to the secret as it is: app/scout-secret-access.ts). A credential source's never.
     hiddenFromBots: hiddenFromBots(secret),
-    scouts: isSourceManaged(secret.value) ? "unavailable" : scouts?.(secret) ? "on" : "off",
-    ...(oldScoutTies(house.legacyScouts, secret).length ? { oldScouts: oldScoutTies(house.legacyScouts, secret) } : {}),
+    // Its record unreadable now (`scouts` answers undefined): unavailable, never said on.
+    scouts: isSourceManaged(secret.value) ? "unavailable" : ((allowed) => (allowed === undefined && scouts ? "unavailable" : allowed ? "on" : "off"))(scouts?.(secret)),
+    // What warns before a show or a delete (an old capability key names it) apart from what warns before a new variable
+    // (any old capability it is tied to, its own list's included): each says only what v0.28 would pause over.
+    ...(legacyKeyUsers(house.legacyScouts, secret.name).length ? { oldScouts: legacyKeyUsers(house.legacyScouts, secret.name) } : {}),
+    ...(oldScoutTies(house.legacyScouts, secret).length ? { oldScoutTies: oldScoutTies(house.legacyScouts, secret) } : {}),
     note: secret.note ?? null,
   }));
 }

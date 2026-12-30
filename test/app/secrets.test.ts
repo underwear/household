@@ -143,7 +143,7 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
 });
 
 test("the web API adds a secret hidden from bots and allowed for scouts in one request; one an old scout used is shown or removed only when confirmed", async () => {
-  const legacy = `${CONFIG.replace("version: 4", `version: ${CONFIG_VERSION}`).replace("    pets:\n      sibling: {key: claude}\n", "    pets:\n      sibling: {key: claude}\n    secrets:\n      heroku: {value: synthetic-heroku, hosts: [api.heroku.com], env: HEROKU_API_KEY, onlyForCapabilities: [heroku-cli]}\n    capabilities:\n      - name: heroku-cli\n        network: {any: false, allow: [api.heroku.com]}\n        keys: [{secret: heroku, via: gateway}]\n")}`;
+  const legacy = `${CONFIG.replace("version: 4", `version: ${CONFIG_VERSION}`).replace("    pets:\n      sibling: {key: claude}\n", "    pets:\n      sibling: {key: claude}\n    secrets:\n      heroku: {value: synthetic-heroku, hosts: [api.heroku.com], env: HEROKU_API_KEY, onlyForCapabilities: [heroku-cli]}\n      spare: {value: synthetic-spare, hosts: [api.spare.example], env: SPARE, onlyForCapabilities: [heroku-cli]}\n    capabilities:\n      - name: heroku-cli\n        network: {any: false, allow: [api.heroku.com]}\n        keys: [{secret: heroku, via: gateway}]\n")}`;
   const { config, text } = store(legacy);
   const access = new ScoutSecretAccess(new SqliteStore(":memory:"));
   const handler = webRoutes({
@@ -168,6 +168,12 @@ test("the web API adds a secret hidden from bots and allowed for scouts in one r
   // The old scout's secret: the view names its capability; show and delete refused in words, then done when confirmed.
   const heroku = () => call("GET", "/api/houses/work/secrets").then((answer) => answer.body.find((each: { name: string }) => each.name === "heroku"));
   expect((await heroku()).oldScouts).toEqual(["heroku-cli"]);
+  // Restricted to an old capability, but named by no key of it: its variable is tied there (a new one is confirmed),
+  // but showing or deleting it pauses nothing in v0.28, so neither warns or asks.
+  const spare = await call("GET", "/api/houses/work/secrets").then((answer) => answer.body.find((each: { name: string }) => each.name === "spare"));
+  expect([spare.oldScouts, spare.oldScoutTies]).toEqual([undefined, ["heroku-cli"]]);
+  expect((await call("PATCH", "/api/houses/work/secrets/spare", { env: "SPARE_KEY" })).status).toBe(400);
+  expect((await call("DELETE", "/api/houses/work/secrets/spare")).status).toBe(200);
   const shown = await call("PUT", "/api/houses/work/secrets/heroku/bots", { visible: true });
   expect(shown.status).toBe(400);
   expect(shown.body.error).toContain("An old scout used secret heroku (its capability heroku-cli)");
@@ -214,6 +220,15 @@ test("a new secret with Scouts may use: refused before anything is saved when it
   expect(added.body.secrets.find((each: { name: string }) => each.name === "sample")).toMatchObject({ hiddenFromBots: true, scouts: "off" });
   expect(await names()).toEqual(["sample"]);
   expect(applied).toBeGreaterThan(before);
+  // Its record unreadable once the secret is saved (a storage failure): saved, said, and scouts shown unavailable.
+  failAfter = false;
+  const get = kv.get.bind(kv);
+  config.onWrite(() => { kv.get = () => { throw new Error("I/O failure"); }; });
+  const broken = await call("POST", "/api/houses/work/secrets", { name: "other", value: "synthetic-other", hosts: ["api.example.com"], env: "OTHER", hidden: true, scouts: true });
+  kv.get = get;
+  expect(broken.status).toBe(201);
+  expect(broken.body.warning).toContain("Secret other was added, but scouts may not use it yet");
+  expect(broken.body.secrets.find((each: { name: string }) => each.name === "other")).toMatchObject({ scouts: "unavailable" });
 });
 
 test("placeholder names sharing a prefix select only their own token, including Basic credentials", () => {

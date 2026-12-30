@@ -1,4 +1,5 @@
 import { PetInstructions } from "../../src/infra/pet-instructions";
+import { harnessImageName } from "../../src/app/harness-images";
 import type { ImageSource } from "../../src/core/image-lock";
 import type { ScoutImage } from "../../src/core/scouts";
 import { HouseSkills } from "../../src/infra/house-skills";
@@ -1176,6 +1177,24 @@ test("a scout's card and its VM use one image: the runtime's resolution is what 
   const made=await plane.reconcile({ wanted: [scout({ label: "Fake image", release: "1.0.0", built: "checkout" })] });
   expect(made.failed).toEqual([]);
   expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-c"))).toHaveLength(1);
+});
+
+test("a scout approved on a pin is made once the pin can be had: an image built here after a failed pull is prepared afresh for it alone, the bots' VMs untouched", async () => {
+  const {runtime,plane}=setup();
+  const skills=scoutSkills();
+  const digest=`sha256:${"4".repeat(64)}`, pinned = "registry.example/household-agent-fake@sha256:1";
+  // The first preparation's pull fails, so it is built here; a later one pulls the pin.
+  let prepared = 0;
+  runtime.prepareImage = async (tag: string) => (++prepared === 1 ? { ref: tag, id: "sha256:built-here" } : { ref: pinned, id: digest });
+  await plane.reconcile({ wanted: [pets[0]!] });
+  const bot = runtime.specs.find((spec) => spec.name.endsWith("sibling"))!;
+  expect(bot.image).toBe(harnessImageName(pets[0]!.agent.name));
+  const scout = {...pets[0]!,pet:"sc-d",scout:{definition:"scout",parent:"sibling",homePath:"/private/d/home",skillsPath:skills,instructions:"",image:{ label: "Fake image", release: "1.0.0", digest },network:{kind:"allowlist" as const,allow:[]}}};
+  const made = await plane.reconcile({ wanted: [pets[0]!, scout] });
+  expect(made.failed).toEqual([]);
+  expect(runtime.specs.find((spec) => spec.name.endsWith("sc-d"))!.image).toBe(pinned);
+  expect(runtime.specs.filter((spec) => spec.name.endsWith("sibling"))).toEqual([bot]); // the bot's VM never remade for it
+  expect(prepared).toBe(2);
 });
 
 test("staged reductions remain reserved across daemon adoption until the VM restarts", async () => {

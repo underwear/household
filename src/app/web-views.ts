@@ -195,11 +195,15 @@ export interface SecretView {
   /** "Scouts may use": whether a bot may name it on a scout's Run card (`unavailable`: a credential source's, never). */
   scouts: "on" | "off" | "unavailable";
   /**
-   * The old scouts' capabilities it is tied to (inert since v0.29; `oldScoutTies`): v0.28 pauses a workspace whose
-   * capability key names a secret that is gone or that bots get, or whose variables clash there, so showing, deleting
-   * or changing the variable of such a secret is confirmed (`oldScoutSecretWords`).
+   * The old scouts' capabilities whose keys name it (inert since v0.29): v0.28 pauses a workspace whose capability key
+   * names a secret that is gone or that bots get, so showing or deleting it is confirmed (`oldScoutSecretWords`).
    */
   oldScouts?: string[];
+  /**
+   * The old scouts' capabilities it is tied to (`oldScoutTies`: those keys', and its own list's): v0.28 judges its
+   * variable within each, so a new variable is confirmed.
+   */
+  oldScoutTies?: string[];
   /** Its value described: last four, length, fingerprint (nothing, for one a credential source gives). */
   credential: CredentialView;
   /** Where its value comes from when a plugin's credential source gives it ("from GitHub App"), and whether it gets one now. */

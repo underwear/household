@@ -97,6 +97,14 @@ export class ScoutSecretAccess {
     if (on) this.assertCanAllow(house, secret.name);
     const rest = this.editable(house).filter((entry) => entry.name !== secret.name);
     this.write(house, on ? [...rest, { name: secret.name, binding: secretBinding(secret), at: this.now() }] : rest);
+    if (!on) this.withdrawn(house, secret.name);
+  }
+
+  /** Who hears of a permission withdrawn (turned off, or void), as it is written: the runs using it (`Scouts.withdraw`). */
+  private readonly withdrawals: ((house: string, name: string) => void)[] = [];
+  onWithdraw(listener: (house: string, name: string) => void): void { this.withdrawals.push(listener); }
+  private withdrawn(house: string, name: string): void {
+    for (const listener of this.withdrawals) { try { listener(house, name); } catch { /* the next placement drops it too */ } }
   }
 
   /**
@@ -110,6 +118,7 @@ export class ScoutSecretAccess {
     if (!entries) return [];
     const voided = entries.filter((entry) => { const now = secrets.find((secret) => secret.name === entry.name); return !!now && secretBinding(now) !== entry.binding; });
     if (voided.length) this.write(house, entries.filter((entry) => !voided.includes(entry)));
+    for (const entry of voided) this.withdrawn(house, entry.name);
     return voided.map((entry) => entry.name);
   }
 

@@ -659,3 +659,35 @@ test("the daemon's own config store and a bot's secret_request, new or update, r
     await daemon.stop();
   }
 });
+
+test("Scouts may use turned off while a scout's VM is being made (and on again before it is up) withdraws it from that run: the start ends, the record says dropped", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${FIXTURE.worker}`), 5000);
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "sample", value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true, scouts: true }))!.status).toBe(201);
+    // The scout's VM is held as it is made.
+    const gate = Promise.withResolvers<void>();
+    let held = false;
+    const make = f.runtime.runContainer.bind(f.runtime);
+    f.runtime.runContainer = async (spec) => { if (spec.name.includes(".scout-")) { held = true; await gate.promise; } return make(spec); };
+    const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read example.org", network: ["example.org"], secrets: ["sample"] });
+    expect(answer!.status).toBe(201);
+    const scout = (answer!.body as { id: string }).id;
+    await waitFor(() => held, 5000);
+    const scouts = (on: boolean) => f.api("PUT", `/api/houses/${FIXTURE.house}/secrets/sample/scouts`, { on });
+    void scouts(false);
+    await waitFor(() => f.read((store) => store.get(`scouts.secret-access.v1.${FIXTURE.house}`)) === undefined, 5000);
+    void scouts(true);
+    await waitFor(() => f.read((store) => store.get(`scouts.secret-access.v1.${FIXTURE.house}`)) !== undefined, 5000);
+    gate.resolve();
+    const run = async () => (await f.api("GET", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.body as { status: string; secretHosts?: { name: string; dropped?: true }[] };
+    await waitFor(() => f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: secret sample is no longer filled in`)), 5000);
+    for (let tries = 0; tries < 100 && (await run()).status !== "cancelled"; tries++) await Bun.sleep(50);
+    expect(await run()).toMatchObject({ status: "cancelled", secretHosts: [{ name: "sample", dropped: true }] });
+    expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout} started`))).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
