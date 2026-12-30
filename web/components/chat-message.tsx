@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { ChatBodyView, foldsQuote, QuoteFold } from "./chat-body";
 import type { LocalBubble } from "./chat-session";
 import { Link } from "./link";
+import { shortWhen } from "./when";
 
 /** Trust as the chat names it beside a person: owners are yours, the rest guests or automations. */
 const TRUST_WORDS = { owner: "owner", guest: "guest", automation: "automation" } as const;
@@ -13,9 +14,7 @@ const TRUST_WORDS = { owner: "owner", guest: "guest", automation: "automation" }
 function Time({ at }: { at: string }) {
   const date = new Date(at);
   if (Number.isNaN(date.getTime())) return null;
-  const today = new Date().toDateString() === date.toDateString();
-  const shown = today ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : date.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  return <time className="chat-time" dateTime={at} title={date.toLocaleString()}>{shown}</time>;
+  return <time className="chat-time" dateTime={at} title={date.toLocaleString()}>{shortWhen(date.getTime())}</time>;
 }
 
 /** A link button of Household's: one the admin opens (its own page), an https address in a new tab, or only its label. */

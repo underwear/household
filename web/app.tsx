@@ -1,6 +1,6 @@
 import { TimezoneSettings } from "./components/timezone-settings";
 import { LoginServiceSection } from "./components/login-service";
-import { PluginsSection } from "./components/plugins";
+import { PluginPage, PluginsSection } from "./components/plugins";
 import { BackupPage } from "./components/backup";
 import { ApprovalsPage, useApprovalsWaiting } from "./components/approvals";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -143,6 +143,7 @@ export function App() {
             <PluginsSection notify={notify} />
           </Page>
         )}
+        {route.page === "plugin" && <PluginPage key={route.id} id={route.id} notify={notify} />}
         {route.page === "backup" && <BackupPage notify={notify} />}
         {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} pollBudget={budgetsSync.poll} />}
         {route.page === "bot" && house && pet && <BotDetailPage key={`${house.name}/${pet.name}`} house={house} pet={pet} tab={route.tab} agents={me.agents} platforms={me.platforms} kinds={me.channelKinds} keys={keys} capacity={capacity} refresh={refresh} notify={notify} />}

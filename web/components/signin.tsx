@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { KeyInput } from "../../src/core/onboarding";
 import { api, type SigninView, type SourceSigninStateView, type SourceSigninView } from "../api";
 import { TextField } from "./fields";
+import { shortWhen } from "./when";
 
 /*
  * One sign-in through a credential source, whichever it is, by its flow kind (`GET /api/sources` says each source's):
@@ -297,8 +298,9 @@ export function SigninLine({ signin, now = Date.now() }: { signin: SigninView; n
   const day = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
   if (left !== undefined && left <= 0) return <span className="error">Sign-in ended {day(ends!)}: its bots get no answers. Sign in again.</span>;
   const renewed = signin.renewedAt ? `renewed ${ago(now - signin.renewedAt)}` : "kept fresh by Household";
-  // When its current token runs out (renewed well before): said when known.
-  const token = signin.expiresAt > now ? ` · token until ${new Date(signin.expiresAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : "";
+  // When its current token runs out (renewed well before): said when known, with its day unless that is today; one
+  // that has run out already is said so (a renewal that did not come).
+  const token = signin.expiresAt <= 0 ? "" : signin.expiresAt > now ? ` · token until ${shortWhen(signin.expiresAt, now)}` : ` · token ended ${shortWhen(signin.expiresAt, now)}`;
   return (
     <span className={left !== undefined && left < 5 * DAY ? "warning" : "hint"}>
       {renewed}{token}{ends !== null && ` · sign in again by ${day(ends)}`}

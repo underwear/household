@@ -11,7 +11,7 @@ const OLD_SCOUT_TABS = ["instructions", "access", "runs"] as const;
 
 
 /** The screens so far: the workspaces, Household settings (keys, …), a page of one workspace, or a path that stands for another. */
-export type Route = { page: "workspaces" } | { page: "settings" } | { page: "backup" } | { page: "approvals" } | { page: "setup" } | { page: "workspace"; name: string; tab: WorkspaceTab; /** The bot whose web chat is open (the Chat tab only). */ bot?: string } | { page: "bot"; workspace: string; bot: string; tab: BotTab } | { page: "redirect"; to: string } | { page: "missing" };
+export type Route = { page: "workspaces" } | { page: "settings" } | { page: "plugin"; id: string } | { page: "backup" } | { page: "approvals" } | { page: "setup" } | { page: "workspace"; name: string; tab: WorkspaceTab; /** The bot whose web chat is open (the Chat tab only). */ bot?: string } | { page: "bot"; workspace: string; bot: string; tab: BotTab } | { page: "redirect"; to: string } | { page: "missing" };
 
 /**
  * The pages by path pattern, first match wins; `:name` is one path segment (URI-decoded). A new screen is a line
@@ -21,6 +21,7 @@ type RouteEntry = [pattern: string, route: (params: Record<string, string>) => R
 const ROUTES: RouteEntry[] = [
   ["/", () => ({ page: "workspaces" })],
   ["/settings", () => ({ page: "settings" })],
+  ["/settings/plugins/:plugin", ({ plugin }) => ({ page: "plugin", id: plugin! })],
   ["/backup", () => ({ page: "backup" })],
   ["/approvals", () => ({ page: "approvals" })],
   ["/setup", () => ({ page: "setup" })],
@@ -96,6 +97,9 @@ export function isCurrent(target: string, path: string): boolean {
 export const approvalsPath = (workspace?: string) => `/approvals${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`;
 /** The workspace Approvals is filtered to by its query (`approvalsPath`'s), none for all of them. */
 export const approvalsFilter = (search: string) => new URLSearchParams(search).get("workspace") ?? undefined;
+
+/** A plugin's page, under Settings: what it is, what it can do, its settings and its switch. */
+export const pluginPath = (id: string) => `/settings/plugins/${encodeURIComponent(id)}`;
 
 /** A page of a workspace: its Bots (its first page) unless another is named. */
 export const workspacePath = (name: string, tab: WorkspaceTab = "bots") => `/workspaces/${encodeURIComponent(name)}/${tab}`;
