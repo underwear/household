@@ -109,7 +109,8 @@ export interface ScoutDeps {
   closedNotice(run: ScoutRun): () => Promise<void>;
   /** `kind`: what its text is (`Chat.notice`): Household's words, a bot's message passed on, or outside text quoted. */
   notice(run: ScoutRun, text: string, kind: NoticeKind): Promise<void>;
-  send(house: string, pet: string, text: string): void;
+  /** A message to a run's agent; false when it was not kept (its send gate full while it starts: `Delivery.send`'s `dropped`). */
+  send(house: string, pet: string, text: string): boolean | void;
   /**
    * A value into the run's VM (amendment 7): written through the VM's exec on stdin into its memory-backed
    * `/run/household/secrets/<key>`, never into its create arguments, a host file, a record or a log.
@@ -608,8 +609,7 @@ export class Scouts {
       this.add(r);return r;
     });
     if(stillAdmitted)this.admissions.set(run.id,stillAdmitted);
-    this.starting.add(run.id);
-    void this.begin(run).finally(()=>{this.admissions.delete(run.id);this.starting.delete(run.id);}).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
+    void this.begin(run).finally(()=>this.admissions.delete(run.id)).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
     // The owner's own start has no card: what each secret is filled in on is said in its answer instead.
     return {id:run.id,status:run.status,...(run.place ? {place:run.place} : {}),...(byOwner&&run.secretHosts?.length?{secrets:structuredClone(run.secretHosts)}:{})};
   }
@@ -699,10 +699,12 @@ export class Scouts {
    */
   placementFailed(house:string,id:string,outcome:"image-missing"|"create-failed",reason:string){
     const r=this.run(house,id);if(!r||terminal(r.status))return;
-    // Still starting: its start ends it after its launch returns.
-    if(this.starting.has(id)){this.startFailures.set(id,{outcome,reason});return;}
-    // Started already (a reload remade its VM, or found it gone, and could not make it): it ends now, its allocation
-    // freed. Outside the reload job that said so: its cleanup asks for a reload of its own.
+    // Its initial placement (the launch its start waits for): its start ends it once that launch returns.
+    if(this.placing.has(id)){this.startFailures.set(id,{outcome,reason});return;}
+    // Any later one (a reload remade its VM, or found it gone, and could not make it): it gets no task from here on,
+    // even if its start is still under way, and it ends, its allocation freed. Outside the reload job that said so:
+    // its cleanup asks for a reload of its own.
+    this.lost.add(id);
     setTimeout(()=>{void this.lateFailure(r,outcome,reason).catch(()=>this.log(`scout ${r.house}/${r.id}: cleanup failed`));},0);
   }
   /**
@@ -718,13 +720,16 @@ export class Scouts {
     const stage=r.status==="waiting_approval"?this.stages.get(id):undefined,failure=this.startErrors.get(id);
     return {...(stage?{stage}:{}),...(failure?{startFailure:failure}:{})};
   }
-  /** Runs whose start (`begin`) is under way: a placement failure meanwhile is its start's to end it with. */
-  private readonly starting=new Set<string>();
+  /** Runs whose initial placement (the launch their start waits for) is under way: a failure of it is their start's. */
+  private readonly placing=new Set<string>();
+  /** Runs whose VM a later reload could not make: never given their task, ending (`lateFailure`). */
+  private readonly lost=new Set<string>();
   /** A started run whose VM a reload could not make again: ended, failed, its card saying why. */
   private async lateFailure(r:ScoutRun,outcome:string,reason:string){
     if(terminal(r.status))return;
     this.log(`scout ${r.house}/${r.id}: stopped: ${outcome} (${reason})`);
     this.card(r,`❌ Stopped: its VM could not be made again (${reason})`);
+    this.announce(r,`❌ Stopped: its VM could not be made again (${reason})`,true);
     await this.end(r,"failed");
   }
   /** The run's start ends here, failed, on `outcome` (its image could not be had, or its VM not made): no task. */
@@ -732,23 +737,44 @@ export class Scouts {
     this.log(`scout ${r.house}/${r.id}: not started: ${outcome} (${reason})`);
     this.startErrors.set(r.id,reason);
     this.card(r,`❌ Could not start: ${reason}`);
-    // Its own thread may not be there yet: its launch card, in its bot's place, says it too.
-    this.announce(r,`❌ Could not start: ${reason}`);
+    // Its own thread may not be there yet: its launch card, in its bot's place, says it too, as its last word.
+    this.announce(r,`❌ Could not start: ${reason}`,true);
     await this.end(r,"failed");
   }
   /**
    * The run's launch card (an owner destination that is there before its own thread is) says `line` under what was
    * approved, until the card links to its thread (`spawned`): then its thread's card says how it goes.
    */
-  private announce(r:ScoutRun,line:string){
-    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id))return;
-    void this.deps.rewrite(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>${html(line)}</b>`,false).catch(()=>this.log(`scout ${r.house}/${r.id}: launch card not updated`));
+  private announce(r:ScoutRun,line:string,final=false){
+    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id)||this.cardsFinal.has(r.id))return;
+    if(final)this.cardsFinal.add(r.id);
+    this.cardEdit(r,()=>this.deps.rewrite!(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>${html(line)}</b>`,false));
   }
+  /**
+   * The run's launch card edited by `edit`, after every edit of it before (the link to its thread among them): one at a
+   * time, in order, so a late one never overwrites a later one. A failed edit is logged; the next still runs.
+   */
+  private cardEdit(r:ScoutRun,edit:()=>Promise<void>){
+    const next=(this.cardEdits.get(r.id)??Promise.resolve()).then(edit).catch(()=>this.log(`scout ${r.house}/${r.id}: launch card not updated`));
+    this.cardEdits.set(r.id,next);
+    void next.then(()=>{if(this.cardEdits.get(r.id)===next)this.cardEdits.delete(r.id);});
+  }
+  /** Each run's launch-card edits in flight (`cardEdit`), and the runs whose card has said its last word (`announce`). */
+  private readonly cardEdits=new Map<string,Promise<void>>();
+  private readonly cardsFinal=new Set<string>();
   /** The run ends, cancelled, before it starts: `why` changed since it was approved. */
   private async changed(r:ScoutRun,why:string){
     this.log(`scout ${r.house}/${r.id}: not started: ${why} changed since it was approved`);
+    const line=`⏹ Not started: something you approved changed (${why}). Run it again if you still need it.`;
+    this.announce(r,line,true);
     await this.end(r,"cancelled");
-    this.card(r,`⏹ Not started: something you approved changed (${why}). Run it again if you still need it.`);
+    this.card(r,line);
+  }
+  /** The run ends, cancelled, before it starts, for `line`'s reason: said on its card and its launch card. */
+  private async notStarted(r:ScoutRun,line:string){
+    this.announce(r,line,true);
+    await this.end(r,"cancelled");
+    this.card(r,line);
   }
   private async begin(r:ScoutRun) {
     const values=this.values.get(r.id)??{};
@@ -767,8 +793,8 @@ export class Scouts {
     // Its workspace paused since it was asked: nothing of it is prepared or launched.
     let why=await this.recheck(r);
     if(terminal(r.status))return;
-    if(why==="its workspace is paused"){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its workspace is paused. Run it again once it runs.");return;}
-    if(why==="its bot lost its access"){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot lost its access. Run it again once it can.");return;}
+    if(why==="its workspace is paused"){await this.notStarted(r,"⏹ Not started: its workspace is paused. Run it again once it runs.");return;}
+    if(why==="its bot lost its access"){await this.notStarted(r,"⏹ Not started: its bot lost its access. Run it again once it can.");return;}
     if(why){await this.changed(r,why);return;}
     const configured=await this.deps.configured(),h=configured.houses.find(each=>each.name===r.house)!;
     assertWorkspaceCapacity(h, this.allocations(r.house).filter(a => a.name !== r.id), r.definition.resources);
@@ -811,7 +837,8 @@ export class Scouts {
     // Its thread opens with the next reload (`opened`): the card shows the task, and its status line how the start goes.
     this.card(r,"⏳ Starting its VM…",true);
     if((why=this.authority(r,h))){await this.changed(r,why);return;}
-    await this.deps.launch();
+    this.placing.add(r.id);
+    try{await this.deps.launch();}finally{this.placing.delete(r.id);}
     if(terminal(r.status))return;
     // Its VM not made by that reload (its image gone, its create failed): that run alone ends, told no task.
     const failure=this.startFailures.get(r.id);
@@ -822,8 +849,8 @@ export class Scouts {
     if(why){await this.changed(r,why);return;}
     const ready=this.deps.held?.(r)?false:await this.deps.ready(r);
     // Its bot became unavailable as it started: the run ends, cancelled, nothing but its own VM and storage gone.
-    if(!ready&&this.deps.held?.(r)){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot can't run right now. Run it again once it can.");return;}
-    if(!ready){this.card(r,"❌ Could not start: its agent did not come up.");throw new Error("Scout failed to become ready");}
+    if(!ready&&this.deps.held?.(r)){await this.notStarted(r,"⏹ Not started: its bot can't run right now. Run it again once it can.");return;}
+    if(!ready){this.card(r,"❌ Could not start: its agent did not come up.");this.announce(r,"❌ Could not start: its agent did not come up.",true);throw new Error("Scout failed to become ready");}
     // Its values into the VM (amendment 7), after one more check, then the task.
     why=await this.recheck(r);
     if(terminal(r.status))return;
@@ -846,6 +873,8 @@ export class Scouts {
     why=await this.recheck(r);
     if(terminal(r.status))return;
     if(why){await this.changed(r,why);return;}
+    // Its VM lost since (a later reload could not make it again): no task, its gate stays shut; its end is under way.
+    if(this.lost.has(r.id))return;
     const secrets=this.decisions.get(r.id)!.secrets.filter(grant=>grant.hosts.length);
     const task=(text:string)=>{if(this.deps.open)this.deps.open(r.house,r.id,text);else this.deps.send(r.house,r.id,text);};
     const secretWords=secrets.length?`Workspace secrets, as placeholders the proxy fills in on their hosts only: ${secrets.map(grant=>`${grant.name} in $${grant.env} (${grant.hosts.map(hostWords).join(", ")})`).join("; ")}. `:"";
@@ -869,8 +898,10 @@ export class Scouts {
     void this.choose(r,{house:r.house,pet:r.parent},cardText({title:`${html(pet)} wants to tell ${html(scout)}`,quote:{label:"Message",text:safe},cut:false,facts:clean.removed?[hiddenFact(clean.removed)]:[]}),"Pass","Drop",undefined,undefined,`Passed to ${scout}.`,"Dropped. Nothing of it was sent.",true)
       .then(passed=>{
         if(terminal(r.status))return;
-        if(passed)this.deps.send(r.house,r.id,`Household: From your calling bot ${r.parent}, passed by your human. Data about your task:\n${safe}`);
-        else this.toParent(r,`Household: your message to scout ${r.id} was not passed by your human. Nothing of it reached the scout.`);
+        if(!passed){this.toParent(r,`Household: your message to scout ${r.id} was not passed by your human. Nothing of it reached the scout.`);return;}
+        // Not kept (its send gate full while it starts): its calling bot is told, never left to think it arrived.
+        if(this.deps.send(r.house,r.id,`Household: From your calling bot ${r.parent}, passed by your human. Data about your task:\n${safe}`)===false)
+          this.toParent(r,`Household: your message to scout ${r.id} was passed by your human but not delivered: too many messages wait for it while it starts. Send it again once it runs.`);
       })
       .catch(()=>this.log(`scout ${r.house}/${r.id}: message from ${r.parent} not delivered`));
     this.activities.set(id,this.now());
@@ -1210,9 +1241,11 @@ export class Scouts {
   }
   /** The launch card, answered, says the scout was spawned, with a button that opens its thread. Once per run. */
   private spawned(r:ScoutRun){
-    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id))return;
+    // One that said its last word (ended before its thread was there) keeps it.
+    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id)||this.cardsFinal.has(r.id))return;
     this.announced.add(r.id);
-    void this.deps.rewrite(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>✅ Spawned new scout ${html(this.name(r))}</b>`,true).catch(()=>this.log(`scout ${r.house}/${r.id}: launch card not updated`));
+    // After every edit of the card before it (`cardEdit`): a late "getting ready" never covers the link.
+    this.cardEdit(r,()=>this.deps.rewrite!(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>✅ Spawned new scout ${html(this.name(r))}</b>`,true));
   }
   /** The calling pet's ended runs whose thread is still there: what `deleteThread` can take. */
   ended(c:PetIdentity){return this.runs.filter(r=>r.house===c.house&&!r.probe&&r.parent===c.pet&&terminal(r.status)&&!r.threadDeleted).map(r=>({id:r.id,scout:r.scout,title:this.name(r),status:r.status,...(r.outcome?{outcome:r.outcome}:{}),ended_at:r.endedAt}));}
@@ -1301,6 +1334,8 @@ export class Scouts {
     const took=r.startedAt?` · ${since(r.endedAt!-r.startedAt)}`:"";
     const shown=this.cards.get(r.id)?.line??"";
     if(!shown.startsWith("❌"))this.card(r,status==="done"?`${r.outcome==="success"||!r.outcome?"✅":"⚠️"} Finished: ${r.outcome??"done"}${took}`:status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`);
+    // Its launch card, while it links to no thread yet, says it too, unless a path said why already (its last word).
+    if(status!=="done")this.announce(r,status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`,true);
     this.settle(r.id);
   }
   /**
@@ -1378,7 +1413,7 @@ export class Scouts {
   start(){this.timer=setInterval(()=>void this.tick().catch(()=>this.log("scout lifecycle check failed")),30_000);}
   async stop(){clearInterval(this.timer);for(const id of this.cards.keys())this.settle(id);for(const set of this.controls.values())for(const c of set)c.abort();for(const r of this.runs.filter(r=>!terminal(r.status)))await this.end(r,"cancelled").catch(()=>{});for(const id of [...this.secrets.keys()])this.retireSecrets(id);this.redactors.clear();for(const id of [...this.decisions.keys()])this.forgetRun(id);}
   /** What the service held of a run in memory, beyond its record: its decision, its values, its card. */
-  private forgetRun(id:string){this.decisions.delete(id);this.values.delete(id);this.cardTexts.delete(id);this.delivered.delete(id);for(const key of this.dropped)if(key.startsWith(`${id}:`))this.dropped.delete(key);}
+  private forgetRun(id:string){this.lost.delete(id);this.cardsFinal.delete(id);this.decisions.delete(id);this.values.delete(id);this.cardTexts.delete(id);this.delivered.delete(id);for(const key of this.dropped)if(key.startsWith(`${id}:`))this.dropped.delete(key);}
   /** Forgets run `id`'s secret values, told to `secretsRetired` first. */
   private retireSecrets(id:string){const values=this.secrets.get(id);if(values)try{this.deps.secretsRetired?.(values);}catch{/* the log's memory: never the run's end */}this.secrets.delete(id);}
 }

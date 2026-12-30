@@ -3923,7 +3923,7 @@ test("a scout run's send gate (amendment 13): whatever is sent while it starts w
     // Bounded: past GATE_MAX kept, the newest is dropped and said in the log.
     delivery.gateSend("work", "sibling");
     for (let n = 0; n < 32; n++) expect(send(`kept ${n}`).waiting).toBe(true);
-    expect(send("one too many")).toEqual({ activity: "idle" });
+    expect(send("one too many")).toEqual({ activity: "idle", dropped: true });
     expect(lines.some((line) => line.includes("a message sent while it starts was dropped: 32 wait for it already"))).toBe(true);
     // A run that ends without its task: what was kept goes, never queued or delivered.
     const before = sent.length;

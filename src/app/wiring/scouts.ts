@@ -108,7 +108,8 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
       if(handle){await chat.editLiveNotice(handle as LiveNotice,shown);return handle;}
       return chat.liveNotice(run.house,run.id,shown,"notice","home"); // its card: Household's, the bot's task quoted
     },
-    send: (house,pet,text)=>{delivery.send(house,pet,{origin:"internal",text});},
+    // False when not kept (its send gate full while it starts): its calling bot is told.
+    send: (house,pet,text)=>delivery.send(house,pet,{origin:"internal",text}).dropped!==true,
     rewrite: (run,notice,text,link)=>chat.rewrite(run.house,notice,scouts.redact(run.house,run.id,text),link && run.placement !== "same" ? run.id : undefined),
     // An ended run is no pet of the config any more: its thread is found as its pet's.
     canRemoveThread: run=>{

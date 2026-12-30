@@ -672,3 +672,84 @@ test("a started run whose VM a later reload cannot make again ends, failed, its 
   expect(f.logs.some((line) => line.includes(`scout work/${id}: stopped: image-missing (its image is gone; run it again)`))).toBe(true);
   await f.scouts.stop();
 });
+
+for (const outcome of ["image-missing", "create-failed"] as const) {
+  test(`a later reload's failure (${outcome}) while its start still waits on the messenger: no task, its gate never opened, it ends`, async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const notified = new Promise<void>((resolve) => { release = resolve; });
+    const f = fixture({ extra: {
+      gate: (_h, id) => { order.push(`gate ${id}`); }, open: (_h, id) => { order.push(`open ${id}`); }, drop: (_h, id) => { order.push(`drop ${id}`); },
+      // The "starts on the task" notice held on the messenger, as a slow chat does.
+      notice: async (_r, text) => { if (text.includes("starts on the task")) await notified; },
+    } });
+    const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+    expect(order).toEqual([`gate ${id}`]); // placed and ready; its notice still going out
+    // Meanwhile another reload remade its VM, or found it gone, and could not make it.
+    // Its notice goes out in the same turn, before the cleanup (outside the reload) has run: still no task.
+    f.scouts.placementFailed("work", id, outcome, outcome === "image-missing" ? "its image is gone; run it again" : "its VM could not be made (boom)");
+    release(); await settle();
+    expect(order).not.toContain(`open ${id}`);
+    expect(f.sent.filter((each) => each.pet === id)).toEqual([]);
+    expect(f.scouts.run("work", id)!.status).toBe("failed");
+    expect(placedScout(f.scouts, f.config)).toBeUndefined();
+    expect(f.logs.some((line) => line.includes(`scout work/${id}: stopped: ${outcome}`))).toBe(true);
+    await f.scouts.stop();
+  });
+}
+
+/** A launch card the test posts, its edits recorded in order and the text it shows as each edit lands; `holdNext` holds the next one until released. */
+function launchCard() {
+  const edits: string[] = [];
+  let shown = "";
+  let held: Promise<void> | undefined;
+  return {
+    edits, shown: () => shown,
+    holdNext: () => { let release!: () => void; held = new Promise<void>((resolve) => { release = resolve; }); return release; },
+    extra: {
+      choose: async (_caller: unknown, card: { posted?: (notice: never) => void }) => { card.posted?.({ place: "pet:parent@telegram:x", ref: "post-1" } as never); return "yes" as const; },
+      rewrite: async (_r: unknown, _notice: unknown, text: string) => { edits.push(text); const wait = held; held = undefined; if (wait) await wait; shown = text; },
+    } as unknown as Partial<ScoutDeps>,
+  };
+}
+
+test("the launch card's last word, before its thread is there: a cancel, a change of what was approved, a failure; edits one at a time, so a late one never covers it", async () => {
+  // Cancelled while its image is made ready.
+  const a = heldImage(), cancelCard = launchCard();
+  const f = fixture({ extra: { imageReady: a.imageReady, ...cancelCard.extra } });
+  const cancelled = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(cancelCard.shown()).toContain("⏳ Getting its image ready…");
+  await f.scouts.cancel(parent, cancelled.id); await settle();
+  expect(cancelCard.shown()).toContain("⏹ Stopped");
+  // What was approved changed while it waited (its harness's model): said so, the reason kept.
+  const b = heldImage(), changeCard = launchCard();
+  const g = fixture({ extra: { imageReady: b.imageReady, ...changeCard.extra } });
+  await g.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  g.house.scoutAgent = { ...g.house.scoutAgent!, model: "sonnet" };
+  b.waits[0]!.resolve(READY_IMAGE); await settle();
+  expect(changeCard.shown()).toContain("⏹ Not started: something you approved changed (the scouts' harness)");
+  expect(changeCard.edits.at(-1)).toContain("something you approved changed"); // no generic word after it
+  // Its first edit ("getting ready") still in flight as its image fails: the failure lands after it, never under it.
+  const c = heldImage(), failCard = launchCard();
+  const h = fixture({ extra: { imageReady: c.imageReady, ...failCard.extra } });
+  const release = failCard.holdNext();
+  await h.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  c.waits[0]!.reject(new Error("could not download the standard scout image")); await settle();
+  expect(failCard.edits).toHaveLength(1); // the failure's edit waits for the first one
+  release(); await settle();
+  expect(failCard.shown()).toContain("❌ Could not start: its image could not be made ready (could not download the standard scout image)");
+  expect(failCard.edits).toHaveLength(2);
+  await f.scouts.stop(); await g.scouts.stop(); await h.scouts.stop();
+});
+
+test("a message its human passed that its send gate cannot keep (too many wait while it starts): its calling bot is told, never silently lost", async () => {
+  let scoutId = "";
+  const f = fixture({ extra: { send: (_h, pet, text) => { f.sent.push({ pet, text }); return pet === scoutId ? false : undefined; } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  scoutId = id;
+  await f.scouts.send(parent, id, "one more detail");
+  await settle();
+  f.cards.find((card) => card.text.includes("wants to tell"))!.resolve("yes"); await settle();
+  expect(f.sent.some((each) => each.pet === "parent" && each.text.includes(`your message to scout ${id} was passed by your human but not delivered: too many messages wait for it while it starts`))).toBe(true);
+  await f.scouts.stop();
+});

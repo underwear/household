@@ -679,7 +679,8 @@ export class Delivery {
    * replaces its text; otherwise it goes as a new message, marked as an edit. Refs are their channel's own (D11): a
    * message written in a place is a repeat, or edits, only of one written through the same channel.
    */
-  send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued?: number; waiting?: true } {
+  /** `dropped`: not kept (a scout run's send gate is full, `GATE_MAX`): its sender is told so by whoever sent it. */
+  send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued?: number; waiting?: true; dropped?: true } {
     // A scout run still starting (`gateSend`): kept, in order, until its task has gone first; past the bound, dropped.
     const gate = this.gates.get(key(house, pet));
     if (gate) {
@@ -688,7 +689,7 @@ export class Delivery {
       if (draft.ref !== undefined && draft.edits === undefined && gate.some((kept) => kept.ref === draft.ref && kept.edits === undefined && parsePlaceKey(kept.place)?.channel === channel)) return { activity: "idle", waiting: true };
       if (gate.length >= GATE_MAX) {
         this.events.error(`bot ${house}/${pet}: a message sent while it starts was dropped: ${GATE_MAX} wait for it already`);
-        return { activity: "idle" };
+        return { activity: "idle", dropped: true };
       }
       gate.push(draft);
       this.events.info(`bot ${house}/${pet}: message kept until it has started`);

@@ -258,7 +258,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       say(`harness      ${agentWords(agent)}${agent ? "" : "  (bots can't start one: house scout settings --harness <a> --key <k>)"}`);
       say(`each run     ${limits.cpus} vCPU, ${gib(limits.memoryMiB)} by default, from the shared workspace budget`);
       const live = runs.filter((r) => !ENDED.includes(r.status));
-      say(live.length ? `running      ${live.map((r) => `${r.id} (${r.title}, ${r.status})`).join(", ")}` : "running      none");
+      say(live.length ? `running      ${live.map((r) => `${r.id} (${r.title}, ${shownStatus(r)})`).join(", ")}` : "running      none");
       if (old) say(`old scouts   ${old.counts.scouts} named, ${old.counts.capabilities} capabilities, inactive since v0.29 (house scout legacy)`);
     });
   }
