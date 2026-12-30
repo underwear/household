@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
-import { capabilityApi } from "../scout-api";
 import { api, type AllowView, type SecretFields, type SecretView, type SourceSummary } from "../api";
 import { SourceAccountsSection, SourceLine, SourceSecretDialog } from "./source-secrets";
 import { DEFAULT_SECRET_HEADER, SECRET_MOVED, SECRET_PRESETS, envProblem, secretHost, secretMoves, secretPlaceholder } from "../../src/core/secrets";
 import { covers, parseAllowEntry } from "../../src/core/network-policy";
 import { workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
-import { CheckList, ChoiceList, TextField } from "./fields";
+import { TextField } from "./fields";
 import { CredentialLine, credentialDates } from "./credential";
 import { credentialWords } from "../../src/core/credentials";
 import { Cell, FormGrid, List, ListRow, Page, Section } from "./layout";
@@ -65,6 +64,8 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
       await load();
     }
   };
+  /** A switch pressed (hide from bots, scouts may use): said when done, the list read again. */
+  const toggle = (write: Promise<unknown>, done: string) => save(write, done).catch((e: Error) => notify(e.message, true));
   // The account as the list showed it when the dialog opened (its workspace's revision, its version): fixed through the
   // confirmation, so a confirmation left open across a remade workspace or a replaced account removes nothing.
   const removeAccount = (source: SourceSummary, account: string, label: string) => {
@@ -123,12 +124,15 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
         {error && <p className="error" role="alert">{error}</p>}
         <List columns="minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr) auto" empty={empty}>
           {(secrets ?? []).map((secret) => {
-            const scoped = secret.onlyForCapabilities;
-            const blocked = scoped === undefined ? blockedHosts(secret.hosts, allow) : [];
+            const blocked = secret.hiddenFromBots ? [] : blockedHosts(secret.hosts, allow);
             return (
               <ListRow
                 key={secret.name}
-                actions={<RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} />}
+                actions={<>
+                  <button type="button" className="btn small" aria-pressed={secret.hiddenFromBots} onClick={() => void toggle(api.setSecretBots(house, secret.name, secret.hiddenFromBots), secret.hiddenFromBots ? `${secret.name} goes to bots again` : `${secret.name} hidden from bots`)}>{secret.hiddenFromBots ? "Show to bots" : "Hide from bots"}</button>
+                  {secret.scouts !== "unavailable" && <button type="button" className="btn small" aria-pressed={secret.scouts === "on"} onClick={() => void toggle(api.setSecretScouts(house, secret.name, secret.scouts !== "on"), secret.scouts === "on" ? `Scouts may no longer use ${secret.name}` : `Scouts may use ${secret.name}`)}>{secret.scouts === "on" ? "Scouts: off" : "Scouts may use"}</button>}
+                  <RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} />
+                </>}
               >
                 <Cell lines>
                   <span className="strong ellipsis">{secret.name}</span>
@@ -137,17 +141,8 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
                   {credentialDates(secret.createdAt, secret.updatedAt) && <span className="faint">{credentialDates(secret.createdAt, secret.updatedAt)}</span>}
                 </Cell>
                 <Cell label="Who gets it" lines>
-                  {scoped === undefined ? (
-                    <>
-                      <span className="mono ellipsis">{secret.env}</span>
-                      <span className="faint">every bot</span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="ellipsis" title={scoped.join(", ")}>{scoped.length ? `Scouts with ${scoped.join(", ")}` : "No one"}</span>
-                      <span className="faint">{scoped.length ? "capability only" : "kept, not given out"}</span>
-                    </>
-                  )}
+                  <span className="mono ellipsis">{secret.env}</span>
+                  <span className="faint">{secret.hiddenFromBots ? "hidden from bots" : "every bot"}{secret.scouts === "on" ? " · scouts may use it" : ""}</span>
                 </Cell>
                 <Cell label="Sent to" lines>
                   <HostsLine hosts={secret.hosts} />
@@ -224,9 +219,6 @@ const VALUE_HINTS: Record<string, string> = { github: "ghp_…", npm: "npm_…",
  */
 export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = [], secret, preset: initialPreset, onClose, save }: { house: string; /** The workspace's network, to flag hosts bots cannot reach. */ allow?: AllowView[]; /** The names already in use. */ taken?: string[]; noteMax?: number; /** `MeView.reservedEnv`. */ reservedEnv?: readonly string[]; secret?: SecretView; /** A new one's preset, chosen from the empty list. */ preset?: string; onClose: () => void; save: (name: string, fields: SecretFields) => Promise<void> }) {
   const start = SECRET_PRESETS.find(({ id }) => id === initialPreset);
-  const [capabilities, setCapabilities] = useState<{ name: string }[]>();
-  const [capabilityError, setCapabilityError] = useState<string>();
-  useEffect(() => { let active = true; capabilityApi.list(house).then(view => { if (active) setCapabilities(view.capabilities); }, e => { if (active) setCapabilityError(e.message); }); return () => { active = false; }; }, [house]);
   const [preset, setPreset] = useState(start?.id ?? CUSTOM);
   const [name, setName] = useState(secret?.name ?? start?.id ?? "");
   // Write-only: an edit starts empty; a value typed in replaces the saved one, none keeps it.
@@ -235,8 +227,7 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
   const [env, setEnv] = useState(secret?.env ?? start?.env ?? "");
   const [header, setHeader] = useState(secret?.header ?? DEFAULT_SECRET_HEADER);
   const [note, setNote] = useState(secret?.note ?? "");
-  const [audience, setAudience] = useState<"bots" | "capabilities">(secret?.onlyForCapabilities ? "capabilities" : "bots");
-  const [onlyFor, setOnlyFor] = useState<string[]>(secret?.onlyForCapabilities ?? []);
+  const hidden = secret?.hiddenFromBots ?? false;
   const choose = (chosen: string) => {
     setPreset(chosen);
     const found = SECRET_PRESETS.find(({ id }) => id === chosen);
@@ -248,15 +239,13 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
   const envError = env && envProblem(env.trim(), reservedEnv);
   const hostList = hostsOf(hosts);
   const nameError = !secret && taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
-  const blocked = allow && audience === "bots" ? blockedHosts(hostList, allow) : [];
+  const blocked = allow && !hidden ? blockedHosts(hostList, allow) : [];
   // A kept value goes only where it went: a host added takes the value again (the server refuses it too). A source's
   // secret has no value anyone typed: its source's goes only where both it and the secret name.
   const sourced = secret?.source;
   const moved = secret !== undefined && !sourced && !value.trim() && secretMoves(secret.hosts.flatMap((host) => { const found = secretHost(host); return "problem" in found ? [] : [found]; }), hostList);
   const placeholder = secretPlaceholder(name.trim() || "name");
-  // Restricting is offered when the workspace has capabilities (or the secret already is restricted).
-  const variableField = <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} hint={audience === "bots" ? "Where bots find it." : "Where scouts find it."} />;
-  const canRestrict = audience === "capabilities" || (capabilities?.length ?? 0) > 0;
+  const variableField = <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} hint={hidden ? "Where a scout allowed to use it finds it." : "Where bots find it."} />;
   return (
     <Dialog
       onClose={onClose}
@@ -268,7 +257,7 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
           if (nameError) throw new Error(nameError);
           if (envError) throw new Error(`Variable: ${envError}`);
           if (moved) throw new Error(`${SECRET_MOVED}.`);
-          await save(name.trim(), { onlyForCapabilities: audience === "capabilities" ? onlyFor : null, ...(secret && !value.trim() ? {} : { value: value.trim() }), hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
+          await save(name.trim(), { ...(secret && !value.trim() ? {} : { value: value.trim() }), hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
         },
         children: (
           <>
@@ -299,21 +288,6 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
               hint={secret ? "Leave empty to keep the current one while it goes to the same hosts; adding a host takes the value again (removing one doesn't). Household never shows a saved value: keep your own copy." : "Household never shows it again: keep your own copy."} />}
             <TextField label="Hosts" mono value={hosts} onChange={setHosts} placeholder="github.com, api.github.com" hint="Exact hosts, comma-separated."
               warning={blocked.length > 0 && <>Not allowed in Network: {blocked.join(", ")}. Bots cannot reach {blocked.length === 1 ? "it" : "them"} until you allow {blocked.length === 1 ? "it" : "them"}.</>} />
-            {canRestrict && (
-              <ChoiceList
-                label="Who gets it"
-                value={audience}
-                onChange={(chosen) => setAudience(chosen as "bots" | "capabilities")}
-                options={[
-                  { value: "bots", label: "Every bot in this workspace", description: "As a placeholder in its variable." },
-                  { value: "capabilities", label: "Only scouts with a capability", description: "Bots and sideworkers never get it, not even as a placeholder." },
-                ]}
-              />
-            )}
-            {audience === "capabilities" && (
-              <CheckList label="Capabilities" checked={onlyFor} options={(capabilities ?? []).map(({ name }) => ({ value: name, label: <span className="mono">{name}</span> }))} onToggle={name => setOnlyFor(previous => previous.includes(name) ? previous.filter(s => s !== name) : [...previous, name])} empty={capabilities ? "No capabilities in this workspace." : "Loading…"} />
-            )}
-            {capabilityError && <p className="error">Could not load capabilities: {capabilityError}</p>}
             <TextField label="Note" hint="Only you see this." value={note} onChange={setNote} maxLength={noteMax} />
             <details className="field-help disclosure">
               <summary>
@@ -324,8 +298,8 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
             </details>
             <p className="check-note info">
               <ArrowRightLeft size={14} strokeWidth={2} aria-hidden />
-              {audience === "capabilities" ? (
-                <span>{onlyFor.length ? <>Only scouts with {onlyFor.join(", ")} get it.</> : "No one gets it until you tick a capability."} Easier: add keys on the capability’s own page.</span>
+              {hidden ? (
+                <span>Hidden from bots: no bot or sideworker gets it, not even as a placeholder. A scout gets it only if you allow scouts to use it, and a bot names it on a Run card you approve.</span>
               ) : (
                 <span>
                   Bots get {env.trim() ? <code>{env.trim()}={placeholder}</code> : "a placeholder in its variable"}. On requests to {hostList.length ? <code>{hostList[0]}</code> : "its hosts"}

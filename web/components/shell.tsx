@@ -10,6 +10,7 @@ import { petState, withWorkers } from "./bot-state";
 import { overBudget } from "./workspace-resources";
 import { focusPage, NARROW_SHELL } from "./layout";
 import { Link } from "./link";
+import { OldScoutsNotice } from "./scouts";
 
 interface NavEntry {
   label: string;
@@ -49,7 +50,7 @@ const houseNav = (house: string, view: WorkspaceView | undefined, waiting: numbe
     { label: "Connectors", icon: Globe, path: workspacePath(house, "connectors") },
     { label: "Shared Skills", icon: BookOpen, path: workspacePath(house, "skills") },
     ...(on.sideworkers ? [{ label: "Sideworkers", icon: Pickaxe, path: workspacePath(house, "sideworkers") }] : []),
-    ...(on.scouts ? [{ label: "Scouts", icon: Compass, path: workspacePath(house, "scouts"), also: [workspacePath(house, "capabilities")] }] : []),
+    ...(on.scouts ? [{ label: "Scouts", icon: Compass, path: workspacePath(house, "scouts") }] : []),
     ...(previewSwitch(view ?? {}) ? [{ label: "Previews", icon: AppWindow, path: workspacePath(house, "previews") }] : []),
     { label: "Network", icon: Globe, path: workspacePath(house, "network"), ...(temporary ? { badge: { count: temporary, label: `${temporary} temporary` } } : {}) },
     { label: "Resources", icon: Gauge, path: workspacePath(house, "resources"), ...(over ? { badge: { label: "over capacity", danger: true } } : {}) },
@@ -225,6 +226,7 @@ export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTh
         </div>
       </header>
       <main className="content" tabIndex={-1}>
+        <OldScoutsNotice />
         {problem && (
           <div className="shell-notice">
             <div className="banner danger" role="alert">

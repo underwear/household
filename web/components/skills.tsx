@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, FileCode2, FileText, Plus, RotateCcw, Trash2 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { capabilityApi } from "../scout-api";
 import { api, type BuiltinSkill, type SkillEntry, type SkillFile } from "../api";
 import { Dialog, useDialog } from "./dialog";
 import { TextField } from "./fields";
@@ -93,12 +92,10 @@ export function SkillPreview({ content, parseFrontmatter = true }: { content: st
  * when the workspace has none of its own. Unsaved edits are kept in the browser per file (sessionStorage), and a
  * save says which revision it replaces, so a bot's edit in the meantime is not overwritten.
  */
-export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout, worker = false, notify, initial }: {
+export function SkillsPage({ house, pet, title = pet, worker = false, notify, initial }: {
   house: string;
   /** A bot's Skills tab: its own skills; a line says what else it has (the workspace's, Household's). */
   pet?: string;
-  /** A capability's skills: copied into every scout that has it. */
-  capability?: string;
   /** The bot's title, as the tab says it. */
   title?: string;
   /** The bot is a sideworker: its directory is a project, whose skills are the project's, not its own. */
@@ -107,7 +104,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
   /** What is there, as if already loaded, and whether the built-in skills' dialog is open (tests render the page with it). */
   initial?: { entries: SkillEntry[]; builtin: BuiltinSkill[]; builtinOpen?: boolean };
 }) {
-  const scope = scout ? `${house}/capability/${scout}` : pet ? `${house}/${pet}` : house;
+  const scope = pet ? `${house}/${pet}` : house;
   const [skillDirectory, setSkillDirectory] = useState<string>();
   const [sharedNames, setSharedNames] = useState<Set<string>>();
   // Household's own skills: a dialog on the workspace's page, counted on a bot's tab.
@@ -120,23 +117,22 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
   }, []);
   const files = useMemo(() => ({
     list: async () => {
-      if (scout) return capabilityApi.skills(house, scout);
       if (!pet) return api.skills(house);
       const result = await api.petSkills(house, pet);
       setSkillDirectory(result.path);
       return result.entries;
     },
-    read: (path: string) => scout ? capabilityApi.skill(house, scout, path) : pet ? api.petSkillFile(house, pet, path) : api.skillFile(house, path),
-    save: (path: string, content: string, revision: string | null) => scout ? capabilityApi.saveSkill(house, scout, path, content, revision) : pet ? api.saveBotSkillFile(house, pet, path, content, revision) : api.saveSkillFile(house, path, content, revision),
-    delete: (path: string, revision: string) => scout ? capabilityApi.deleteSkill(house, scout, path, revision) : pet ? api.deleteBotSkillFile(house, pet, path, revision) : api.deleteSkillFile(house, path, revision),
-  }), [house, pet, scout]);
+    read: (path: string) => pet ? api.petSkillFile(house, pet, path) : api.skillFile(house, path),
+    save: (path: string, content: string, revision: string | null) => pet ? api.saveBotSkillFile(house, pet, path, content, revision) : api.saveSkillFile(house, path, content, revision),
+    delete: (path: string, revision: string) => pet ? api.deleteBotSkillFile(house, pet, path, revision) : api.deleteSkillFile(house, path, revision),
+  }), [house, pet]);
   useEffect(() => {
-    if (!pet && !scout) return;
+    if (!pet) return;
     let active = true;
     // A bot's skill named as one of the workspace's: the harness sees two, so say so.
     api.skills(house).then(rows => { if (active) setSharedNames(new Set(skillsOf(rows).filter(skill => skill.files.some(({ path }) => path === `${skill.name}/SKILL.md`)).map(skill => skill.name))); }, () => {});
     return () => { active = false; };
-  }, [house, pet, scout]);
+  }, [house, pet]);
   const [entries, setEntries] = useState<SkillEntry[]>(initial?.entries ?? []);
   const [descriptions, setDescriptions] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(!initial);
@@ -248,7 +244,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
       if (contentRef.current === next.content) sessionStorage.removeItem(draftKey(scope, file.path));
       else sessionStorage.setItem(draftKey(scope, file.path), JSON.stringify({ content: contentRef.current, revision: next.revision }));
       setFile(next);
-      notify(`${file.path} saved ${scout ? `for capability ${scout}` : pet ? `for ${pet}` : `for every bot in ${house}`}`);
+      notify(`${file.path} saved ${pet ? `for ${pet}` : `for every bot in ${house}`}`);
       await refresh();
       if (file.path.endsWith("/SKILL.md")) void describe([file.path.split("/")[0]!]);
     } catch (e) {
@@ -275,7 +271,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     file &&
     dialog.open({
       title: `Delete ${file.path}?`,
-      body: scout ? "This file is removed from the capability’s skills." : pet ? `This file is removed from ${pet}’s workspace.` : "Every bot in the workspace loses this file.",
+      body: pet ? `This file is removed from ${pet}’s workspace.` : "Every bot in the workspace loses this file.",
       confirmLabel: "Delete file",
       danger: true,
       onConfirm: async () => {
@@ -291,7 +287,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
   const removeSkill = (skill: Skill) =>
     dialog.open({
       title: `Delete the skill ${skill.name}?`,
-      body: `${skill.files.length === 1 ? "Its file goes" : `All ${skill.files.length} of its files go`} ${scout ? "from the capability’s skills" : pet ? `from ${pet}’s workspace` : "for every bot in the workspace"}.`,
+      body: `${skill.files.length === 1 ? "Its file goes" : `All ${skill.files.length} of its files go`} ${pet ? `from ${pet}’s workspace` : "for every bot in the workspace"}.`,
       confirmLabel: "Delete skill",
       danger: true,
       onConfirm: async () => {
@@ -318,7 +314,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
   const fileName = file?.path.split("/").slice(1).join("/");
   const markdownFile = !!file && isMarkdown(file.path);
   // A bot's: where its own are, and what else its harness sees (the workspace's and Household's, on Shared Skills).
-  const hint = scout ? <>Copied into every scout that has this capability, with the workspace’s <Link href={workspacePath(house, "skills")} className="text-link">Shared Skills</Link> and Household’s built-in ones.</> : pet ? (
+  const hint = pet ? (
     <>
       {worker ? "The project's, in its working directory" : `Only ${title} has them, whatever its harness`}
       {skillDirectory && <>: <span className="mono">{skillDirectory}</span></>}.{" "}
@@ -331,16 +327,16 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     `Shared by every bot in ${house}. Bots can edit them too.`
   );
   const newSkill = !loading && skills.length > 0 && <button className="btn small" onClick={() => setAdding({})}>+ New skill</button>;
-  // The workspace's page only (a bot's and a capability's say in their hint what else they get): a button in the
+  // The workspace's page only (a bot's says in its hint what else it gets): a button in the
   // page's head, a link in the empty state; the same dialog either way.
-  const builtinButton = (look: "btn" | "text-btn plain text-link") => !pet && !scout && builtin.length > 0 && (
+  const builtinButton = (look: "btn" | "text-btn plain text-link") => !pet && builtin.length > 0 && (
     <button type="button" className={look} aria-haspopup="dialog" onClick={() => setBuiltinOpen(true)}>
       Built-in skills ({builtin.length})
     </button>
   );
   const body = (
     <>
-      <Section width="wide" title={scout ? "Skills" : pet && (worker ? "Project" : "Personal")} hint={hint} actions={(pet || scout) && newSkill}>
+      <Section width="wide" title={pet && (worker ? "Project" : "Personal")} hint={hint} actions={pet && newSkill}>
         {loading ? (
           <div className="skills-blank">
             <p className="hint">Loading skills…</p>
@@ -348,7 +344,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
         ) : skills.length === 0 ? (
           <div className="skills-blank">
             <BookOpen size={28} strokeWidth={1.5} aria-hidden />
-            <span className="strong">{scout ? "No skills for this capability yet" : pet ? worker ? "No project skills here yet" : `${title} has no skills of its own yet` : `No skills in ${house} yet`}</span>
+            <span className="strong">{pet ? worker ? "No project skills here yet" : `${title} has no skills of its own yet` : `No skills in ${house} yet`}</span>
             <p className="hint">A skill is a folder with a SKILL.md.</p>
             {error && <p className="error">{error}</p>}
             <button className="btn primary" onClick={() => setAdding({})}>
@@ -484,7 +480,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
       {dialog.element}
     </>
   );
-  return pet || scout ? (
+  return pet ? (
     body
   ) : (
     <Page

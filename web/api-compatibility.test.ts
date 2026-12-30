@@ -13,12 +13,10 @@ test("renamed bot and harness controls preserve daemon endpoints and serialized 
     const harness = { agent: "claude-code-tmux", model: "default", key: "provider" };
     await scoutApi.agent("my workspace");
     await scoutApi.setHarness("my workspace", harness);
-    await scoutApi.update("my workspace", "helper", { agent: undefined });
     await api.updateBot("my workspace", "my/bot", harness);
     expect(requests).toEqual([
       { url: "/api/houses/my%20workspace/scout-agent", method: "GET" },
       { url: "/api/houses/my%20workspace/scout-agent", method: "PUT", body: harness },
-      { url: "/api/houses/my%20workspace/scouts/helper", method: "PATCH", body: { agent: null } },
       { url: "/api/houses/my%20workspace/pets/my%2Fbot", method: "PATCH", body: harness },
     ]);
   } finally {
