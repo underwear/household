@@ -12,9 +12,9 @@ name: Images
 # labelled with that commit: write access to the registry alone cannot make that. A tag of another commit is refused,
 # since its attestations name that commit. Where more is known it must agree too: this run's own digests (artifacts an
 # earlier attempt left) and, for a dispatch on a released tag, that release's release-images.json. A leg whose
-# per-arch tag is attested at this commit is kept, not built again; one with no valid attestation at all (its
+# per-arch tag is attested at this commit is kept, not built again; one GitHub confirms has no attestation at all (its
 # attestation failed, or it was pushed by hand) is built over, since nothing adopts an unattested digest; one attested
-# at another commit is refused. A merge whose tag is exactly the legs' digests is kept, the index it made or kept
+# at another commit, or whose attestations cannot be listed or verified (an outage: rerun), is refused. A merge whose tag is exactly the legs' digests is kept, the index it made or kept
 # recorded for the lock. These rules hold for this workflow file only: an older
 # images.yml dispatched at an older ref follows its own.
 #

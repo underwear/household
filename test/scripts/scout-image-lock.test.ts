@@ -96,7 +96,7 @@ test("parent: the harness image's arch as this run merged it, attested at the co
 });
 
 test("a scout leg is kept only when built on the parent this run verified", async () => {
-  const of = (parent: string | undefined) => legDone(registry({ [SCOUT]: scout() }), ATTESTED, { ...adoption(), image: SCOUT, arch: "arm64", ...(parent ? { parent } : {}) });
+  const of = (parent: string | undefined) => legDone(registry({ [SCOUT]: scout() }), ATTESTED, { ...adoption(), image: SCOUT, arch: "arm64", listed: async () => ({ ok: true, stdout: '{"attestations":[]}', stderr: "" }), ...(parent ? { parent } : {}) });
   expect(await of(`${REGISTRY}/${HARNESS}@${D("3")}`)).toBe(D("8"));
   await expect(of(`${REGISTRY}/${HARNESS}@${D("e")}`)).rejects.toThrow(`built on ${REGISTRY}/${HARNESS}@${D("3")}, not ${REGISTRY}/${HARNESS}@${D("e")}`);
 });
@@ -233,4 +233,34 @@ test("released: only a missing release or asset is absence; any other failure st
   await expect(of(gh({ "release-images.json": lock, "release-scout-images.json": `${scouts} `, SHA256SUMS: sums }))).rejects.toThrow("release-scout-images.json of release v1.2.3 does not match its line in SHA256SUMS");
   await expect(of(gh({ "release-images.json": lock, "release-scout-images.json": scouts, SHA256SUMS: `${sum(lock)}  release-images.json\n` }))).rejects.toThrow("release-scout-images.json of release v1.2.3 does not match");
   await expect(of(gh({ "release-images.json": lock }))).rejects.toThrow("publishes release-images.json without a SHA256SUMS");
+});
+
+test("released: a lock the release's SHA256SUMS lists but that cannot be found is an error, not an older release", async () => {
+  const lock = formatImageLock(HARNESS_LOCK), scouts = formatScoutImageLock(SCOUT_LOCK);
+  const both = `${sum(lock)}  release-images.json\n${sum(scouts)}  release-scout-images.json\n`;
+  const of = (fake: Gh) => downloadReleased(fake, { repo: "underwear/household", tag: "v1.2.3", dir: tempDir() });
+  await expect(of(gh({ "release-images.json": lock, SHA256SUMS: both }))).rejects.toThrow("release v1.2.3's SHA256SUMS lists release-scout-images.json, but it could not be found");
+  await expect(of(gh({ "release-scout-images.json": scouts, SHA256SUMS: both }))).rejects.toThrow("lists release-images.json, but it could not be found");
+  // An older release, whose SHA256SUMS names no scout lock: its image lock alone, as before.
+  expect(await of(gh({ "release-images.json": lock, SHA256SUMS: `${sum(lock)}  release-images.json\n` }))).toEqual(["release-images.json"]);
+  // A release that publishes neither lock (older still), its SHA256SUMS naming only its archives.
+  expect(await of(gh({ SHA256SUMS: "abc  household-v1.2.3-linux-x64.tar.gz\n" }))).toEqual([]);
+});
+
+test("a dispatch's published scout lock must be this release's whole: its version, registry, commit and image set", async () => {
+  const images = { [HARNESS]: harness(), [SCOUT]: scout() };
+  const check = (releasedScouts: ScoutImageLock) => scoutsPublished(registry(images), ATTESTED, { ...adoption(), images: [SCOUT], releasedScouts });
+  const lock = (releasedScouts: ScoutImageLock) => scoutLockFor(registry(images), ATTESTED, { ...adoption(), images: [SCOUT], harnessLock: HARNESS_LOCK, releasedScouts });
+  expect(await check(SCOUT_LOCK)).toBe(true);
+  expect(await lock(SCOUT_LOCK)).toEqual(SCOUT_LOCK);
+  const wrong: [ScoutImageLock, string][] = [
+    [{ ...SCOUT_LOCK, version: "9.9.9" }, "it is of release 9.9.9, not 1.2.3"],
+    [{ ...SCOUT_LOCK, registry: "ghcr.io/other" }, "it names registry ghcr.io/other, not ghcr.io/underwear"],
+    [{ ...SCOUT_LOCK, revision: "e".repeat(40) }, `its images were built from ${"e".repeat(40)}, not ${COMMIT}`],
+    [{ ...SCOUT_LOCK, images: { ...SCOUT_LOCK.images, "household-scout-b": { ...SCOUT_LOCK.images[SCOUT]!, parent: "household-agent-b" } } }, `it locks ${SCOUT}, household-scout-b, not ${SCOUT}`],
+  ];
+  for (const [released, words] of wrong) {
+    await expect(check(released)).rejects.toThrow(`the release's published scout lock is not this release's (${words})`);
+    await expect(lock(released)).rejects.toThrow(`the release's published scout lock is not this release's (${words})`);
+  }
 });

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { attested, compileWithLock, ghAttestArgv, legDone, lockDigests, lockFor, mergedAlready, missingFromBinary, published, readIndex, releaseLock, REVISION_LABEL, SIGNER_WORKFLOW, type Attest, type ImageTools } from "../../scripts/image-lock";
+import { attestationCount, attested, compileWithLock, ghAttestArgv, ghListedArgv, legDone, lockDigests, lockFor, mergedAlready, missingFromBinary, published, readIndex, releaseLock, REVISION_LABEL, SIGNER_WORKFLOW, type Attest, type ImageTools, type Listed } from "../../scripts/image-lock";
 import { formatImageLock, type ImageLock } from "../../src/core/image-lock";
 import { tempDir } from "../helpers";
 
@@ -146,26 +146,54 @@ test("attested: every verified attestation must name the commit, images.yml of t
   await expect(attested(async () => ({ ok: true, stdout: "[]", stderr: "" }), `${REGISTRY}/${IMAGE}`, D("1"), COMMIT)).rejects.toThrow("provenance: not understood");
 });
 
-test("leg: an arch's tag that does not exist, or has no valid attestation, is built (over it); one attested at the commit is kept; another commit's or a digest other than this run's is refused", async () => {
-  const of = (legs: Record<string, string> | undefined, { dir = digests(), attest = ATTESTED as Attest, revision = COMMIT } = {}) =>
-    legDone(registry({ [IMAGE]: { ...built(revision), ...(legs ? { legs } : { legs: {} }) } }), attest, { registry: REGISTRY, tag: "v1.2.3", commit: COMMIT, image: IMAGE, arch: "arm64", digests: dir });
+/** GitHub's list of a digest's attestations (`gh api repos/<repo>/attestations/<digest>`): `count` of them, or a failure. */
+const listing = (count: number | "503" | "garbage"): Listed & { asked: string[] } => {
+  const asked: string[] = [];
+  const fake = (async (digest: string) => {
+    asked.push(digest);
+    if (count === "503") return { ok: false, stdout: "", stderr: "gh: HTTP 503: Service Unavailable\n" };
+    if (count === "garbage") return { ok: true, stdout: "<html>", stderr: "" };
+    return { ok: true, stdout: JSON.stringify({ attestations: Array.from({ length: count }, () => ({ bundle: {} })) }), stderr: "" };
+  }) as Listed & { asked: string[] };
+  fake.asked = asked;
+  return fake;
+};
+
+test("leg: an arch's tag that does not exist, or that GitHub confirms has no attestation at all, is built (over it); one attested at the commit is kept; anything else is refused", async () => {
+  const of = (legs: Record<string, string> | undefined, { dir = digests(), attest = ATTESTED as Attest, revision = COMMIT, listed = listing(0) as Listed } = {}) =>
+    legDone(registry({ [IMAGE]: { ...built(revision), ...(legs ? { legs } : { legs: {} }) } }), attest, { registry: REGISTRY, tag: "v1.2.3", commit: COMMIT, image: IMAGE, arch: "arm64", digests: dir, listed });
   expect(await of(undefined)).toBeUndefined();
   expect(await of({ arm64: D("3") }, { dir: digests(OURS) })).toBe(D("3"));
   expect(await of({ arm64: D("3") })).toBe(D("3"));
   await expect(of({ arm64: D("8") }, { dir: digests(OURS) })).rejects.toThrow(`${D("8")}, not the ${D("3")} this run pushed`);
   // Attested at another commit: another release's, never pushed over.
-  await expect(of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER } }) })).rejects.toThrow(`${REGISTRY}/${IMAGE}:v1.2.3-arm64 exists already, attested at commit ${OTHER}, not ${COMMIT}: another release's images are never pushed over`);
-  // No valid attestation at all (an attestation that failed, a tag pushed by hand, one by another workflow or runner,
-  // or under another image's name): built and pushed over, since nothing adopts an unattested digest.
-  expect(await of({ arm64: D("3") }, { attest: attestations({}) })).toBeUndefined();
-  expect(await of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER, signer: "someone/household/.github/workflows/images.yml" } }) })).toBeUndefined();
-  expect(await of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER, runner: "self-hosted" } }) })).toBeUndefined();
-  expect(await of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER, name: `${REGISTRY}/household-agent-b` } }) })).toBeUndefined();
+  await expect(of({ arm64: D("3") }, { attest: attestations({ [D("3")]: { commit: OTHER } }), listed: listing(1) })).rejects.toThrow(`${REGISTRY}/${IMAGE}:v1.2.3-arm64 exists already, attested at commit ${OTHER}, not ${COMMIT}: another release's images are never pushed over`);
+  // Confirmed absence (an attestation that failed, a tag pushed by hand): built and pushed over, since nothing adopts
+  // an unattested digest.
+  const none = listing(0);
+  expect(await of({ arm64: D("3") }, { attest: attestations({}), listed: none })).toBeUndefined();
+  expect(none.asked).toEqual([D("3")]);
+  // Attestations GitHub holds that this run cannot verify at this commit (another workflow, runner or image name): refused.
+  for (const entry of [{ commit: OTHER, signer: "someone/household/.github/workflows/images.yml" }, { commit: OTHER, runner: "self-hosted" }, { commit: OTHER, name: `${REGISTRY}/household-agent-b` }]) {
+    await expect(of({ arm64: D("3") }, { attest: attestations({ [D("3")]: entry }), listed: listing(1) })).rejects.toThrow("exists already with 1 attestation(s), none verified as images.yml's");
+  }
+  // An outage: verification and the list both answer 503. Can't tell is never "none": refused, to be rerun.
+  const outage: Attest = async () => ({ ok: false, stdout: "", stderr: "gh: HTTP 503: Service Unavailable\n" });
+  await expect(of({ arm64: D("3") }, { attest: outage, listed: listing("503") })).rejects.toThrow("could not be listed (gh: HTTP 503: Service Unavailable)");
+  await expect(of({ arm64: D("3") }, { attest: outage, listed: listing("garbage") })).rejects.toThrow("GitHub's answer is not JSON");
   // Still refused when this run pushed another digest under it, attested or not.
   await expect(of({ arm64: D("8") }, { dir: digests(OURS), attest: attestations({}) })).rejects.toThrow(`${D("8")}, not the ${D("3")} this run pushed`);
   await expect(of({ arm64: D("3") }, { revision: OTHER })).rejects.toThrow(`exists already, labelled with ${OTHER}, not ${COMMIT}`);
   // The amd64 manifest under the arm64 tag: its config says amd64.
   await expect(of({ arm64: D("1") })).rejects.toThrow(`is listed as linux/arm64, but its config says linux/amd64`);
+});
+
+test("attestationCount: a number only from a successful, understood answer", async () => {
+  expect(await attestationCount(listing(0), D("3"))).toBe(0);
+  expect(await attestationCount(listing(2), D("3"))).toBe(2);
+  await expect(attestationCount(listing("503"), D("3"))).rejects.toThrow("whether it has any cannot be told");
+  await expect(attestationCount(async () => ({ ok: true, stdout: "{}", stderr: "" }), D("3"))).rejects.toThrow("not understood");
+  expect(ghListedArgv(D("3"))).toEqual(["gh", "api", `repos/underwear/household/attestations/${D("3")}`]);
 });
 
 test("merged: no tag yet is made from the legs; an existing tag must be exactly this run's legs; leg files must hold digests", async () => {

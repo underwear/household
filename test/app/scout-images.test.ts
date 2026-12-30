@@ -180,3 +180,16 @@ test("the standard scout image's lines in house images: pinned, built here or un
   expect(await run(false, [scout(pinned, "mismatch")])).toMatchObject({ failed: true, pulled: [] });
   expect((await run(false, [scout({ kind: "unavailable", reason: "why" })])).lines.at(-1)).toBe("✗ standard scout image of x: why");
 });
+
+test("a checkout at the release tag says so when the published scout lock's build time is in the future, as CI refuses it", async () => {
+  const { root, scout, parent } = await checkout();
+  const future = { ...SCOUTS, images: { [SCOUT]: { ...SCOUTS.images[SCOUT]!, platforms: { ...SCOUTS.images[SCOUT]!.platforms, arm64: { ...SCOUTS.images[SCOUT]!.platforms.arm64, builtAt: "2099-01-01T00:00:00Z" } } } } };
+  const of = (lock: ScoutImageLock, now: number) => {
+    const site = downloads(release(formatScoutImageLock(lock)));
+    return scoutImageSources({ compiled: false, root, version: "1.0.0", arch: "arm64", env: site.env, fetchImpl: site.fetchImpl, now: () => now })(SCOUT, scout, parent);
+  };
+  expect(await of(future, Date.parse("2026-12-30T12:00:00Z"))).toEqual({ kind: "unavailable", reason: `release v1.0.0's published scout image lock cannot be believed: ${SCOUT} for arm64 says it was built at 2099-01-01T00:00:00Z, in the future` });
+  expect(await of(SCOUTS, Date.parse("2026-12-30T12:00:00Z"))).toMatchObject({ kind: "pinned" });
+  // Within the skew: believed.
+  expect(await of(SCOUTS, Date.parse("2026-12-30T09:55:00Z"))).toMatchObject({ kind: "pinned" });
+});

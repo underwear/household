@@ -12,7 +12,8 @@
 //     not exist yet; refuses (exit 1) a tag that exists and is not adopted.
 //   leg <registry> <tag> <commit> <image> <arch> --digests <dir>
 //     `skip=true` and `digest=` when the arch's tag exists and is attested at <commit> (and is this run's digest, when it
-//     has one), `skip=false` when it does not exist or has no valid attestation (built and pushed over); refuses one
+//     has one), `skip=false` when it does not exist or GitHub confirms it has no attestation at all (built and pushed
+//     over); refuses one whose attestations cannot be listed or verified, or
 //     that is not this run's digest, or is attested at another commit.
 //   merged <registry> <tag> <image> --digests <dir>
 //     `exists=true` and `index=` when the image's tag exists and its index names exactly this run's two leg digests (each
@@ -70,11 +71,16 @@ export async function downloadReleased(gh: Gh, { repo, tag, dir }: { repo: strin
   };
   const present: string[] = [];
   for (const file of RELEASED_LOCKS) if (await fetchOne(file)) present.push(file);
-  if (present.length === 0) return present;
-  if (!(await fetchOne("SHA256SUMS"))) throw new Error(`release ${tag} publishes ${present.join(", ")} without a SHA256SUMS`);
-  const lines = readFileSync(join(dir, "SHA256SUMS"), "utf8").split("\n").map((line) => line.trim().split(/\s+\*?/));
-  for (const file of present) {
+  const summed = await fetchOne("SHA256SUMS");
+  const lines = summed ? readFileSync(join(dir, "SHA256SUMS"), "utf8").split("\n").map((line) => line.trim().split(/\s+\*?/)) : [];
+  for (const file of RELEASED_LOCKS) {
     const expected = lines.find((parts) => parts[1] === file)?.[0];
+    // Listed but not there: the release published it, so its absence is no older release's, and is refused.
+    if (!present.includes(file)) {
+      if (expected) throw new Error(`release ${tag}'s SHA256SUMS lists ${file}, but it could not be found: a dispatch compares with what was published, so it stops`);
+      continue;
+    }
+    if (!summed) throw new Error(`release ${tag} publishes ${present.join(", ")} without a SHA256SUMS`);
     const actual = new Bun.CryptoHasher("sha256").update(readFileSync(join(dir, file))).digest("hex");
     if (!expected || expected !== actual) throw new Error(`${file} of release ${tag} does not match its line in SHA256SUMS`);
   }
@@ -82,6 +88,29 @@ export async function downloadReleased(gh: Gh, { repo, tag, dir }: { repo: strin
 }
 
 export const ghCli: Gh = (args) => spawned(["gh", ...args]);
+/** `gh api` of the attestations GitHub holds for a digest in this repository, as CI runs it. */
+export const ghListedArgv = (digest: string): string[] => ["gh", "api", `repos/${SOURCE_REPO}/attestations/${digest}`];
+export const ghListed: Listed = (digest) => spawned(ghListedArgv(digest));
+
+/**
+ * The attestations GitHub holds for a digest in this repository: `gh api repos/<repo>/attestations/<digest>` (its exit
+ * status and JSON: `{"attestations": [...]}`). What decides whether an existing tag may be built over.
+ */
+export type Listed = (digest: string) => Promise<Answer>;
+
+/**
+ * How many attestations GitHub holds for `digest`: a number only when it answered and the answer is understood. Any
+ * other answer (a failure, an outage, something else) throws: "can't tell" is never "none".
+ */
+export async function attestationCount(listed: Listed, digest: string): Promise<number> {
+  const answer = await listed(digest);
+  if (!answer.ok) throw new Error(`the attestations of ${digest} could not be listed (${answer.stderr.trim().split("\n")[0] ?? ""}): whether it has any cannot be told, so nothing is built over it; rerun. If GitHub answers that it has none as an error, remove the tag by hand and rerun`);
+  let value: unknown;
+  try { value = JSON.parse(answer.stdout); } catch { throw new Error(`the attestations of ${digest}: GitHub's answer is not JSON, so whether it has any cannot be told; rerun`); }
+  const parsed = z.object({ attestations: z.array(z.unknown()) }).safeParse(value);
+  if (!parsed.success) throw new Error(`the attestations of ${digest}: GitHub's answer is not understood, so whether it has any cannot be told; rerun`);
+  return parsed.data.attestations.length;
+}
 
 /** The repository and workflow whose attestations alone count. */
 export const SOURCE_REPO = "underwear/household";
@@ -274,11 +303,14 @@ export async function published(tools: ImageTools, attest: Attest, { images, ...
 /**
  * `leg`: the digest of this arch's tag when it exists already and is attested by images.yml at `commit` and labelled
  * with it (and is this run's digest, when it has one): kept, not built again. Undefined when it does not exist, or
- * exists with no valid attestation at all (a push whose attestation failed, a per-arch tag pushed by hand): built and
- * pushed over, which is safe since nothing ever adopts an unattested digest. Throws for a tag other than this run's own
- * digest, and for one attested by images.yml at another commit (another release's).
+ * exists and GitHub's list of its attestations (`listed`) answers, understood, that it has none (a push whose
+ * attestation failed, a per-arch tag pushed by hand): built and pushed over, which is safe since nothing ever adopts an
+ * unattested digest. Throws for a tag other than this run's own digest, for one attested by images.yml at another
+ * commit (another release's), for one with attestations this run cannot verify at `commit`, and whenever the list
+ * cannot be had or understood (an outage: rerun). If GitHub ever answers "none" as an error, such a tag is removed by
+ * hand before the rerun.
  */
-export async function legDone(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests, parent }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string; parent?: string }): Promise<string | undefined> {
+export async function legDone(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests, parent, listed }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string; parent?: string; listed: Listed }): Promise<string | undefined> {
   const ref = `${registry}/${image}:${tag}-${arch}`;
   const text = await inspect(tools, ref);
   if (text === undefined) return undefined;
@@ -288,9 +320,13 @@ export async function legDone(tools: ImageTools, attest: Attest, { registry, tag
   const repository = `${registry}/${image}`;
   const ok = await attested(attest, repository, pushed, commit).then(() => true, () => false);
   if (!ok) {
+    // Built over only when GitHub confirms this digest has no attestation at all; an outage, an answer not understood,
+    // or attestations this run cannot verify at this commit stop the run instead (a rerun asks again).
+    const count = await attestationCount(listed, pushed);
+    if (count === 0) return undefined;
     const other = (await attestedAt(attest, repository, pushed)).find((each) => each !== commit);
     if (other) throw new Error(`${ref} exists already, attested at commit ${other}, not ${commit}: another release's images are never pushed over`);
-    return undefined;
+    throw new Error(`${ref} exists already with ${count} attestation(s), none verified as images.yml's at ${commit}: it is not built over. If a lookup failed, rerun; if the tag is really not this release's, remove it from the package by hand and rerun`);
   }
   const { revision, labels } = await readArch(tools, repository, pushed, arch);
   if (revision !== commit) throw new Error(`${ref} exists already, labelled with ${revision ?? "no commit"}, not ${commit}`);
@@ -396,11 +432,28 @@ async function adoptScout(tools: ImageTools, attest: Attest, image: string, foun
 }
 
 /**
+ * Why a release's published scout lock (`released`, a dispatch's) is not this release's, or undefined when it is: its
+ * version the tag's, its registry and commit this run's, and exactly the scout images this run builds.
+ */
+export function releasedScoutsProblem(released: ScoutImageLock, { tag, registry, commit, images }: { tag: string; registry: string; commit: string; images: readonly string[] }): string | undefined {
+  const version = /^v(\d+\.\d+\.\d+)$/.exec(tag)?.[1];
+  if (released.version !== version) return `it is of release ${released.version ?? "none"}, not ${version ?? tag}`;
+  if (released.registry !== registry) return `it names registry ${released.registry ?? "none"}, not ${registry}`;
+  if (released.revision !== commit) return `its images were built from ${released.revision ?? "nothing"}, not ${commit}`;
+  const have = Object.keys(released.images).sort().join(", "), want = [...images].sort().join(", ");
+  if (have !== want) return `it locks ${have || "nothing"}, not ${want}`;
+  return undefined;
+}
+const refuseReleased = (problem: string) => new Error(`the release's published scout lock is not this release's (${problem}): a dispatch compares with what was published, so it stops`);
+
+/**
  * `scout-check`: true when every scout image's tag exists and is adopted (`adoptScout`, on its harness image as adopted
  * at its tag), false when some do not exist yet; throws for one not adopted, and for one whose harness image's tag is
  * missing or not adopted.
  */
 export async function scoutsPublished(tools: ImageTools, attest: Attest, { images, releasedScouts, ...adoption }: Adoption & { images: readonly string[]; releasedScouts?: ScoutImageLock }): Promise<boolean> {
+  const problem = releasedScouts && releasedScoutsProblem(releasedScouts, { ...adoption, images });
+  if (problem) throw refuseReleased(problem);
   let all = true;
   for (const image of images) {
     if (!SCOUT_IMAGE_NAME.test(image)) throw new Error(`${image}: not a scout image's name`);
@@ -421,6 +474,8 @@ export async function scoutLockFor(tools: ImageTools, attest: Attest, { images, 
   if (!version) throw new Error(`${adoption.tag}: not a release tag (vX.Y.Z)`);
   if (images.length === 0) throw new Error("no scout images named");
   if (harnessLock.version !== version || harnessLock.registry !== adoption.registry || harnessLock.revision !== adoption.commit) throw new Error("the image lock is not this run's: its version, registry or commit differ");
+  const problem = releasedScouts && releasedScoutsProblem(releasedScouts, { ...adoption, images });
+  if (problem) throw refuseReleased(problem);
   const locked: ScoutImageLock["images"] = {};
   for (const image of images) {
     if (!SCOUT_IMAGE_NAME.test(image)) throw new Error(`${image}: not a scout image's name`);
@@ -565,7 +620,7 @@ if (import.meta.main) {
       const oci = IMAGE_ARCHES.find((each) => each === arch);
       if (!image || !oci) fail("leg: <commit> <image> <amd64|arm64>");
       if (options.parent !== undefined && !/^[a-z0-9.\/:-]+@sha256:[0-9a-f]{64}$/.test(options.parent)) fail("--parent is not an image by digest");
-      const done = await legDone(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), image: image!, arch: oci!, ...(options.parent !== undefined ? { parent: options.parent } : {}) });
+      const done = await legDone(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), image: image!, arch: oci!, listed: ghListed, ...(options.parent !== undefined ? { parent: options.parent } : {}) });
       say("skip", done !== undefined);
       if (done) say("digest", done);
     } else if (command === "merged") {

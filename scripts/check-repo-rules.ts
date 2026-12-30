@@ -558,7 +558,7 @@ export function dockerfileHits(file: string, src: string, parent?: string): Hit[
       if (!stages.has(source.toLowerCase()) && !/^\d+$/.test(source) && !/@sha256:[0-9a-f]{64}$/.test(source)) hit("files from an image without a digest", line, text);
     }
     // npm runs packages' install scripts unless told not to: an unreviewed download and run.
-    if (parent !== undefined && /\bnpm\s+(?:ci|install|i)\b/.test(text) && !/--ignore-scripts\b/.test(text)) hit("npm installs without --ignore-scripts", line, text);
+    if (parent !== undefined && /\bnpm\s+(?:ci|install|i)\b/.test(text) && !/--ignore-scripts(?:=true)?(?=\s|$)/.test(text)) hit("npm installs without --ignore-scripts", line, text);
   }
   if (parent !== undefined && !last?.parent) hit(`its last FROM is not \${${parent}}, a global ARG declared once with no default`, last?.line ?? 1, last?.text ?? "");
   return hits;
@@ -1146,13 +1146,17 @@ function scoutFolderHits(root: string, pinned: Set<string>, args: Set<string> = 
   return hits;
 }
 
-/** A shell file's logical lines: a line ending in `\` goes on with the next, numbered by where it starts. */
+/**
+ * A shell file's logical lines: a line ending in `\`, or in a pipe or `&&`/`||` (the shell reads on), goes on with the
+ * next, numbered by where it starts.
+ */
 export function shellLines(src: string): { line: number; text: string }[] {
   const out: { line: number; text: string }[] = [];
   let current: { line: number; text: string } | undefined;
   for (const [index, raw] of src.split("\n").entries()) {
-    const continued = /\\$/.test(raw);
-    const text = continued ? raw.slice(0, -1) : raw;
+    const escaped = /\\$/.test(raw);
+    const continued = escaped || /(?:\|\|?|&&)\s*$/.test(raw);
+    const text = escaped ? raw.slice(0, -1) : raw;
     if (current) current.text += ` ${text}`;
     else current = { line: index + 1, text };
     if (!continued) { out.push(current); current = undefined; }

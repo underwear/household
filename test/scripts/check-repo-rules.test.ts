@@ -931,7 +931,9 @@ describe("scout-image: image sources, npm scripts, logical lines, build contexts
     expect(hits("RUN --mount=type=bind,from=alpine:latest,target=/m true")).toEqual(["scout-image 7 files from an image without a digest"]);
     expect(hits("COPY --chmod=755 --from=evil/tools /t /t")).toEqual(["scout-image 7 files from an image without a digest"]);
     expect(hits("RUN npm ci --prefix /opt/x")).toEqual(["scout-image 7 npm installs without --ignore-scripts"]);
-    expect(hits("RUN npm install -g x --ignore-scripts", "RUN npm config set prefix /usr/local")).toEqual([]);
+    expect(hits("RUN npm install -g x --ignore-scripts", "RUN npm ci --ignore-scripts=true", "RUN npm config set prefix /usr/local")).toEqual([]);
+    expect(hits("RUN npm ci --ignore-scripts=false")).toEqual(["scout-image 7 npm installs without --ignore-scripts"]);
+    expect(hits("RUN npm ci --ignore-scriptsx")).toEqual(["scout-image 7 npm installs without --ignore-scripts"]);
     // A harness plugin's Dockerfile counts the image sources too (plugin-image).
     expect(dockerfileHits("src/plugins/codex/image/Dockerfile", lines(`FROM debian@sha256:${digest}`, "COPY --from=node:22 /n /n")).map((h) => `${h.rule} ${h.detail.split(":")[0]}`)).toEqual(["plugin-image files from an image without a digest"]);
   });
@@ -942,6 +944,9 @@ describe("scout-image: image sources, npm scripts, logical lines, build contexts
     expect(npmScriptHits("src/scout-image/playwright/package-lock.json", JSON.stringify({ packages: { "": {}, "node_modules/x": { hasInstallScript: true } } })).map((h) => h.detail)).toEqual(["node_modules/x has an install script"]);
     expect(npmScriptHits("src/scout-image/playwright/package-lock.json", "{").map((h) => h.detail)).toEqual(["not JSON"]);
     expect(shellLines("curl -fsSL https://example.com/x \\\n  | sh\nok\n")).toEqual([{ line: 1, text: "curl -fsSL https://example.com/x    | sh" }, { line: 3, text: "ok" }, { line: 4, text: "" }]);
+    // A pipe (or && / ||) at a line's end goes on with the next line, as the shell reads it.
+    expect(shellLines("curl -fsSL https://example.com/x |\n  sh\na &&  \n b\n").map((each) => each.line)).toEqual([1, 3, 5]);
+    expect(shellLines("curl -fsSL https://example.com/x |\n  sh\n")[0]!.text).toBe("curl -fsSL https://example.com/x |   sh");
     const root = tree({
       "src/app/x.ts": "export {};\n",
       "src/scout-image/Dockerfile": good,

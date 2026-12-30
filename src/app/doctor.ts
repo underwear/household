@@ -146,7 +146,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   // Each harness's standard scout image, read-only (scouts do not use it yet): a pinned one and what msb holds of it.
   if (scoutImages) {
     const scouts = await scoutImageStatuses(scoutImagesOf(harnesses), scoutImages, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
-    findings.push(...scouts.filter((status) => status.source.kind !== "build").map(scoutImageStatusLine));
+    findings.push(...scouts.map(scoutImageStatusLine));
   }
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {

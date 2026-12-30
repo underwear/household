@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { imageArch, isPlaceholderLock, parseImageLock, type ImageLock } from "../core/image-lock";
-import { isPlaceholderScoutLock, parseScoutImageLock, pinnedScoutImage, scoutImageName, scoutLockProblem, type ScoutImageLock, type ScoutPin } from "../core/scout-image-lock";
+import { futureBuildProblem, isPlaceholderScoutLock, parseScoutImageLock, pinnedScoutImage, scoutImageName, scoutLockProblem, type ScoutImageLock, type ScoutPin } from "../core/scout-image-lock";
 import { runCommand } from "../infra/process";
 import { COMPILED } from "../infra/release";
 import { atRelease, builtLock, imageStatuses, LOCK_ASSET, releaseAssets, RELEASE_DOWNLOADS, type AssetLimits, type ImageStatus, type Run } from "./agent-images";
@@ -55,6 +55,8 @@ export interface ScoutSourceOptions {
   run?: Run;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  /** The clock a published lock's build times are judged by (`Date.now` unless a test says). */
+  now?: () => number;
 }
 
 /**
@@ -68,7 +70,7 @@ export interface ScoutSourceOptions {
  *   SHA256SUMS and against the image lock published with it; built here when they cannot be had.
  */
 export function scoutImageSources(options: ScoutSourceOptions = {}): (image: string, contextDir?: string, parentContext?: string) => Promise<ScoutImageSource> {
-  const { compiled = COMPILED, scoutLock = builtScoutLock, lock = builtLock, root = REPO_ROOT, version = VERSION, arch = process.arch, run = runCommand, env = process.env, fetchImpl = fetch } = options;
+  const { compiled = COMPILED, scoutLock = builtScoutLock, lock = builtLock, root = REPO_ROOT, version = VERSION, arch = process.arch, run = runCommand, env = process.env, fetchImpl = fetch, now = Date.now } = options;
   let published: Promise<ScoutImageLock | undefined> | undefined;
   return async (image, contextDir, parentContext) => {
     const oci = imageArch(arch);
@@ -92,6 +94,9 @@ export function scoutImageSources(options: ScoutSourceOptions = {}): (image: str
     } catch (error) { return { kind: "unavailable", reason: `its folder could not be checked against the release (${(error as Error).message})` }; }
     published ??= publishedScoutLock(version, env.HOUSEHOLD_DOWNLOADS || RELEASE_DOWNLOADS, fetchImpl);
     const lockOf = await published;
+    // A build time CI would refuse (in the future beyond the skew): said, not silently built around.
+    const future = lockOf && futureBuildProblem(lockOf, now());
+    if (future) return { kind: "unavailable", reason: `release v${version}'s published scout image lock cannot be believed: ${future}` };
     const pin = lockOf ? pinnedScoutImage(lockOf, image, oci) : undefined;
     return pin ? { kind: "pinned", pin, buildable: true } : { kind: "build" };
   };
