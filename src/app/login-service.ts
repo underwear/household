@@ -431,8 +431,29 @@ export function createLoginService(deps: LoginServiceDeps) {
     return { ...(holder?.holder === "daemon" ? { holder: holder.pid } : {}), ...(state.pid ? { servicePid: state.pid } : {}), loaded: state.loaded };
   }
 
-  return { status: async () => (await look()).view, install, remove, restart, probe, file };
+  /**
+   * What would start the Household of `pid` again if it stopped by itself (`house stop`): this login service (`ours`:
+   * whether Household's own file is at its place), another service of its manager (named), none, or `unknown` when its
+   * manager didn't answer clearly. Reads only.
+   */
+  async function supervising(pid: number): Promise<Supervision | undefined> {
+    if (!manager || !supervisor || !file) return undefined;
+    const state = await supervisor.state();
+    if (state.unknown) return { by: "unknown", why: state.unknown };
+    const ours = () => { const text = files.read(file); return text !== undefined && serviceMarked(text); };
+    if (state.pid === pid) return { by: "service", ours: ours() };
+    const owner = await supervisor.supervisorOf(pid);
+    if (owner === "unknown") return { by: "unknown", why: `which service runs Household (pid ${pid}) can't be told` };
+    if (!owner) return undefined;
+    if (owner.scope === "user" && owner.name === ownName) return { by: "service", ours: ours() };
+    return { by: "other", name: `the ${manager} ${owner.scope === "system" ? "system " : ""}service ${owner.name}` };
+  }
+
+  return { status: async () => (await look()).view, install, remove, restart, probe, supervising, file };
 }
+
+/** What runs a Household as its supervisor, and so starts it again when it exits (`LoginService.supervising`). */
+export type Supervision = { by: "service"; ours: boolean } | { by: "other"; name: string } | { by: "unknown"; why: string };
 
 export type LoginService = ReturnType<typeof createLoginService>;
 

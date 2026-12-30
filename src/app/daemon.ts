@@ -330,9 +330,9 @@ export interface DaemonDeps {
   /** Household's login service (app/login-service.ts), its status for `GET /api/service`; none: that route is not there. */
   loginService?: Pick<LoginService, "status">;
   /**
-   * Stops this daemon as a signal does (its whole graceful stop): the control socket's `/stop`, which `house service
-   * install` asks of a Household running outside the service, with the owner's word, before the service takes over.
-   * None: refused.
+   * Stops this daemon as a signal does (its whole graceful stop): the control socket's `/stop`, which `house stop` asks,
+   * and `house service install` of a Household running outside the service, with the owner's word, before the service
+   * takes over. None: refused.
    */
   stopSelf?: () => void;
   plugins?: {
@@ -3934,9 +3934,10 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       return apiOverControl(localApi.local, body);
     },
     /**
-     * Stops this daemon gracefully, as a signal does: `house service install`, the owner having confirmed it, stops a
-     * Household running outside the service before the service starts it (the CLI then waits for the lock, not this
-     * answer). Its stop begins once this has answered.
+     * Stops this daemon gracefully, as a signal does: `house stop`, and `house service install` (the owner having
+     * confirmed it) stopping a Household running outside the service before the service starts it. The CLI then waits
+     * for the lock and the process, not this answer. Its stop begins once this has answered. The owner's CLI alone: no
+     * `/api` route, so neither the admin nor a bot's tools reach it.
      */
     "/stop": async (body) => {
       if (!deps.stopSelf) throw new HouseholdError("this Household can't be stopped from here");
@@ -4625,8 +4626,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       // process, as a signal does, once its answer has gone out.
       // Its login service's status for the admin (changing it is the CLI's), made when first asked for.
       loginService: { status: async () => (await (loginService ??= machineLoginService({ platform: process.platform, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), fallbackHome: homedir() }))).status() },
-      // `house service install`'s stop of a Household running outside the service: as a signal does.
-      stopSelf: () => onSignal("asked to stop (house service install)"),
+      // `house stop`, and `house service install`'s stop of a Household running outside the service: as a signal does.
+      stopSelf: () => onSignal("asked to stop over the control socket (house stop or house service install)"),
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {

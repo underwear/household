@@ -403,3 +403,26 @@ test("GPT G: \"removed\" only once its manager confirms the job gone after the u
   m.deps.supervisor!.unload = async () => { m.asked.push("unload (still listed)"); };
   expect(await createLoginService(m.deps).remove()).toMatchObject({ done: "skipped", trouble: "its job wasn't confirmed gone" });
 });
+
+test("supervising (house stop): what would start the Household of a pid again, read only; this service by its own file or by hand, another service named, unknown on an unclear answer", async () => {
+  const cases: [Machine, unknown][] = [
+    // Nothing supervises it: a Household in a terminal or in the background.
+    [{ holder: { pid: 77, holder: "daemon" } }, undefined],
+    // The service's job runs it: Household's own file, or one set up by hand at its place.
+    [{ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 77 }, holder: { pid: 77, holder: "daemon" } }, { by: "service", ours: true }],
+    [{ files: { [PLIST]: BY_HAND }, state: { loaded: true, pid: 77 }, holder: { pid: 77, holder: "daemon" } }, { by: "service", ours: false }],
+    // systemd's own unit by the process's cgroup, though its MainPID is another (a wrapper).
+    [{ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, active: true, enabled: true, pid: 5 }, holder: { pid: 77, holder: "daemon" }, owner: { name: "household.service", scope: "user" } }, { by: "service", ours: true }],
+    [{ holder: { pid: 77, holder: "daemon" }, owner: { name: "my.own.household", scope: "user" } }, { by: "other", name: "the launchd service my.own.household" }],
+    [{ platform: "linux", holder: { pid: 77, holder: "daemon" }, owner: { name: "household.service", scope: "system" } }, { by: "other", name: "the systemd system service household.service" }],
+    [{ holder: { pid: 77, holder: "daemon" }, state: { loaded: false, unknown: "launchctl timed out" } }, { by: "unknown", why: "launchctl timed out" }],
+    [{ holder: { pid: 77, holder: "daemon" }, owner: "unknown" as unknown as Supervising }, { by: "unknown", why: "which service runs Household (pid 77) can't be told" }],
+  ];
+  for (const [options, expected] of cases) {
+    const m = machine(options);
+    expect(await m.service.supervising(77)).toEqual(expected as never);
+    expect(m.asked).toEqual([]); // nothing changed, nothing stopped
+  }
+  // Another system: nothing it knows of supervises it.
+  expect(await machine({ platform: "freebsd", holder: { pid: 77, holder: "daemon" } }).service.supervising(77)).toBeUndefined();
+});

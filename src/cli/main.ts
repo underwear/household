@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { homedir, tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
@@ -57,7 +58,8 @@ import { editOrRoute, type EditPlan } from "../app/config-writes";
 import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "./stores";
 import type { WriteGate } from "../infra/config-store";
 import { restoreMarkerProblem } from "../app/migrate-restore";
-import { holdInstanceLock } from "../infra/instance-lock";
+import { holdInstanceLock, lockHolder, pidState } from "../infra/instance-lock";
+import { askToStop, STOP_USAGE, stopHousehold, type StopCommandDeps } from "./stop";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
@@ -83,6 +85,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  step by step in the terminal instead (a sign-in, a workspace, a channel, a bot), and at
                                  its end offers to run Household when you log in (house service install; --yes: not asked)
   house start                    run the daemon in the foreground (stops on Ctrl-C or SIGTERM)
+${STOP_USAGE}
   house status                   daemon state, network subjects, bots, kept VMs and deletions
   house dashboard [--no-open]    sign in to the web UI: prints a one-time link (60 s) and opens it in the browser
   house reload                   check the config, then apply it to the running daemon
@@ -351,6 +354,21 @@ function serviceCommands(paths: Paths): ServiceCommandDeps {
   };
 }
 
+/** What `house stop` runs with: this state folder's lock and control socket, this machine's login service (read only). */
+function stopCommands(paths: Paths): StopCommandDeps {
+  const service = serviceCommands(paths);
+  return {
+    paths: { configFile: resolve(paths.configFile), stateDir: resolve(paths.stateDir) },
+    holder: () => lockHolder(paths.stateDir),
+    alive: (pid) => pidState(pid) === "alive",
+    answers: async () => (await service.state()) !== undefined,
+    supervising: async (pid) => (await service.local()).supervising(pid),
+    ask: (identity) => askToStop(paths.socket, identity),
+    say,
+    exitCode: (code) => { process.exitCode = code; },
+  };
+}
+
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, run: runCommand,
@@ -599,6 +617,7 @@ async function main(argv: string[]): Promise<void> {
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
+  if (command === "stop" && args.length === 0) return stopHousehold(stopCommands(paths));
   if (command === "onboard" && args.length === 0) {
     // In the browser: Household started when it is not, then its setup opened with a one-time sign-in link.
     if (!values.cli) {
