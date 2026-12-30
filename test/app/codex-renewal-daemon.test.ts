@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { codexSubscription } from "./codex-source";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
+import { tokenWithdrawnRenewing } from "../../src/app/source-values";
 import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
 import { waitFor } from "../helpers";
 import { storeText } from "../plugins/codex-chatgpt-kit";
@@ -57,6 +58,11 @@ test("M1: a due key renews through the real placement: the VM's open and close r
     // The keeper woke to the outcome: the gateway has the new token.
     await waitFor(() => gatewayToken(f) === JSON.parse(storeOf(home)).tokens.access_token, 10_000);
     expect(gatewayToken(f)).not.toBe(before);
+    // The old token's withdrawal as the candidate entered was the renewal's own step (info), and the renewal settled
+    // with its promoted token back: never "token withdrawn" as an error.
+    const withdrawn = f.lines.filter((line) => line.includes("key chatgpt: token withdrawn"));
+    expect(withdrawn.length).toBeGreaterThan(0);
+    expect(withdrawn.filter((line) => line.includes("ERROR") || !line.includes(tokenWithdrawnRenewing("chatgpt")))).toEqual([]);
     // Its VM closed (its subject's reload scheduled), and cleaned up first.
     await waitFor(() => renewSpecs(f).every((spec) => !f.runtime.containers.has(spec.name)), 10_000);
     expect(codex.cleaned).toBe(1);

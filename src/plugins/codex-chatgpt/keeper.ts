@@ -41,6 +41,8 @@ const EXEC_MARGIN_MS = 6_000;
 /** Kept for the read-backs while the marker is waited for. */
 const READS_RESERVE_MS = 20_000;
 const POLL_MS = 1_000;
+/** How long a job's outcome waits for its keepers to publish what it left: the gateway holds a request 5 s at most. */
+const LOOKED_MS = 10_000;
 /** The longest a timer waits (a later look re-arms it). */
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -224,8 +226,8 @@ interface Generation {
   readonly timers: Map<string, Cancel>;
   /** What it last published of each key, under which revision (M3) and until when (M-C: a lapse is that token's own expiry). */
   readonly published: Map<string, { token: string | undefined; rev: number; until?: number }>;
-  /** Keys whose look is running, and those asked for again meanwhile (one more after, reading afresh). */
-  readonly looking: Set<string>;
+  /** Keys whose look is running (settled once it and any asked for meanwhile are done), and those asked for again meanwhile (one more after, reading afresh). */
+  readonly looking: Map<string, Promise<void>>;
   readonly again: Set<string>;
   /** Keys whose ended state this generation has said already. */
   readonly said: Set<string>;
@@ -265,7 +267,7 @@ export class ChatgptKeeper {
 
   /** What core asks to keep from now on (`CredentialSourceContribution.keep`): resolves once each key's first look is done. */
   async keep(_generation: number, refs: readonly SourceRef[], out: SourceOut): Promise<void> {
-    const gen: Generation = { id: ++this.count, out, refs: new Map(), timers: new Map(), published: new Map(), looking: new Set(), again: new Set(), said: new Set(), lookFailures: new Map(), stopped: false };
+    const gen: Generation = { id: ++this.count, out, refs: new Map(), timers: new Map(), published: new Map(), looking: new Map(), again: new Set(), said: new Set(), lookFailures: new Map(), stopped: false };
     for (const ref of refs) if (ref.target === "key" && ref.life && ref.account && ref.key) gen.refs.set(ref.key, ref);
     this.generations.push(gen);
     // In force once its reload committed: the ones before stop; never in force (failed, replaced first): it stops.
@@ -363,19 +365,27 @@ export class ChatgptKeeper {
     if (!gen.said.has(ref.key)) { gen.said.add(ref.key); this.log("warn", words); }
   }
 
-  /** Key `ref`'s look, one at a time per key (one asked for meanwhile runs once more after, reading afresh). */
-  private async look(gen: Generation, ref: KeyRef, first: boolean): Promise<void> {
-    if (gen.stopped) return;
-    if (gen.looking.has(ref.key)) { gen.again.add(ref.key); return; }
-    gen.looking.add(ref.key);
-    try {
-      let firstLook = first;
-      do {
-        gen.again.delete(ref.key);
-        await this.lookOnce(gen, ref, firstLook);
-        firstLook = false;
-      } while (gen.again.has(ref.key) && !gen.stopped);
-    } finally { gen.looking.delete(ref.key); }
+  /**
+   * Key `ref`'s look, one at a time per key (one asked for meanwhile runs once more after, reading afresh). Settles once
+   * the look running, and the one asked for meanwhile, are done.
+   */
+  private look(gen: Generation, ref: KeyRef, first: boolean): Promise<void> {
+    if (gen.stopped) return Promise.resolve();
+    const running = gen.looking.get(ref.key);
+    if (running) { gen.again.add(ref.key); return running; }
+    const done = Promise.withResolvers<void>();
+    gen.looking.set(ref.key, done.promise);
+    void (async () => {
+      try {
+        let firstLook = first;
+        do {
+          gen.again.delete(ref.key);
+          await this.lookOnce(gen, ref, firstLook);
+          firstLook = false;
+        } while (gen.again.has(ref.key) && !gen.stopped);
+      } finally { gen.looking.delete(ref.key); done.resolve(); }
+    })();
+    return done.promise;
   }
 
   /** Publishes what key `ref`'s store has, asks for its renewal or verification when one is due, schedules the next look. */
@@ -492,14 +502,17 @@ export class ChatgptKeeper {
         if (!ask) { waiting?.resolve("gone"); continue; }
         // A job that threw: a failure (counted once, below), or its life gone.
         const run = (ask.verify ? this.verify(ask) : this.renew(ask)).catch((): Result => ({ outcome: ask.store.current() ? "failed" : "gone" }));
-        const outcome = run.then((result) => result.outcome);
-        this.underway.set(job, outcome);
+        // What the gateway is told is under way (`renewing`) settles only once the keepers have read the store again and
+        // published what the job left (bounded), as Claude's keeper holds its renewal until its token is live: a promoted
+        // token's withdrawal is then the renewal's handoff, never a renewal over with no token back (said as an error),
+        // and a request held on the renewal finds the new token.
+        const over = Promise.withResolvers<Outcome>();
+        this.underway.set(job, over.promise);
         const result = await run;
         // Its backoff recorded before anyone may ask again; then the keepers told; its words last.
         const say = this.record(ask, result);
         this.underway.delete(job);
-        this.tell(ask, result);
-        waiting?.resolve(result.outcome);
+        void this.within(this.tell(ask, result), LOOKED_MS).then(() => { over.resolve(result.outcome); waiting?.resolve(result.outcome); });
         await say?.().catch(() => {});
       }
     })().finally(() => { this.running = undefined; if (this.queue.length) this.pump(); });
@@ -526,16 +539,31 @@ export class ChatgptKeeper {
     return undefined;
   }
 
-  /** A job's outcome told: a busy key waited for outside the worker; every keeper of its life reads its store again. */
-  private tell(ask: Ask, result: Result): void {
+  /**
+   * A job's outcome told: a busy key waited for outside the worker; every keeper of its life reads its store again.
+   * Settles once those looks are done (what the job left published).
+   */
+  private tell(ask: Ask, result: Result): Promise<void> {
     const { outcome } = result;
-    if (outcome === "busy") { this.wait(ask); return; }
+    if (outcome === "busy") { this.wait(ask); return Promise.resolve(); }
+    const looks: Promise<void>[] = [];
     for (const gen of [...this.generations]) {
       const held = gen.refs.get(ask.ref.key);
       if (!held || held.life !== ask.ref.life || gen.stopped || outcome === "gone" || outcome === "stopped") continue;
       if (outcome === "unrun") this.later(gen, RETRY_MS, held);
-      else void this.look(gen, held, false);
+      else looks.push(this.look(gen, held, false));
     }
+    return Promise.all(looks).then(() => {});
+  }
+
+  /** Settles once `work` has, or after `ms` (`ctx.timers`), whichever is first; at once when the activation has ended. */
+  private within(work: Promise<void>, ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      let cancel: Cancel | undefined;
+      const done = () => { cancel?.(); resolve(); };
+      try { cancel = this.deps.ctx.timers.timeout(done, ms); } catch { resolve(); return; }
+      void work.then(done, done);
+    });
   }
 
   private backOff(job: string): number {
