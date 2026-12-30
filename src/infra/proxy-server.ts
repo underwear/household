@@ -177,8 +177,12 @@ class Connection {
     const judged = this.judge(pet, endpoint, !!plain);
     if ("refused" in judged) return this.deny(judged.refused, judged.told, { method, target: logged, subject: judged.subject, pet: pet.pet });
     if (plain) {
-      const body = plainBody(headers, this.options.plainMaxBody ?? PLAIN_MAX_BODY);
+      const malformed = plainHeadProblem(headerLines);
+      if (malformed) return this.deny(malformed, TOLD.request, { method, target: logged, subject: judged.subject, pet: pet.pet });
+      const body = plainBody(headers, this.options.plainMaxBody ?? PLAIN_MAX_BODY, headerLines);
       if ("refused" in body) return this.deny(body.refused, TOLD.body, { method, target: logged, subject: judged.subject, pet: pet.pet });
+      // One request per connection: bytes past its body that came with it (a second request) are refused, not sent.
+      if (rest.length > body.length) return this.deny("a plain-HTTP request with more after its body (a second request) is refused", TOLD.request, { method, target: logged, subject: judged.subject, pet: pet.pet });
       return void this.forward(plain, body.length, headerLines, pet, rest, judged, { method, target: logged, subject: judged.subject, pet: pet.pet });
     }
     void this.tunnel(endpoint, pet, rest, judged, { method, target, subject: judged.subject, pet: pet.pet });
@@ -329,22 +333,33 @@ class Connection {
       socket.setTimeout(0);
       const connected = placed.opened === "any" ? undefined : placed.address;
       this.log("ALLOW", { ...request, plain: true, ...(connected ? { address: connected } : {}) });
-      socket.once("close", () => this.client.destroy());
+      // The answer passed back as it comes; once it has ended (the origin closes after it: `Connection: close`), the
+      // caller's side is ended too, and both legs are let go: the caller's after a moment to read what is left.
+      socket.once("close", () => {
+        this.client.end();
+        setTimeout(() => this.client.destroy(), this.timeouts.lingerMs).unref?.();
+      });
       this.client.once("close", () => socket.destroy());
       socket.write(plainHead(plain, headerLines));
-      // Exactly its body: what came with the head, then the rest as it comes, never past `length`.
+      // Exactly its body: what came with the head, then the rest as it comes, never past `length`. Once it is whole,
+      // the request's side of the upstream ends, and whatever else the caller sends is read and dropped.
       let left = length;
+      const finished = () => {
+        socket.end();
+        this.client.off("data", send);
+        this.client.on("data", () => {});
+        this.client.resume();
+      };
       const send = (chunk: Buffer) => {
         if (left <= 0) return;
         const part = chunk.subarray(0, left);
         left -= part.length;
         socket.write(part);
-        if (left <= 0) this.client.off("data", send);
+        if (left <= 0) finished();
       };
-      send(rest);
-      if (left > 0) { this.client.on("data", send); this.client.resume(); }
-      // The answer as it comes; its end ends the caller's connection (one request per connection).
-      socket.pipe(this.client);
+      if (left === 0) finished();
+      else { send(rest); if (left > 0) { this.client.on("data", send); this.client.resume(); } }
+      socket.pipe(this.client, { end: false });
     });
   }
 
@@ -415,15 +430,32 @@ export function plainRequest(method: string, target: string, version: string): P
   return { method, endpoint, host: url.host, path, version };
 }
 
-/** The host a refused plain request named, for its log line (never its path); empty when it names none. */
+/** The host a refused plain request named, for its log line (never its path, nor any userinfo before an `@`); empty when it names none. */
 function plainHost(target: string): string {
-  const match = /^https?:\/\/([^/?#@\s]+)/i.exec(target);
-  return match?.[1] ?? "";
+  const authority = /^https?:\/\/([^/?#\s]+)/i.exec(target)?.[1] ?? "";
+  return authority.slice(authority.lastIndexOf("@") + 1);
 }
 
-/** A plain-HTTP request's body length: none, or a Content-Length within `max`; any Transfer-Encoding is refused. */
-function plainBody(headers: ReadonlyMap<string, string>, max: number): { length: number } | { refused: string } {
+/**
+ * Why a plain-HTTP request's header lines can't be sent on as they are, or undefined: one holding a bare CR or LF (it
+ * would carry headers past the stripping), a folded line (obs-fold), or a line with no field name.
+ */
+function plainHeadProblem(headerLines: readonly string[]): string | undefined {
+  for (const line of headerLines) {
+    if (/[\r\n]/.test(line)) return "a plain-HTTP request with a bare CR or LF in its header is refused";
+    if (/^[ \t]/.test(line)) return "a plain-HTTP request with a folded header line is refused";
+    if (line.indexOf(":") <= 0) return "a plain-HTTP request with a header line that is no field is refused";
+  }
+  return undefined;
+}
+
+/**
+ * A plain-HTTP request's body length: none, or one Content-Length within `max`; any Transfer-Encoding is refused, and
+ * so is more than one Content-Length line (`headerLines`), equal or not.
+ */
+function plainBody(headers: ReadonlyMap<string, string>, max: number, headerLines: readonly string[]): { length: number } | { refused: string } {
   if (headers.has("transfer-encoding")) return { refused: "a plain-HTTP request with a Transfer-Encoding (a body of unknown length) is refused" };
+  if (headerLines.filter((line) => line.slice(0, line.indexOf(":")).trim().toLowerCase() === "content-length").length > 1) return { refused: "a plain-HTTP request with more than one Content-Length is refused" };
   const given = headers.get("content-length");
   if (given === undefined) return { length: 0 };
   if (!/^\d{1,15}$/.test(given)) return { refused: "a plain-HTTP request with a malformed Content-Length is refused" };
