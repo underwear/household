@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { Duplex } from "node:stream";
 import net from "node:net";
 import type { Caller, SubjectRule } from "../../src/core/egress";
 import { parseAllowEntry, type AllowEntry, type Reach } from "../../src/core/network-policy";
@@ -535,6 +536,73 @@ describe("plain HTTP on port 80 (amendment 8)", () => {
       proxy2.close();
       strict.close();
     }
+  });
+
+  /** Two in-memory half-open ends of one connection: what one writes the other reads; one's end is the other's EOF. */
+  const halfOpenPair = (): [Duplex, Duplex] => {
+    let a!: Duplex, b!: Duplex;
+    const end = (peer: () => Duplex) => new Duplex({ allowHalfOpen: true, read() {}, write(chunk, _encoding, done) { peer().push(chunk); done(); }, final(done) { peer().push(null); done(); } });
+    a = end(() => b); b = end(() => a);
+    return [a, b];
+  };
+  /**
+   * One plain request through the proxy with both legs in memory (half-open, as TCP is): `caller` gets the proxy's side
+   * of the caller's connection, `origin` the origin's side of the upstream once it is made. Resolves with both ends.
+   */
+  const throughMemory = async (origin: (end: Duplex, head: string) => void) => {
+    const [caller, proxySide] = halfOpenPair();
+    let upstream: Duplex | undefined;
+    const connect = spyOn(net, "connect").mockImplementation((() => {
+      const [originEnd, proxyUp] = halfOpenPair();
+      upstream = proxyUp;
+      Object.assign(proxyUp, { setTimeout: () => proxyUp });
+      let head = "";
+      originEnd.on("data", (chunk: Buffer) => { const first = !head.includes("\r\n\r\n"); head += chunk.toString(); if (first && head.includes("\r\n\r\n")) origin(originEnd, head); });
+      queueMicrotask(() => proxyUp.emit("connect"));
+      return proxyUp;
+    }) as never);
+    plain.emit("connection", proxySide);
+    return { caller, proxySide, upstream: () => upstream!, restore: () => connect.mockRestore() };
+  };
+  const read = (end: Duplex) => { let got = ""; end.on("data", (chunk: Buffer) => { got += chunk.toString(); }); return () => got; };
+
+  test("a final answer before the body (a 417 to Expect: 100-continue): passed on, and both half-open legs are finished and let go", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    const legs = await throughMemory((origin) => { origin.end("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); });
+    try {
+      const got = read(legs.caller);
+      let callerEnded = false;
+      legs.caller.on("end", () => { callerEnded = true; legs.caller.end(); }); // the caller sends no body, and ends its side
+      legs.caller.write(`POST http://127.0.0.1/upload HTTP/1.1\r\n${AUTH}Expect: 100-continue\r\nContent-Length: 4\r\n\r\n`);
+      await waitFor(() => callerEnded);
+      expect(got()).toStartWith("HTTP/1.1 417 Expectation Failed\r\n");
+      await waitFor(() => legs.proxySide.destroyed && legs.upstream().destroyed, 2000);
+      expect(legs.upstream().writableEnded).toBe(true); // the request's side was finished, not left open
+      expect(legs.proxySide.writableEnded).toBe(true);
+    } finally { legs.restore(); }
+  });
+
+  test("an upload cut short by the caller: the origin is told (its request's side ends), its answer still reaches the caller, both legs let go", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    let body = "";
+    const legs = await throughMemory((origin, head) => {
+      body = head.slice(head.indexOf("\r\n\r\n") + 4);
+      origin.on("data", (chunk: Buffer) => { body += chunk.toString(); });
+      origin.on("end", () => origin.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"));
+    });
+    try {
+      const got = read(legs.caller);
+      let callerEnded = false;
+      legs.caller.on("end", () => { callerEnded = true; });
+      legs.caller.write(`POST http://127.0.0.1/upload HTTP/1.1\r\n${AUTH}Content-Length: 4\r\n\r\nab`);
+      await Bun.sleep(20);
+      legs.caller.end(); // two of its four bytes, then its end
+      await waitFor(() => callerEnded);
+      expect(got()).toStartWith("HTTP/1.1 400 Bad Request\r\n");
+      expect(got()).toEndWith("bad");
+      expect(body).toBe("ab");
+      await waitFor(() => legs.proxySide.destroyed && legs.upstream().destroyed, 2000);
+    } finally { legs.restore(); }
   });
 
   test("CONNECT to port 80 is still a tunnel, judged as before", async () => {

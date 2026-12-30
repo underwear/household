@@ -333,18 +333,14 @@ class Connection {
       socket.setTimeout(0);
       const connected = placed.opened === "any" ? undefined : placed.address;
       this.log("ALLOW", { ...request, plain: true, ...(connected ? { address: connected } : {}) });
-      // The answer passed back as it comes; once it has ended (the origin closes after it: `Connection: close`), the
-      // caller's side is ended too, and both legs are let go: the caller's after a moment to read what is left.
-      socket.once("close", () => {
-        this.client.end();
-        setTimeout(() => this.client.destroy(), this.timeouts.lingerMs).unref?.();
-      });
-      this.client.once("close", () => socket.destroy());
-      socket.write(plainHead(plain, headerLines));
-      // Exactly its body: what came with the head, then the rest as it comes, never past `length`. Once it is whole,
-      // the request's side of the upstream ends, and whatever else the caller sends is read and dropped.
-      let left = length;
-      const finished = () => {
+      // The request's side: exactly its body, what came with the head, then the rest as it comes, never past `length`.
+      // Once it is whole, or the caller's side ended before it was (an upload cut short), or the origin's answer ended
+      // first (a final answer before the body: a 417 to `Expect: 100-continue`, a 400), the upstream's write side ends
+      // and whatever else the caller sends is read and dropped.
+      let left = length, requestDone = false;
+      const finishRequest = () => {
+        if (requestDone) return;
+        requestDone = true;
         socket.end();
         this.client.off("data", send);
         this.client.on("data", () => {});
@@ -355,9 +351,26 @@ class Connection {
         const part = chunk.subarray(0, left);
         left -= part.length;
         socket.write(part);
-        if (left <= 0) finished();
+        if (left <= 0) finishRequest();
       };
-      if (left === 0) finished();
+      // The answer's side: passed back as it comes. Once the origin's side has ended (one answer per connection:
+      // `Connection: close`), everything of it read was written on; the caller's side is ended after it, and both legs
+      // are let go a moment later (a half-open leg on either side never holds them).
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        finishRequest();
+        this.client.end();
+        setTimeout(() => { this.client.destroy(); socket.destroy(); }, this.timeouts.lingerMs).unref?.();
+      };
+      socket.once("end", release);
+      socket.once("close", release);
+      this.client.once("close", () => socket.destroy());
+      // The caller's side ending before its body was whole: the upload is cut, the origin told so; its answer still comes.
+      this.client.once("end", () => { if (!requestDone) finishRequest(); });
+      socket.write(plainHead(plain, headerLines));
+      if (left === 0) finishRequest();
       else { send(rest); if (left > 0) { this.client.on("data", send); this.client.resume(); } }
       socket.pipe(this.client, { end: false });
     });
