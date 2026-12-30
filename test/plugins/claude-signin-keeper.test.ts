@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { ClaudeKeeper, RENEW_BEFORE_MS, RETRY_MS, VERIFY_TRIES } from "../../src/plugins/claude-signin/keeper";
 import { credentialsFile, EXCHANGE, parseCredentials, READ_BACK, RENEW_STATUS, VERIFY } from "../../src/plugins/claude-signin/facts";
 import type { PluginUtilityVm } from "../../src/plugin-api";
-import { credentials, FakeClock, fakeContext, fakeOut, FakeStore, ORG, outLog, pairFiles, profileJson, refOf, settle, statusJson, vmScript } from "./claude-signin-kit";
+import { credentials, FakeClock, fakeContext, fakeOut, FakeStore, ORG, outLog, pairFiles, curlOutput, profileAnswer, profileJson, refOf, settle, statusJson, vmScript } from "./claude-signin-kit";
 
 /*
  * The Claude sign-in keeper (p68-design.md §2.4, §6 "Kept"), ported from the built-in source's suite: the cadence (90
@@ -195,7 +195,7 @@ test("a renewal whose status fails leaves its candidate pending (nothing served)
   expect(r.script.implicitExchanges).toBe(0);
   expect(exchanges(r.script)).toHaveLength(1);
   // Status answers again: promoted; its token has run out meanwhile, so it is renewed at once, and that published.
-  r.script.verifyProfile = () => profileJson(ORG);
+  r.script.verifyProfile = () => profileAnswer(ORG);
   r.script.renewStatus = () => statusJson({ orgId: ORG });
   r.script.exchange = () => credentials(r.clock.now + 8 * HOUR, { refreshTokenExpiresAt: r.clock.now + 20 * 24 * HOUR });
   await r.clock.advance(41 * 60_000);
@@ -208,7 +208,7 @@ test("a renewal whose status fails leaves its candidate pending (nothing served)
 test("a pending candidate found at a restart's first look waits for the reload, then is verified; another organization's is rejected", async () => {
   const r = rig(30 * 60_000);
   r.store.candidateText = credentialsFile(credentials(r.clock.now - 60_000));
-  r.script.verifyProfile = () => profileJson("org-other-2222");
+  r.script.verifyProfile = () => profileAnswer("org-other-2222");
   const log = outLog();
   const { out, commit } = fakeOut(log);
   await r.keeper.keep(1, [refOf("sub")], out);
@@ -219,6 +219,35 @@ test("a pending candidate found at a restart's first look waits for the reload, 
   expect(r.store.rejected).toBe(1);
   expect(log.ended).toContain("sub");
   expect(r.script.implicitExchanges).toBe(0);
+});
+
+test("v0.28 gate review: only a clean 200 with a top-level organization decides a verification; a redirect, an explicit error, a key twice, a nested decoy or a refusal stays pending, never promoted, never foreign", async () => {
+  const A = ORG, B = "org-other-2222";
+  const cases: [string, string | undefined, "promoted" | "foreign" | "pending"][] = [
+    ["clean 200, A", curlOutput(profileJson(A)), "promoted"],
+    ["clean 200, B", curlOutput(profileJson(B)), "foreign"],
+    ["200, top-level B, a nested A", curlOutput(JSON.stringify({ organization: { uuid: B }, nested: { organization: { uuid: A } } })), "foreign"],
+    ["200, only a nested A", curlOutput(JSON.stringify({ nested: { organization: { uuid: A } } })), "pending"],
+    ["302 with A (curl exits 0)", curlOutput(JSON.stringify({ organization: { uuid: A } }), 302), "pending"],
+    ["302 with B", curlOutput(JSON.stringify({ organization: { uuid: B } }), 302), "pending"],
+    ["200 error body with A", curlOutput(JSON.stringify({ type: "error", error: { type: "authentication_error" }, organization: { uuid: A } })), "pending"],
+    ["200, uuid B then A", curlOutput(`{"organization":{"uuid":"${B}","uuid":"${A}"}}`), "pending"],
+    ["401 with A (as printed, had curl exited 0)", curlOutput(JSON.stringify({ organization: { uuid: A } }), 401), "pending"],
+    ["401 or 407: curl fails (--fail, or the proxy's refusal)", undefined, "pending"],
+  ];
+  for (const [what, printed, expected] of cases) {
+    const r = rig(30 * 60_000);
+    r.store.candidateText = credentialsFile(credentials(r.clock.now + 8 * HOUR));
+    r.script.verifyProfile = () => printed;
+    const log = outLog();
+    const { out, commit } = fakeOut(log);
+    await r.keeper.keep(1, [refOf("sub")], out);
+    commit();
+    await r.clock.advance(5_000);
+    const got = r.store.promoted ? "promoted" : r.store.rejected ? "foreign" : r.store.withheld() === "pending" ? "pending" : "other";
+    expect([what, got, r.store.promoted + r.store.rejected]).toEqual([what, expected, expected === "pending" ? 0 : 1]);
+    if (expected !== "promoted") expect(log.published.map((each) => each.token)).not.toContain(parseCredentials(r.store.candidateText ?? r.store.files["credentials.json"]!)?.accessToken ?? "-");
+  }
 });
 
 test("an ended sign-in (its refresh token past its end) boots no VM, is said ended once its token is gone, and is looked at hourly", async () => {

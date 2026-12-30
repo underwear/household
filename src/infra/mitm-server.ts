@@ -338,7 +338,8 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
               const said = options.tokenComing?.(used.rule.secret, now.signal, intended.get(used.rule), used.value) ?? {};
               if ("ended" in said) return refuse(endedWords([said]));
               if ("moved" in said) return later(SIGNIN_CHANGED);
-              if (said.none || options.readSecret(used.rule.secret) !== used.value) return unavailable(true);
+              // A renewed sign-in waiting for its check is said so here too (after ended and a changed life, m2).
+              if (said.none || options.readSecret(used.rule.secret) !== used.value) return "checking" in said && said.checking === true ? later(TOKEN_CHECKING) : unavailable(true);
               continue;
             }
             const said = options.tokenComing?.(used.rule.secret, now.signal, used.rule.binding) ?? {};

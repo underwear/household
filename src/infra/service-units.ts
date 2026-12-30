@@ -8,9 +8,7 @@ import { collectCommand } from "./process";
  * launchd agents and systemd user units, where `house service install` writes its own) and the system's (launchd
  * daemons, systemd system units: a Household run by a dedicated user). Only those folders are read, and only regular
  * files of at most 1 MiB (never a link, a FIFO or a device). A binary plist is read as `plutil` converts it to XML; one
- * that cannot be converted is not found (nothing is said of it). A system file this user may not open at all (its mode
- * root's alone, as Tailscale's daemon ships one) is `denied`: what it runs can't be seen, which the login service judges
- * by the running processes instead (M3).
+ * that cannot be converted is not found (nothing is said of it).
  */
 
 /** A service of `house start`: its file, and what it says (core/login-service.ts). */
@@ -23,10 +21,10 @@ const MAX_BYTES = 1024 * 1024;
 
 /**
  * `file` read: its bytes when it is a regular file of at most `MAX_BYTES` (no link followed, nothing blocking); `skip`
- * for what is no regular file (a link, a FIFO, a folder: never read); `denied` for a regular file this user may not open
- * (no permission); `unreadable` for one that can't be read whole otherwise (too big, gone while read).
+ * for what is no regular file (a link, a FIFO, a folder: never read); `unreadable` for a regular file that can't be read
+ * whole (no permission, too big, gone while read).
  */
-function readEntry(file: string): Buffer | "skip" | "denied" | "unreadable" {
+function readEntry(file: string): Buffer | "skip" | "unreadable" {
   let seen;
   try { seen = lstatSync(file); } catch { return "unreadable"; }
   if (!seen.isFile()) return "skip";
@@ -41,10 +39,7 @@ function readEntry(file: string): Buffer | "skip" | "denied" | "unreadable" {
       for (let read; length <= MAX_BYTES && (read = readSync(fd, bytes, length, bytes.length - length, null)) > 0;) length += read;
       return length > MAX_BYTES ? "unreadable" : bytes.subarray(0, length);
     } finally { closeSync(fd); }
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "EACCES" || code === "EPERM" ? "denied" : "unreadable";
-  }
+  } catch { return "unreadable"; }
 }
 
 /** `file`'s bytes when it is a regular file of at most `MAX_BYTES` that reads whole; else none. */
@@ -71,28 +66,21 @@ const plutil: PlistToXml = async (_file, bytes) => {
 const MAX_FILES = 256;
 const FOLDER_BUDGET_MS = 15_000;
 
-/**
- * The files of `folder` with `suffix`, as text (binary plists as `toXml` converts them), those that couldn't be read so,
- * and those this user may not open at all (`denied`; the folder itself when it may not be listed).
- */
-async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHouse = false, now: () => number = Date.now): Promise<{ read: { file: string; text: string }[]; unchecked: string[]; denied: string[] }> {
+/** The files of `folder` with `suffix`, as text (binary plists as `toXml` converts them), and those that couldn't be read so. */
+async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHouse = false, now: () => number = Date.now): Promise<{ read: { file: string; text: string }[]; unchecked: string[] }> {
   let names: string[];
   try { names = readdirSync(folder).filter((name) => name.endsWith(suffix)).sort(); } catch (error) {
     // No such folder: no services there. One that can't be listed can't be told.
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return { read: [], unchecked: [], denied: [] };
-    return code === "EACCES" || code === "EPERM" ? { read: [], unchecked: [], denied: [folder] } : { read: [], unchecked: [folder], denied: [] };
+    return { read: [], unchecked: (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : [folder] };
   }
   const read: { file: string; text: string }[] = [];
   const unchecked: string[] = [];
-  const denied: string[] = [];
   const until = now() + FOLDER_BUDGET_MS;
   for (const [index, name] of names.entries()) {
     const file = join(folder, name);
     if (index >= MAX_FILES || now() > until) { unchecked.push(file); continue; }
     const bytes = readEntry(file);
     if (bytes === "skip") continue;
-    if (bytes === "denied") { denied.push(file); continue; }
     if (bytes === "unreadable") { unchecked.push(file); continue; }
     // A binary plist by its magic, before anything else: its strings may be UTF-16 (a non-ASCII path), so it is always
     // converted and its text looked at. A text file that never names `house` is no service of it.
@@ -102,14 +90,11 @@ async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHou
     if (text === undefined) { if (binary) unchecked.push(file); continue; }
     read.push({ file, text });
   }
-  return { read, unchecked, denied };
+  return { read, unchecked };
 }
 
-/**
- * What a folder's services come to: those of `house start`, the files that couldn't be read, those that run `house`
- * some way not read, and (the system's) those this user may not open at all (`denied`; the user's own count as unchecked).
- */
-export interface CheckedServices { found: ServiceStop[]; unchecked: string[]; unclear: string[]; denied: string[] }
+/** What a folder's services come to: those of `house start`, the files that couldn't be read, those that run `house` some way not read. */
+export interface CheckedServices { found: ServiceStop[]; unchecked: string[]; unclear: string[] }
 
 /**
  * The services of `house start` in `folder`, files of `manager` (`home` stands for systemd's `%h`); the files that
@@ -118,7 +103,7 @@ export interface CheckedServices { found: ServiceStop[]; unchecked: string[]; un
  * names those letters (a PATH with `~/.household`, a program `household-runner`).
  */
 async function servicesIn(folder: string, manager: ServiceManager, home: string, toXml?: PlistToXml, onlyHouse = false): Promise<CheckedServices> {
-  const { read, unchecked, denied } = await texts(folder, manager === "launchd" ? ".plist" : ".service", toXml, onlyHouse);
+  const { read, unchecked } = await texts(folder, manager === "launchd" ? ".plist" : ".service", toXml, onlyHouse);
   const found: ServiceStop[] = [];
   const unclear: string[] = [];
   for (const { file, text } of read) {
@@ -128,7 +113,7 @@ async function servicesIn(folder: string, manager: ServiceManager, home: string,
     if (settings === "unknown") { unclear.push(file); continue; }
     if (settings !== "no") found.push({ file, ...settings });
   }
-  return { found, unchecked, unclear, denied };
+  return { found, unchecked, unclear };
 }
 
 /** The services of `house start` installed for the user whose home is `home`, on `platform`. */
@@ -139,10 +124,8 @@ export async function installedServices(home: string, platform: NodeJS.Platform,
 /** `installedServices`, and the files (or the folder) it couldn't tell. */
 export async function checkedInstalledServices(home: string, platform: NodeJS.Platform, toXml: PlistToXml = plutil): Promise<CheckedServices> {
   const manager = serviceManagerOf(platform);
-  if (!manager) return { found: [], unchecked: [], unclear: [], denied: [] };
-  const checked = await servicesIn(manager === "launchd" ? join(home, "Library", "LaunchAgents") : join(home, ".config", "systemd", "user"), manager, home, toXml, true);
-  // The user's own folder: a file of it the user may not open is as unreadable as any (fail closed).
-  return { ...checked, unchecked: [...checked.unchecked, ...checked.denied], denied: [] };
+  if (!manager) return { found: [], unchecked: [], unclear: [] };
+  return servicesIn(manager === "launchd" ? join(home, "Library", "LaunchAgents") : join(home, ".config", "systemd", "user"), manager, home, toXml, true);
 }
 
 /**
@@ -153,13 +136,10 @@ export async function systemServices(platform: NodeJS.Platform, root = "/", toXm
   return (await checkedSystemServices(platform, root, toXml)).found;
 }
 
-/**
- * `systemServices`, the files it couldn't tell (a binary plist that doesn't convert, past its count or time), and those
- * this user may not open (`denied`).
- */
+/** `systemServices`, and the files it couldn't tell (a binary plist that doesn't convert, past its count or time). */
 export async function checkedSystemServices(platform: NodeJS.Platform, root = "/", toXml: PlistToXml = plutil): Promise<CheckedServices> {
   const manager = serviceManagerOf(platform);
-  if (!manager) return { found: [], unchecked: [], unclear: [], denied: [] };
+  if (!manager) return { found: [], unchecked: [], unclear: [] };
   return servicesIn(manager === "launchd" ? join(root, "Library", "LaunchDaemons") : join(root, "etc", "systemd", "system"), manager, "/root", toXml, true);
 }
 

@@ -638,6 +638,35 @@ test("a managed value is asked again right before the request goes: a source tur
   }
 });
 
+test("m2 (gate review): a token gone while the body came in, its renewed sign-in now waiting for its check, is told so at the last check too; an ended sign-in and a changed life keep their own words there", async () => {
+  const run = async (after: TokenOutlook) => {
+    seen.length = 0;
+    secrets["key.sub"] = "HELD-TOKEN";
+    let send!: () => void;
+    const ready = new Promise<void>((resolve) => { send = resolve; });
+    const body = new ReadableStream<Uint8Array>({ async start(controller) { controller.enqueue(new TextEncoder().encode("{\"part\":")); await ready; controller.enqueue(new TextEncoder().encode("1}")); controller.close(); } });
+    try {
+      at("signed");
+      coming = () => ({ life: "L1" });
+      const answer = fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization: "Bearer placeholder", "content-type": "application/json" }, body, keepalive: false });
+      await Bun.sleep(200);
+      delete secrets["key.sub"];
+      coming = () => after;
+      send();
+      const response = await answer;
+      return { status: response.status, body: await response.text(), sent: seen.length };
+    } finally {
+      coming = undefined;
+      delete secrets["key.sub"];
+      at("sibling");
+    }
+  };
+  expect(await run({ life: "L1", none: true, checking: true })).toEqual({ status: 503, body: `Household gateway: ${TOKEN_CHECKING}\n`, sent: 0 });
+  expect(await run({ life: "L1", none: true })).toEqual({ status: 503, body: `Household gateway: ${TOKEN_UNAVAILABLE}\n`, sent: 0 });
+  expect(await run({ ended: true })).toEqual({ status: 403, body: `Household gateway: ${SIGNIN_ENDED}\n`, sent: 0 });
+  expect(await run({ moved: true })).toEqual({ status: 503, body: `Household gateway: ${SIGNIN_CHANGED}\n`, sent: 0 });
+});
+
 test("a value renewed, or a host the secret no longer names, while the request's body was still coming in: 503, nothing sent; tried again, it goes with the rules and value of then", async () => {
   const send = async (pet: string, authorization: string) => {
     seen.length = 0;

@@ -143,13 +143,17 @@ export const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
  * 50–300 ms). Nor that folder seeded with the organization Household expects: the check would echo our own claim.
  * So the same request Claude Code makes, by the image's `curl` (no curlrc, HTTPS only, no redirect, bounded well
  * within the status budget), through the VM's proxy to the source's declared host; the token goes in by stdin as the
- * header line (`forVerification`), never on a command line, and the refresh token never enters the VM. Only the
- * provider's answer for that token names the organization (`parseProfile`); anything else leaves the candidate pending.
+ * header line (`forVerification`), never on a command line, and the refresh token never enters the VM. curl writes
+ * the final HTTP status after the body, on a line of its own (`STATUS_MARK`). Only a clean 200 profile for that token
+ * names the organization (`parseProfile`); anything else leaves the candidate pending, never decided either way.
  */
 export const VERIFY: readonly string[] = Object.freeze([
   "curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https", "--max-redirs", "0",
-  "--connect-timeout", "10", "--max-time", "25", "-H", "@-", "-H", "Content-Type: application/json", PROFILE_URL,
+  "--connect-timeout", "10", "--max-time", "25", "-H", "@-", "-H", "Content-Type: application/json",
+  "--write-out", "\\nhousehold-http-status:%{http_code}\\n", PROFILE_URL,
 ]);
+/** What curl writes after the body (`--write-out`): this, the final status's three digits, a line break, at the very end. */
+export const STATUS_MARK = "household-http-status:";
 
 /** What a verification hands in by stdin: the candidate's access token as its header line, nothing else of it. */
 export function forVerification(text: string): string | undefined {
@@ -159,15 +163,92 @@ export function forVerification(text: string): string | undefined {
 }
 
 /**
- * Whose a token is, from the provider's profile answer (what Claude Code stores as `oauthAccount.organizationUuid` and
- * its `auth status` shows as `orgId`): the whole answer one JSON object, its `organization.uuid` an account id;
- * undefined otherwise. Nothing else of the answer is kept.
+ * Whose a token is, from what `VERIFY` printed (what Claude Code stores as `oauthAccount.organizationUuid` and its
+ * `auth status` shows as `orgId`), or undefined: anything ambiguous stays undecided (v0.28 gate review).
+ * - The last line is curl's own status line, and it says 200: a redirect's body (curl exits 0 on one) or any other
+ *   status decides nothing.
+ * - The body before it is one JSON object with no key twice anywhere (`JSON.parse` would keep the last one quietly).
+ * - No explicit error: no top-level `error`, no `type: "error"`.
+ * - Its top-level `organization` is an object whose `uuid` is an account id. Other fields are allowed; a nested
+ *   `organization` anywhere else is never read.
  */
-export function parseProfile(text: string): Pick<ClaudeAccount, "orgId"> | undefined {
-  const organization = json(text.trim())?.organization;
+export function parseProfile(output: string): Pick<ClaudeAccount, "orgId"> | undefined {
+  const tail = `\n${STATUS_MARK}200\n`;
+  if (!output.endsWith(tail) || output.indexOf(STATUS_MARK) !== output.length - tail.length + 1) return undefined;
+  const profile = strictObject(output.slice(0, -tail.length));
+  if (!profile || "error" in profile || profile.type === "error") return undefined;
+  const organization = profile.organization;
   if (!organization || typeof organization !== "object" || Array.isArray(organization)) return undefined;
   const uuid = (organization as Record<string, unknown>).uuid;
   return typeof uuid === "string" && ACCOUNT.test(uuid) ? { orgId: uuid } : undefined;
+}
+
+/** `text` (whitespace around it allowed) as a JSON object when it is exactly one, with no key twice in any object; else undefined. */
+export function strictObject(text: string): Record<string, unknown> | undefined {
+  let at = 0;
+  const ws = () => { while (at < text.length && " \t\n\r".includes(text[at]!)) at++; };
+  const fail = (): never => { throw new SyntaxError("not strict JSON"); };
+  const string = (): string => {
+    const start = at;
+    if (text[at++] !== '"') fail();
+    for (;;) {
+      if (at >= text.length) fail();
+      const c = text[at++]!;
+      if (c === '"') break;
+      if (c === "\\") { at++; continue; }
+      if (c < " ") fail();
+    }
+    return JSON.parse(text.slice(start, at)) as string;
+  };
+  const value = (depth: number): unknown => {
+    if (depth > 64) fail();
+    ws();
+    const c = text[at];
+    if (c === "{") {
+      at++;
+      const out: Record<string, unknown> = {};
+      const seen = new Set<string>();
+      ws();
+      if (text[at] === "}") { at++; return out; }
+      for (;;) {
+        ws();
+        const key = string();
+        if (seen.has(key)) fail();
+        seen.add(key);
+        ws();
+        if (text[at++] !== ":") fail();
+        Object.defineProperty(out, key, { value: value(depth + 1), enumerable: true, configurable: true, writable: true });
+        ws();
+        const next = text[at++];
+        if (next === "}") return out;
+        if (next !== ",") fail();
+      }
+    }
+    if (c === "[") {
+      at++;
+      const out: unknown[] = [];
+      ws();
+      if (text[at] === "]") { at++; return out; }
+      for (;;) {
+        out.push(value(depth + 1));
+        ws();
+        const next = text[at++];
+        if (next === "]") return out;
+        if (next !== ",") fail();
+      }
+    }
+    if (c === '"') return string();
+    const literal = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(text.slice(at, at + 64));
+    if (!literal) fail();
+    at += literal![0].length;
+    return JSON.parse(literal![0]);
+  };
+  try {
+    const parsed = value(0);
+    ws();
+    if (at !== text.length || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return parsed as Record<string, unknown>;
+  } catch { return undefined; }
 }
 
 // ---- the sign-in's link ------------------------------------------------------------------------------------------------

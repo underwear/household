@@ -5,12 +5,12 @@ import signinPackage from "../../src/plugins/claude-signin/package.json" with { 
 import { STATUS_MS } from "../../src/plugins/claude-signin/keeper";
 import { checkSignin, codeProblem, legacyGeneratedNote, pinnedLink, signinDisplay, signinFactsProblem, staticSource } from "../../src/core/signin-facts";
 import { ClaudeSigninFlow, linkOf } from "../../src/plugins/claude-signin/flow";
-import { credentialsFile, forVerification, metaFile, metaProblem, parseCredentials, parseProfile, parseStatus, PROFILE_URL, secretsOf, VERIFY } from "../../src/plugins/claude-signin/facts";
+import { credentialsFile, forVerification, metaFile, metaProblem, parseCredentials, parseProfile, parseStatus, PROFILE_URL, secretsOf, STATUS_MARK, strictObject, VERIFY } from "../../src/plugins/claude-signin/facts";
 import { knownCredentialSources, knownSigninStores, shownKeyNote } from "../../src/app/agents";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import type { KeySigninAttempt } from "../../src/plugin-api";
 import type { SourceReach } from "../../src/core/harness-contract";
-import { credentials, FACTS, FakeClock, fakeContext, FakeStore, ORG, profileJson, statusJson, vmScript } from "./claude-signin-kit";
+import { credentials, FACTS, FakeClock, fakeContext, FakeStore, ORG, curlOutput, profileAnswer, profileJson, statusJson, vmScript } from "./claude-signin-kit";
 
 /*
  * The Claude sign-in plugin's shipped facts and its code flow (p68-design.md §2.1, §2.3), ported from the built-in
@@ -139,6 +139,8 @@ test("the verification is the provider's profile request by curl: the token by s
   expect(Number(pairs("--max-time")) * 1000).toBeLessThan(STATUS_MS);
   expect(VERIFY).toContain("--fail");
   expect(pairs("-H")).toBe("@-");
+  // curl's own status line after the body, on a line of its own: what `parseProfile` reads first.
+  expect(pairs("--write-out")).toBe(`\\n${STATUS_MARK}%{http_code}\\n`);
   // No token on the command line, and nothing of the expected organization anywhere in what is run.
   expect(VERIFY.join(" ")).not.toMatch(/sk-ant|Bearer|org/i);
   // Its host is one the source's sign-in VM may reach (the plugin's declared utility hosts).
@@ -151,20 +153,44 @@ test("the image a verification runs in has curl (the claude-code harness's Docke
   expect(final).toMatch(/apt-get install[^\n]*\bcurl\b/);
 });
 
-test("whose a token is comes from the provider's profile alone, read strictly: the whole answer one JSON object, its organization's uuid an account id", () => {
-  expect(parseProfile(profileJson(ORG))).toEqual({ orgId: ORG });
-  expect(parseProfile(`${profileJson(ORG)}\n`)).toEqual({ orgId: ORG });
-  // `claude auth status`'s own shape, an error, anything around the object, or a uuid of another shape: nothing.
-  expect(parseProfile(statusJson({ orgId: ORG }))).toBeUndefined();
-  expect(parseProfile(JSON.stringify({ type: "error", error: { type: "authentication_error" } }))).toBeUndefined();
-  expect(parseProfile(`note\n${profileJson(ORG)}`)).toBeUndefined();
-  expect(parseProfile(`${profileJson(ORG)}{}`)).toBeUndefined();
-  expect(parseProfile(JSON.stringify({ organization: { uuid: "bad org" } }))).toBeUndefined();
-  expect(parseProfile(JSON.stringify({ organization: { uuid: 7 } }))).toBeUndefined();
-  expect(parseProfile(JSON.stringify({ organization: [ORG] }))).toBeUndefined();
-  expect(parseProfile(JSON.stringify({ account: { uuid: ORG } }))).toBeUndefined();
-  expect(parseProfile(JSON.stringify([{ organization: { uuid: ORG } }]))).toBeUndefined();
+test("whose a token is comes only from a clean 200 profile: curl's own status line last, one JSON object with no key twice, no explicit error, a top-level organization's uuid (v0.28 gate review)", () => {
+  const A = ORG, B = "org-bbbb-2222";
+  expect(parseProfile(profileAnswer(A))).toEqual({ orgId: A });
+  expect(parseProfile(profileAnswer(B))).toEqual({ orgId: B });
+  // Unrelated extra fields are allowed; a nested organization is never read.
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: B, name: "x", extra: { uuid: A } }, nested: { organization: { uuid: A } }, more: [1, null, true] })))).toEqual({ orgId: B });
+  expect(parseProfile(curlOutput(JSON.stringify({ nested: { organization: { uuid: A } } })))).toBeUndefined();
+  // Not 200 (a redirect's body: curl exits 0 on one), or no status line, or anything after it: nothing.
+  for (const status of [302, 301, 204, 401, 407, 500]) expect([status, parseProfile(curlOutput(profileJson(A), status))]).toEqual([status, undefined]);
+  expect(parseProfile(profileJson(A))).toBeUndefined();
+  expect(parseProfile(`${profileJson(A)}\n`)).toBeUndefined();
+  expect(parseProfile(`${profileAnswer(A)}x`)).toBeUndefined();
+  expect(parseProfile(`${curlOutput(profileJson(A), 302)}${STATUS_MARK}200\n`)).toBeUndefined();
+  // The status line's words inside the body: ambiguous.
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: A }, note: `${STATUS_MARK}200` })))).toBeUndefined();
+  // An explicit error beside an organization: nothing.
+  expect(parseProfile(curlOutput(JSON.stringify({ type: "error", error: { type: "authentication_error" }, organization: { uuid: A } })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ error: null, organization: { uuid: A } })))).toBeUndefined();
+  // A key twice anywhere (JSON.parse would keep the last one): nothing, whichever comes last.
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${B}","uuid":"${A}"}}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${B}"},"organization":{"uuid":"${A}"}}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${A}"},"account":{"email":"a","email":"b"}}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${A}","\\u0075uid":"${B}"}}`))).toBeUndefined();
+  // Other shapes: `claude auth status`'s, text around the object, a uuid that isn't an account id, not an object.
+  expect(parseProfile(curlOutput(statusJson({ orgId: A })))).toBeUndefined();
+  expect(parseProfile(curlOutput(`note\n${profileJson(A)}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`${profileJson(A)}{}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: "bad org" } })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: 7 } })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: [A] })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify([{ organization: { uuid: A } }])))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"__proto__":{"organization":{"uuid":"${A}"}}}`))).toBeUndefined();
   expect(parseProfile("")).toBeUndefined();
+});
+
+test("the strict JSON reader agrees with JSON.parse on what it accepts, and refuses keys twice and anything after the value", () => {
+  for (const text of ['{"a":1}', ' { "a" : [1, -2.5e3, "x\\"y", {"b": null}], "c": false } ', '{}', '{"e":"\\u00e9\\n"}']) expect(strictObject(text)).toEqual(JSON.parse(text));
+  for (const text of ['{"a":1,"a":2}', '{"a":{"b":1,"b":1}}', '{"a":1}x', '{"a":01}', "{'a':1}", '{"a":1,}', '[1]', '"x"', '{"a":"\u0001"}', "{".repeat(100) + "}".repeat(100)]) expect([text.slice(0, 20), strictObject(text)]).toEqual([text.slice(0, 20), undefined]);
 });
 
 // ---- the code flow --------------------------------------------------------------------------------------------------

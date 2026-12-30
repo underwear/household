@@ -130,7 +130,7 @@ test.skipIf(process.platform !== "darwin")("GPT H4: a binary LaunchDaemon whose 
   expect(found.map(({ file: each, program }) => [each.split("/").pop(), program])).toEqual([["local.sync.plist", "/opt/caf\u00e9/bin/house"]]);
 });
 
-test("GPT C / M3: discovery fails closed: a regular file too big, or another that can't be read whole, is unchecked; a system file or folder this user may not open is denied (judged by what runs, M3), the user's own unchecked; an absent folder is nothing", async () => {
+test("GPT C: discovery fails closed: a regular file that can't be read or is too big, and a folder that can't be listed, are unchecked; an absent folder is nothing", async () => {
   const root = tempDir();
   const daemons = join(root, "Library", "LaunchDaemons");
   mkdirSync(daemons, { recursive: true });
@@ -138,29 +138,19 @@ test("GPT C / M3: discovery fails closed: a regular file too big, or another tha
   writeFileSync(join(daemons, "b.big.plist"), `<plist>${" ".repeat(1024 * 1024 + 1)}</plist>`);
   writeFileSync(join(daemons, "c.fine.plist"), "<plist><string>/usr/bin/true</string></plist>");
   symlinkSync(join(daemons, "c.fine.plist"), join(daemons, "d.link.plist")); // a link: not read, not unchecked
-  const asRoot = process.getuid?.() === 0;
   try {
     const checked = await checkedSystemServices("darwin", root);
     expect(checked.found).toEqual([]);
-    expect(checked.unchecked.map((file) => file.split("/").pop())).toEqual(["b.big.plist"]);
-    expect(checked.denied.map((file) => file.split("/").pop())).toEqual(asRoot ? [] : ["a.locked.plist"]);
+    expect(checked.unchecked.map((file) => file.split("/").pop())).toEqual(["a.locked.plist", "b.big.plist"]);
   } finally { chmodSync(join(daemons, "a.locked.plist"), 0o600); }
-  // The user's own folder: a file the user may not open is unchecked, as ever (fail closed), never only denied.
-  const home = tempDir();
-  const agents = join(home, "Library", "LaunchAgents");
-  mkdirSync(agents, { recursive: true });
-  writeFileSync(join(agents, "a.locked.plist"), "<plist><string>/x/house</string><string>start</string></plist>", { mode: 0o000 });
-  try {
-    expect(await checkedInstalledServices(home, "darwin")).toEqual({ found: [], unchecked: asRoot ? [] : [join(agents, "a.locked.plist")], unclear: [], denied: [] });
-  } finally { chmodSync(join(agents, "a.locked.plist"), 0o600); }
   const closed = tempDir();
   const folder = join(closed, "etc", "systemd", "system");
   mkdirSync(folder, { recursive: true });
   chmodSync(folder, 0o000);
   try {
-    expect(await checkedSystemServices("linux", closed)).toEqual(process.getuid?.() === 0 ? { found: [], unchecked: [], unclear: [], denied: [] } : { found: [], unchecked: [], unclear: [], denied: [folder] });
+    expect(await checkedSystemServices("linux", closed)).toEqual({ found: [], unchecked: [folder], unclear: [] });
   } finally { chmodSync(folder, 0o755); }
-  expect(await checkedSystemServices("linux", tempDir())).toEqual({ found: [], unchecked: [], unclear: [], denied: [] });
+  expect(await checkedSystemServices("linux", tempDir())).toEqual({ found: [], unchecked: [], unclear: [] });
 });
 
 test("GPT C: definitions read from their structure: a comment inside the plist, a continued ExecStart; one that runs house some other way is unclear, one that doesn't parse unchecked", async () => {
@@ -215,17 +205,16 @@ test("QA280 M2: a readable service whose command doesn't run house is no service
   const binaries: Record<string, string> = { "local.ghrunner.bin.plist": RUNNER, "local.ghrunner.sweep.bin.plist": SWEEP, "local.runner.direct.bin.plist": DIRECT_RUNNER };
   for (const name of Object.keys(binaries)) writeFileSync(join(daemons, name), "bplist00 household-runner");
   const toXml = async (file: string) => binaries[file.split("/").pop()!];
-  expect(await checkedInstalledServices(home, "darwin", toXml)).toEqual({ found: [], unchecked: [], unclear: [], denied: [] });
-  expect(await checkedSystemServices("darwin", root, toXml)).toEqual({ found: [], unchecked: [], unclear: [], denied: [] });
-  // Beside them, Household's own system service is still found, and a file this user may not open is denied.
+  expect(await checkedInstalledServices(home, "darwin", toXml)).toEqual({ found: [], unchecked: [], unclear: [] });
+  expect(await checkedSystemServices("darwin", root, toXml)).toEqual({ found: [], unchecked: [], unclear: [] });
+  // Beside them, Household's own system service is still found, and a file that really can't be read is still unchecked.
   writeFileSync(join(daemons, "local.household.plist"), plist("local.household", ["/bin/sh", "-c", 'exec "/Users/household/.household/bin/house" start'], { PATH: "/Users/household/.household/bin:/usr/bin" }));
   writeFileSync(join(daemons, "z.locked.plist"), QUEUE);
   chmodSync(join(daemons, "z.locked.plist"), 0o000);
   try {
     const checked = await checkedSystemServices("darwin", root, toXml);
     expect(checked.found.map(({ file }) => file.split("/").pop())).toEqual(["local.household.plist"]);
-    expect(checked.unchecked).toEqual([]);
-    expect(checked.denied.map((file) => file.split("/").pop())).toEqual(process.getuid?.() === 0 ? [] : ["z.locked.plist"]);
+    expect(checked.unchecked.map((file) => file.split("/").pop())).toEqual(process.getuid?.() === 0 ? [] : ["z.locked.plist"]);
     expect(checked.unclear).toEqual([]);
   } finally { chmodSync(join(daemons, "z.locked.plist"), 0o644); }
 });
@@ -239,7 +228,7 @@ test.skipIf(process.platform !== "darwin")("QA280 M2: the same services as binar
     expect(await Bun.spawn(["/usr/bin/plutil", "-convert", "binary1", join(daemons, name)]).exited).toBe(0);
     expect(readFileSync(join(daemons, name)).subarray(0, 6).toString("latin1")).toBe("bplist");
   }
-  expect(await checkedSystemServices("darwin", root)).toEqual({ found: [], unchecked: [], unclear: [], denied: [] });
+  expect(await checkedSystemServices("darwin", root)).toEqual({ found: [], unchecked: [], unclear: [] });
 });
 
 test("review round 2: a shell wrapper that runs house through a variable or at a redirection's edge is unclear, beside the QA runners, which stay no service of it", async () => {
@@ -250,12 +239,12 @@ test("review round 2: a shell wrapper that runs house through a variable or at a
   writeFileSync(join(daemons, "local.ghrunner.plist"), RUNNER);
   writeFileSync(join(daemons, "local.ghrunner.sweep.plist"), SWEEP);
   const mac = await checkedSystemServices("darwin", root);
-  expect(mac).toEqual({ found: [], unchecked: [], unclear: [join(daemons, "a.var.plist")], denied: [] });
+  expect(mac).toEqual({ found: [], unchecked: [], unclear: [join(daemons, "a.var.plist")] });
   const units = join(root, "etc", "systemd", "system");
   mkdirSync(units, { recursive: true });
   writeFileSync(join(units, "a.redirect.service"), "[Service]\nExecStart=/bin/sh -c 'exec house</dev/null start'\n");
   writeFileSync(join(units, "b.var.service"), "[Service]\nEnvironment=BIN=/usr/local/bin/house\nExecStart=/bin/sh -c 'exec \"$BIN\" start'\n");
   writeFileSync(join(units, "c.sweep.service"), "[Service]\nExecStart=/bin/bash /usr/local/libexec/household-runner/sweep.sh\n");
   const linux = await checkedSystemServices("linux", root);
-  expect(linux).toEqual({ found: [], unchecked: [], unclear: [join(units, "a.redirect.service"), join(units, "b.var.service")], denied: [] });
+  expect(linux).toEqual({ found: [], unchecked: [], unclear: [join(units, "a.redirect.service"), join(units, "b.var.service")] });
 });

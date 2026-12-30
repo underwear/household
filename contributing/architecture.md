@@ -360,22 +360,19 @@ handed over from inside the daemon, deferred or detached. The daemon only shows 
   meanwhile) or a rename only after the target, read again right before, carries the marker; a removal reads the
   marker again right before.
 - `infra/service-units.ts` reads the user's and the system's service files and fails closed: a regular file that can't
-  be read whole or is too big, a binary plist that doesn't convert (`plutil` over stdin, bounded), a folder that can't be
+  be read or is too big, a binary plist that doesn't convert (`plutil` over stdin, bounded), a folder that can't be
   listed, or a scan past its limits is `unchecked`, which blocks install and restart. An absent folder is nothing. A
-  system file or folder this user may not open at all (EACCES, EPERM: Tailscale's daemon ships a root-only plist) is
-  `denied`; the user's own count as unchecked. `app/login-service.ts` judges denied files by what runs
-  (`housesRunning`: `ps -A -ww -o pid= -o uid= -o args=`, async, 5 s): a `house start` of another uid, or one of this
-  user's that `Supervisor.supervisorOf` puts under a system service, goes to `elsewhere` and blocks; none, they are
-  `unseen`, a warning in status. The listing failing, or this user's uid unknown, makes them unchecked again.
+  root-only system plist (Tailscale's daemon ships one) blocks too, by design (v0.28 gate review): what launchd's user
+  domain or a process listing can tell doesn't establish that no system job runs Household, so the refusal names the
+  file and says why instead.
 - `infra/instance-lock.ts` `lockHolder`: who holds the lock by `holdInstanceLock`'s own rules (alive, this user's,
   this boot).
 
 Decisions (refuse rather than track):
 
 - **One Household at a time.** Install and restart refuse beside another supervisor of Household: another user service
-  of this state folder, any system service of `house start`, a running `house start` of another user or under a system
-  service while a system file can't be opened, an unchecked file (unreadable, or naming `house` without being a
-  property list), an unclear one (its command names `house` as a program some way not read; for a shell or
+  of this state folder, any system service of `house start`, an unchecked file (unreadable, or naming `house` without
+  being a property list), an unclear one (its command names `house` as a program some way not read; for a shell or
   interpreter, a `-c` string or a variable it uses, through `EnvironmentVariables` or `Environment=`, that does), or a
   service that runs the lock holder
   as its own (`Supervisor.supervisorOf`: launchd's `launchctl list`; systemd's innermost `.service` of the process's
@@ -1783,8 +1780,10 @@ first-look rule, the renewal through the store (lease, the exchange dispatched o
 `claude auth status` in the renewal's folder, promote or reject, the digest its own so a turned-off run's finishing
 holder needs no read) and the verification of a pending candidate (the pinned `VERIFY` command: the image's `curl`
 asks `api.anthropic.com/api/oauth/profile`, the request Claude Code itself makes, for the candidate's access token, given
-by stdin as its header line, the refresh token never in the VM; `parseProfile` takes `organization.uuid` from the whole
-answer as one JSON object, and the marker's organization promotes. Not `claude auth status` in a clean folder: the
+by stdin as its header line, the refresh token never in the VM; curl writes the final status on a line of its own after
+the body, and `parseProfile` decides only on a clean 200: one JSON object with no key twice anywhere (`strictObject`),
+no top-level `error` or `type: "error"`, a top-level `organization.uuid`. The marker's organization promotes, another
+rejects; a redirect, an error, a duplicate or anything else ambiguous stays pending. Not `claude auth status` in a clean folder: the
 pinned 2.1.354 reads the organization from a `.claude.json` such a folder lacks, starts the profile fetch and exits
 before its answer, so through a proxy with any latency it never names one, QA v28rb H1; nor that folder seeded with the
 expected organization, which would echo it. A test holds that the harness image installs `curl`; after a change of the

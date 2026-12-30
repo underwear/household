@@ -7,11 +7,13 @@
 // It says, and fails (exit 1) unless:
 // - `VERIFY` with `forVerification`'s stdin names the organization through `parseProfile` every time, at 0, 50, 120, 300
 //   and 50–300 ms, and names none for a token the provider refuses;
+// - through the real curl, only a clean 200 decides: a nested decoy names the top-level organization, and a redirect,
+//   an explicit error, a key twice, a nested organization alone or a 401 name none;
 // - the image's own `claude auth status`, given the same token in a folder, asks the same profile path (what tells the
 //   endpoint is still Claude Code's; that check never decides anything in Household).
 // Needs Docker, openssl, and the `oven/bun` image named below. Everything it starts is removed at the end (and on
 // SIGINT/SIGTERM). It never touches a Household, its folders or ports.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -21,21 +23,39 @@ const image = process.argv[2] ?? "household-agent-claude-code-tmux";
 const RUNS = Number(process.argv[3] ?? 10);
 const BUN_IMAGE = "oven/bun:1.4.4";
 const ORG = "0a9a7e2c-1111-4a1a-8a1a-aaaaaa000001";
+const OTHER = "0b9b7e2c-2222-4b2b-8b2b-bbbbbb000002";
 const PROFILE_PATH = new URL(PROFILE_URL).pathname;
 const HOST = new URL(PROFILE_URL).hostname;
 
 const FAKE = `
 import { readFileSync } from "node:fs";
 const LIVE = readFileSync("/box/token", "utf8").trim();
+const A = ${JSON.stringify(ORG)}, B = ${JSON.stringify(OTHER)};
+const mode = () => { try { return readFileSync("/state/mode", "utf8").trim(); } catch { return "unreadable"; } };
+const ANSWERS = {
+  "clean-b": [200, JSON.stringify({ organization: { uuid: B } })],
+  "decoy": [200, JSON.stringify({ organization: { uuid: B }, nested: { organization: { uuid: A } } })],
+  "nested-only": [200, JSON.stringify({ nested: { organization: { uuid: A } } })],
+  "redirect-a": [302, JSON.stringify({ organization: { uuid: A } })],
+  "redirect-b": [302, JSON.stringify({ organization: { uuid: B } })],
+  "error-a": [200, JSON.stringify({ type: "error", error: { type: "authentication_error" }, organization: { uuid: A } })],
+  "duplicate": [200, '{"organization":{"uuid":"' + B + '","uuid":"' + A + '"}}'],
+  "401-a": [401, JSON.stringify({ organization: { uuid: A } })],
+};
 Bun.serve({
   port: 443, hostname: "0.0.0.0",
   tls: { cert: readFileSync("/box/leaf.pem", "utf8"), key: readFileSync("/box/leaf.key", "utf8") },
   fetch(req) {
     const u = new URL(req.url);
     const live = (req.headers.get("authorization") ?? "") === "Bearer " + LIVE;
-    console.log(JSON.stringify({ path: u.pathname, live, agent: (req.headers.get("user-agent") ?? "").split("/")[0] }));
+    const served = mode();
+    console.log(JSON.stringify({ path: u.pathname, live, mode: served, agent: (req.headers.get("user-agent") ?? "").split("/")[0] }));
     if (u.pathname !== ${JSON.stringify(PROFILE_PATH)}) return Response.json({ type: "error" }, { status: 404 });
     if (!live) return Response.json({ type: "error", error: { type: "authentication_error" } }, { status: 401 });
+    // A mode it can't read (a shared folder's moment): an answer that decides nothing, never the clean one.
+    if (served !== "clean-a" && !ANSWERS[served]) return Response.json({ type: "error" }, { status: 500 });
+    const special = ANSWERS[served];
+    if (special) return new Response(special[1], { status: special[0], headers: { "content-type": "application/json", ...(special[0] === 302 ? { location: "/new-profile" } : {}) } });
     return Response.json({
       account: { uuid: "acct-probe", email: "probe@example.invalid", has_claude_max: true },
       organization: { uuid: ${JSON.stringify(ORG)}, name: "Probe Org", organization_type: "claude_max" },
@@ -94,6 +114,7 @@ const dir = mkdtempSync(join(tmpdir(), "claude-verify-probe-"));
 const box = join(dir, "box"), state = join(dir, "state");
 mkdirSync(box);
 mkdirSync(state);
+writeFileSync(join(state, "mode"), "clean-a\n");
 const tag = randomBytes(3).toString("hex");
 const network = `claude-verify-probe-${tag}`, fake = `cvp-fake-${tag}`, proxy = `cvp-proxy-${tag}`, vm = `cvp-vm-${tag}`;
 let cleaned = false;
@@ -107,6 +128,12 @@ const cleanup = async () => {
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { void cleanup().then(() => process.exit(130)); });
 
 const problems: string[] = [];
+/** A state file the containers read, replaced whole (never seen half-written through the shared folder). */
+const setState = async (name: string, text: string) => {
+  writeFileSync(join(state, `.${name}.tmp`), text);
+  renameSync(join(state, `.${name}.tmp`), join(state, name));
+  await Bun.sleep(300);
+};
 try {
   writeFileSync(join(box, "fake.ts"), FAKE);
   writeFileSync(join(box, "proxy.ts"), PROXY);
@@ -120,7 +147,7 @@ try {
   const credentials = { accessToken: access, refreshToken: `sk-ant-ort01-probe${randomBytes(24).toString("base64url")}`, expiresAt: Date.now() + 8 * 3_600_000, scopes: ["user:inference", "user:profile"] };
 
   await must(["docker", "network", "create", "--internal", network]);
-  await must(["docker", "run", "-d", "--name", fake, "--network", network, "--network-alias", HOST, "-v", `${box}:/box:ro`, BUN_IMAGE, "bun", "/box/fake.ts"]);
+  await must(["docker", "run", "-d", "--name", fake, "--network", network, "--network-alias", HOST, "-v", `${box}:/box:ro`, "-v", `${state}:/state:ro`, BUN_IMAGE, "bun", "/box/fake.ts"]);
   await must(["docker", "run", "-d", "--name", proxy, "--network", network, "-v", `${box}:/box:ro`, "-v", `${state}:/state:ro`, BUN_IMAGE, "bun", "/box/proxy.ts"]);
   const proxyUrl = `http://household:probe-proxy-token@${proxy}:3128`;
   // The sign-in VM's env as core sets it (its proxy), and the probe's CA for curl and Node: the real VM's tunnel ends at
@@ -133,7 +160,7 @@ try {
 
   const stdin = forVerification(credentialsFile(credentials))!;
   for (const [min, max] of [[0, 0], [50, 50], [120, 120], [300, 300], [50, 300]] as const) {
-    writeFileSync(join(state, "delay"), `${min} ${max}\n`);
+    await setState("delay", `${min} ${max}\n`);
     let named = 0;
     const times: number[] = [];
     for (let i = 0; i < RUNS; i++) {
@@ -147,9 +174,21 @@ try {
     console.log(`latency ${label}: VERIFY named the organization ${named}/${RUNS} (median ${median} ms)`);
     if (named !== RUNS) problems.push(`VERIFY failed at ${label}`);
   }
-  writeFileSync(join(state, "delay"), "0 0\n");
+  await setState("delay", "0 0\n");
+  await setState("mode", "clean-a\n");
   const refused = await run(["docker", "exec", "-i", vm, ...VERIFY], forVerification(credentialsFile({ ...credentials, accessToken: `sk-ant-oat01-probe-refused-${"x".repeat(20)}` })));
   if (parseProfile(refused.out) !== undefined) problems.push("a refused token named an organization");
+  // Only a clean 200 decides, through the real curl and its status line.
+  for (const [mode, want] of [["clean-b", OTHER], ["decoy", OTHER], ["nested-only", undefined], ["redirect-a", undefined], ["redirect-b", undefined], ["error-a", undefined], ["duplicate", undefined], ["401-a", undefined]] as const) {
+    await setState("mode", `${mode}\n`);
+    const said = await run(["docker", "exec", "-i", vm, ...VERIFY], stdin);
+    const got = said.code === 0 ? parseProfile(said.out)?.orgId : undefined;
+    const servedLine = (await run(["docker", "logs", "--tail", "1", fake])).out.trim();
+    if (!servedLine.includes(`"mode":"${mode}"`)) { problems.push(`the fake served ${servedLine} for ${mode}: run it again`); continue; }
+    console.log(`answer ${mode}: curl exit ${said.code}, names ${got === ORG ? "the key's organization" : got === OTHER ? "the other organization" : "none"}`);
+    if (got !== want) problems.push(`answer ${mode} named ${got ?? "none"}, not ${want ?? "none"}`);
+  }
+  await setState("mode", "clean-a\n");
   // What Claude Code itself asks for that token (no added latency): the same path, or the endpoint has moved.
   // (It may exit before its request is out, the very race VERIFY avoids: tried a few times.)
   let own: string[] = [];

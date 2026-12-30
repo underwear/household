@@ -11,7 +11,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { sha256Hex } from "../../src/infra/plain-folder";
 import { credentialsFile, EXCHANGE, parseStatus, READ_BACK, RENEW_STATUS, VERIFY, type ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
 import { waitFor } from "../helpers";
-import { credentials, FACTS, ORG, profileJson, seedLegacyPair, statusJson } from "../plugins/claude-signin-kit";
+import { credentials, FACTS, ORG, profileAnswer, seedLegacyPair, statusJson } from "../plugins/claude-signin-kit";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { dispatched, reconcileLives, rig } from "./signin-kit";
 
@@ -60,7 +60,7 @@ function answerClaude(f: HouseholdFixture, claude: Claude): void {
       // The provider's profile for the header's token: a refresh token in reach of the VM could be exchanged there.
       if ((stdin ?? "").includes("sk-ant-ort")) claude.implicit++;
       const org = parseStatus(claude.status() ?? "")?.orgId;
-      return org ? { ok: true, output: profileJson(org) } : { ok: false, output: "" };
+      return org ? { ok: true, output: profileAnswer(org) } : { ok: false, output: "" };
     }
     if (same(command, RENEW_STATUS)) {
       const said = claude.status();

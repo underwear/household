@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { classifyService, houseStarts, parsePlist, readServiceText, serviceCommands, serviceMarked, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
+import { classifyService, parsePlist, readServiceText, serviceCommands, serviceMarked, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { installedServices } from "../../src/infra/service-units";
 import { tempDir } from "../helpers";
@@ -131,7 +131,7 @@ test("what status says: on or off and what runs, then each warning", () => {
   expect(serviceHeadline(view({ kind: "unreadable" }))).toBe(`Run Household when you log in: unknown (${FILE} can't be read)`);
   expect(serviceNotes(view({ ...ours, outdated: true, linger: false, missing: ["python3"], elsewhere: ["the system service /etc/systemd/system/household.service"], unchecked: ["/Library/LaunchDaemons/x.plist"], unclear: ["/Library/LaunchDaemons/y.plist"] }))).toEqual([
     "Household already runs under the system service /etc/systemd/system/household.service: one Household at a time, so no service of this one is installed beside it",
-    "/Library/LaunchDaemons/x.plist can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether it runs Household: nothing is installed or restarted until it can (make it readable, or ask whoever set it up)",
+    "/Library/LaunchDaemons/x.plist can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether that service runs Household, and a Household under it would compete with this one: nothing is installed or restarted until it can. To go on, make it readable (or ask whoever set it up), or run Household without its login service: `house start` yourself, or a service of your own (\"Managing it yourself\" under \"Updates and troubleshooting\" in the docs)",
     "/Library/LaunchDaemons/y.plist runs `house` some other way than `house start`, so Household can't tell whether it runs Household: nothing is installed or restarted while it is there (if it does, keep managing it that way; if not, change its command or remove it, or ask whoever set it up)",
     "its settings are older than this release's: `house service install` updates them",
     "its PATH (/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin) doesn't find python3: install it there",
@@ -230,27 +230,4 @@ test("GPT C: a plist's structure, as launchd reads it: comments, CDATA, entities
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/usr/bin/env</string><string>house</string><string>start</string></array></dict></plist>", "/h")).toBe("unknown");
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/opt/house</string><integer>1</integer></array></dict></plist>", "/h")).toBe("unknown");
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/opt/bin/house", "/h")).toBe("unparsed");
-});
-
-test("M3: the `house start` processes of a listing (`ps -A -ww -o pid= -o uid= -o args=`): the program `house` by its last path part, `start` its first argument", async () => {
-  const listing = [
-    "    1     0 /sbin/launchd",
-    "  610   502 /Users/household/.household/bin/house start",
-    "  611   501 /Users/me/My Apps/household/bin/house start --verbose",
-    "  612   501 house start",
-    "  613   501 /usr/bin/vim /Users/me/notes/house",
-    "  614   501 /Users/me/.household/bin/house status",
-    "  615   501 /opt/bin/household start",
-    "  616   501 /opt/bin/house startle",
-    "garbage",
-    "",
-  ].join("\n");
-  expect(houseStarts(listing)).toEqual([{ pid: 610, uid: 502 }, { pid: 611, uid: 501 }, { pid: 612, uid: 501 }]);
-  // The machine's own listing reads through the same: async, bounded, none when ps fails.
-  const { housesRunning } = await import("../../src/app/login-service");
-  expect(await housesRunning(async () => ({ ok: true, stdout: listing, stderr: "" }))).toEqual([{ pid: 610, uid: 502 }, { pid: 611, uid: 501 }, { pid: 612, uid: 501 }]);
-  expect(await housesRunning(async () => ({ ok: false, stdout: "", stderr: "ps: timed out" }))).toBeUndefined();
-  let asked: string[] = [];
-  await housesRunning(async (command, options) => { asked = [...command, String(options?.timeoutMs)]; return { ok: true, stdout: "", stderr: "" }; });
-  expect(asked).toEqual(["ps", "-A", "-ww", "-o", "pid=", "-o", "uid=", "-o", "args=", "5000"]);
 });

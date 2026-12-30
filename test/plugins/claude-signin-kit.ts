@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyRef, Lease, PluginContext, PluginSigninStore, PluginUtilityVm, SourceOut, SourceRef } from "../../src/plugin-api";
-import { CLAUDE_SIGNIN, credentialsFile, EXCHANGE, READ_BACK, RENEW_STATUS, VERIFY, type ClaudeAccount, type ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
+import { CLAUDE_SIGNIN, credentialsFile, EXCHANGE, READ_BACK, RENEW_STATUS, STATUS_MARK, VERIFY, type ClaudeAccount, type ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
 import { LEGACY_GRANTS } from "../../src/app/plugins";
 import { staticSource, type SigninFacts } from "../../src/core/signin-facts";
 
@@ -36,6 +36,11 @@ export const profileJson = (orgId: string) => JSON.stringify({
   account: { uuid: "acct-1111", full_name: "Owner", display_name: "Owner", email: "owner@example.org", has_claude_max: true, has_claude_pro: false },
   organization: { uuid: orgId, name: "Example Org", organization_type: "claude_max", billing_type: "stripe_subscription", rate_limit_tier: "default_claude_max_5x", has_extra_usage_enabled: false },
 });
+
+/** What `VERIFY` prints (curl): the body, then its status line (`STATUS_MARK`), as `--write-out` frames it. */
+export const curlOutput = (body: string, status = 200) => `${body}\n${STATUS_MARK}${status}\n`;
+/** A clean 200 profile of organization `orgId`, as `VERIFY` prints it. */
+export const profileAnswer = (orgId: string) => curlOutput(profileJson(orgId));
 
 /** A fake clock and timers bound to it (`advance` runs what comes due, in order). */
 export class FakeClock {
@@ -79,7 +84,7 @@ export interface VmScript {
   hold?: Promise<void>;
   /** Whose the renewal's new tokens are (none: status fails). */
   renewStatus: () => string | undefined;
-  /** The provider's answer to a verification's profile request (none: the request fails). */
+  /** What a verification's profile request prints (`curlOutput`; none: curl fails). */
   verifyProfile: () => string | undefined;
   /** Exchanges Claude Code made on its own (an expired access token with a refresh token in reach, as far as fakes go). */
   implicitExchanges: number;
@@ -95,7 +100,7 @@ export function vmScript(now: () => number): VmScript {
     ran: [], booted: 0, closed: 0, implicitExchanges: 0, now,
     exchange: () => credentials(now() + 8 * HOUR, { refreshTokenExpiresAt: now() + 20 * 24 * HOUR }),
     renewStatus: () => statusJson({ orgId: ORG }),
-    verifyProfile: () => profileJson(ORG),
+    verifyProfile: () => profileAnswer(ORG),
     pane: "Opening browser to sign in…\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A\nPaste code here if prompted >",
     loginStatus: () => statusJson({ orgId: ORG }),
   };

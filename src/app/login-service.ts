@@ -2,7 +2,7 @@ import { accessSync, constants, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import {
-  houseStarts, otherUserHouse, serviceCommands, serviceFile, serviceManagerOf, serviceMarked, servicePath, serviceUnit, serviceWarnings, readServiceText, SERVICE_LABEL, SERVICE_TOOLS, SYSTEMD_UNIT, unclearWords, uncheckedWords,
+  serviceCommands, serviceFile, serviceManagerOf, serviceMarked, servicePath, serviceUnit, serviceWarnings, readServiceText, SERVICE_LABEL, SERVICE_TOOLS, SYSTEMD_UNIT, unclearWords, uncheckedWords,
   type ServiceOutcome, type ServiceView,
 } from "../core/login-service";
 import { SERVICE_STOP_TIMEOUT_S } from "../core/stop-bounds";
@@ -20,8 +20,7 @@ import { checkedInstalledServices, checkedSystemServices, type ServiceStop } fro
  * It refuses rather than tracks:
  * - one Household at a time: never beside another supervisor of Household (another service of this state folder, any
  *   system service of `house start`, a service that runs the Household of this state folder now as its own), nor while
- *   a service file or folder can't be read; a system file this user may not open at all is judged by what runs instead
- *   (a `house start` of another user, or under a system service, blocks; none found, it is a warning, M3);
+ *   a service file or folder can't be read;
  * - only its own file (its marker line) is ever written over or removed, checked again at the very moment; nothing is
  *   done to a manager's job by its name when that file isn't there;
  * - a Household running outside the service is stopped only through its own API, with the owner's word, its lock waited
@@ -41,16 +40,8 @@ export interface LoginServiceDeps {
   /** None on a system with neither launchd nor systemd. */
   supervisor?: Supervisor;
   files: ServiceFiles;
-  /**
-   * Every service of `house start` found (the user's, the system's), the files or folders that couldn't be read, and the
-   * system's files this user may not open at all (`unseen`).
-   */
-  services(): Promise<{ user: ServiceStop[]; system: ServiceStop[]; unchecked: string[]; unclear?: string[]; unseen?: string[] }>;
-  /**
-   * The running `house start` processes, each with its owner's uid (asked only while `unseen` files exist; async and
-   * bounded); none when they can't be listed (the unseen files then block, as any unreadable one).
-   */
-  processes?(): Promise<{ pid: number; uid: number }[] | undefined>;
+  /** Every service of `house start` found (the user's, the system's), and the files or folders that couldn't be read. */
+  services(): Promise<{ user: ServiceStop[]; system: ServiceStop[]; unchecked: string[]; unclear?: string[] }>;
   /** Who holds this state folder's instance lock now, by the lock's own rules (`lockHolder`): live, this boot. */
   holder(): { pid: number; holder: string; started: string } | undefined;
   /** Whether `pid` is a live process of this user. */
@@ -89,8 +80,6 @@ const STOP_WAIT_MS = (SERVICE_STOP_TIMEOUT_S + 20) * 1000;
 const START_WAIT_MS = 5 * 60_000;
 /** How long the Household started again in the background may take to answer. */
 const RECOVER_WAIT_MS = 3 * 60_000;
-/** At most so many of this user's other `house start` processes are asked which service runs them (each a bounded query). */
-const SUPERVISORS_ASKED = 4;
 
 export function createLoginService(deps: LoginServiceDeps) {
   const { home, paths, supervisor, files } = deps;
@@ -145,27 +134,6 @@ export function createLoginService(deps: LoginServiceDeps) {
       ...found.system.map((service) => `the system service ${service.file}`),
     ];
     let uncertain = state.unknown;
-    const unchecked = [...found.unchecked];
-    let unseen = found.unseen ?? [];
-    // System files this user may not open (M3): what runs decides. A `house start` of another user, or one of this user's
-    // run by a system service, blocks; none found, they are a warning. The processes not listed, or this user's uid not
-    // known: they block as any unreadable file (fail closed).
-    if (unseen.length) {
-      const running = deps.processes && deps.uid !== undefined ? await deps.processes().catch(() => undefined) : undefined;
-      if (running === undefined) { unchecked.push(...unseen); unseen = []; }
-      else {
-        let asked = 0;
-        for (const each of running) {
-          if (each.uid !== deps.uid) { elsewhere.push(otherUserHouse(each.pid, each.uid)); continue; }
-          // Its own service's, or the lock holder (judged below): never another supervisor's by that alone.
-          if (each.pid === state.pid || each.pid === holder?.pid) continue;
-          if (asked++ >= SUPERVISORS_ASKED) { uncertain ??= "which services run your other Households can't all be told"; break; }
-          const owner = await supervisor.supervisorOf(each.pid);
-          if (owner === "unknown") uncertain ??= `which service runs the \`house start\` of pid ${each.pid} can't be told`;
-          else if (owner?.scope === "system") elsewhere.push(`the ${manager} system service ${owner.name}`);
-        }
-      }
-    }
     // At run time too: the service that runs this state folder's Household as its own, when it isn't this one.
     if (household && household.runs !== "service") {
       const owner = await supervisor.supervisorOf(household.pid);
@@ -203,8 +171,7 @@ export function createLoginService(deps: LoginServiceDeps) {
       ...(state.pid ? { pid: state.pid } : {}),
       ...(household ? { household } : {}),
       elsewhere,
-      ...(unchecked.length ? { unchecked } : {}),
-      ...(unseen.length ? { unseen } : {}),
+      ...(found.unchecked.length ? { unchecked: found.unchecked } : {}),
       ...(found.unclear?.length ? { unclear: found.unclear } : {}),
       ...(linger === undefined ? {} : { linger }),
       missing: SERVICE_TOOLS.filter((tool) => !deps.onPath(tool, servicePath(manager))),
@@ -493,15 +460,6 @@ export async function accountOf(platform: string, uid: number, run: typeof runCo
   return undefined;
 }
 
-/**
- * The running `house start` processes (every user's), from `ps`, async and bounded (5 s); none when it fails. `ps -A -ww
- * -o pid= -o uid= -o args=` reads the same on macOS and Linux.
- */
-export async function housesRunning(run: typeof runCommand = runCommand): Promise<{ pid: number; uid: number }[] | undefined> {
-  const listed = await run(["ps", "-A", "-ww", "-o", "pid=", "-o", "uid=", "-o", "args="], { timeoutMs: 5_000 });
-  return listed.ok ? houseStarts(listed.stdout) : undefined;
-}
-
 /** The login service of this machine, with its real supervisor, files and lock: what the CLI and the daemon's status run. */
 export async function machineLoginService(options: {
   platform: NodeJS.Platform;
@@ -525,9 +483,8 @@ export async function machineLoginService(options: {
     files: serviceFiles,
     services: async () => {
       const [user, system] = [await checkedInstalledServices(home, options.platform), await checkedSystemServices(options.platform)];
-      return { user: user.found, system: system.found, unchecked: [...user.unchecked, ...system.unchecked], unclear: [...user.unclear, ...system.unclear], unseen: system.denied };
+      return { user: user.found, system: system.found, unchecked: [...user.unchecked, ...system.unchecked], unclear: [...user.unclear, ...system.unclear] };
     },
-    processes: () => housesRunning(),
     holder: () => lockHolder(options.paths.stateDir),
     alive: (pid) => pidState(pid) === "alive",
     onPath,
