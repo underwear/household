@@ -979,6 +979,11 @@ export const NET_QUEUE_BYTES = 4 * 1024 * 1024;
 export const NET_CLOSE_WAIT_MS = 1_000;
 /** The most a ping's or pong's data may be (a control frame's payload). */
 export const NET_PING_MAX_BYTES = 125;
+/**
+ * The most a request of `ctx.net.fetch` waits before its one retry (a random wait up to this): a connection that failed
+ * before the request was sent, or one of an `idempotent` request that failed before any answer (`PluginFetchInit`).
+ */
+export const NET_RETRY_JITTER_MS = 250;
 
 /**
  * A request of `ctx.net.fetch`: its method, headers and body (a `host` header is always Household's), and how the host
@@ -1004,6 +1009,16 @@ export interface PluginFetchInit {
   keepHeaders?: string[];
   /** The most the response's body may be, decompressed: `NET_BODY_BYTES` unless said, at most `NET_BODY_MAX_BYTES`. */
   maxBytes?: number;
+  /**
+   * Sending it twice does no harm (a read, or a request the service applies once however often it comes, such as one
+   * asking for what came after an item it names): a connection that fails before any answer came is tried again once,
+   * at once (after a moment's jitter, `NET_RETRY_JITTER_MS`), within the same `timeoutMs`. Whatever this says, a request
+   * whose connection failed before any byte of it was written is tried again so, once: it cannot have taken effect. The
+   * retry is checked as the first try was (the host declared, its addresses screened again). Never a stream body (it is
+   * sent once), never once less than half of `timeoutMs` is left, never after an answer came, the time ran out or the
+   * request was cancelled. Read when the request starts: changing the object afterwards changes nothing of it.
+   */
+  idempotent?: boolean;
 }
 
 /** How `ctx.net.socket` opens and carries a socket. */
@@ -1051,7 +1066,9 @@ export interface PluginNet {
   /**
    * Grant `outbound`: an https request to a host the manifest declares (`household.outbound.hosts`, port 443 unless an
    * entry says one), to a public address only, resolved and screened by Household and connected to as screened. An
-   * error names the host, never the path or the query.
+   * error names the host, never the path or the query. One that carries `unsent: true` (an own property) went nowhere:
+   * refused by a rule, its name not resolving, or its connection failed before any byte of it was written (after its
+   * one retry, `PluginFetchInit.idempotent`); without it, the request may have reached the server.
    */
   fetch?(url: string | URL, init?: PluginFetchInit): Promise<Response>;
   /** Grant `outbound`: a wss WebSocket to a declared host, under the same rules; resolves once it is open. */

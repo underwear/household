@@ -824,7 +824,10 @@ const refreshesOf = (g: ConnectorGate) => g.providers.slack.method("oauth.v2.acc
 
 test("Draining: a Slack refresh under way as the plugin is turned off, answered after its end with a rotated refresh token: the token is stored, and the next activation refreshes with it; the same when the refresh runs in a promise shared with a call that settled first", async () => {
   const g = await connectorGate();
-  const daemon = await run(g, { timeouts: { inFlight: 5_000, refreshWindow: 300 } });
+  // The window its own token stores take writes in after its end (60 s in production): wide enough that a slow machine's
+  // pause between the end and the answered refresh's write never closes it (300 ms did, on a CI runner), short enough
+  // that the re-enable below, which waits for it to close, comes well within the gate's wait.
+  const daemon = await run(g, { timeouts: { inFlight: 5_000, refreshWindow: 3_000 } });
   // The connection's token expired: B's next read refreshes it; Slack holds its answer.
   editLive(g, "slack", (entry) => ({ ...entry, expiresAt: 1, refreshToken: "xoxe-before-disable" }));
   const refresh = held();

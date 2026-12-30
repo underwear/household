@@ -642,7 +642,7 @@ test("a file is downloaded with the bot's token, which no failure shows; one ove
   const unreachable = setup({ apiBase: "http://127.0.0.1:1" }).open();
   const error = await unreachable.download(photo, signal).catch((failure) => failure);
   // Not ctx.net's failure (the test runtime's own fetch): nothing of it read, how long it ran said.
-  expect(error.message).toMatch(/^Telegram getFile failed: unreachable \(after \d+\.\d s\)$/);
+  expect(error.message).toMatch(/^Telegram getFile failed: connection lost \(after \d+\.\d s\)$/);
   expect(error.message.includes(TOKEN)).toBe(false);
 });
 
@@ -675,9 +675,9 @@ test("an offset that can't be saved twice in a row is an ERROR on the second; th
 test("a failed call says which method and why, and never shows the token", async () => {
   const { lines, open, listen } = setup({ apiBase: "http://127.0.0.1:1" });
   const channel = listen(open());
-  await expect(channel.post(sibling, "x")).rejects.toThrow("Telegram createForumTopic failed: unreachable (after ");
+  await expect(channel.post(sibling, "x")).rejects.toThrow("Telegram createForumTopic failed: connection lost (after ");
   await waitFor(() => lines.length > 0);
-  expect(lines[0]).toMatch(/^telegram house work: polling failed \(Telegram getUpdates failed: unreachable \(after \d+\.\d s\)\); retrying$/);
+  expect(lines[0]).toMatch(/^telegram house work: polling failed \(Telegram getUpdates failed: connection lost \(after \d+\.\d s\)\); retrying$/);
   expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
 });
 

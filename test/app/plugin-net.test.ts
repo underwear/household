@@ -232,7 +232,8 @@ describe("an allowed request", () => {
     const { fetch, dials } = net({ dns: { "mismatch.example.net": [API] } });
     const words = await rejection(fetch("https://mismatch.example.net/echo"));
     expect(words).toBe("plugin Fixture could not reach mismatch.example.net (ERR_TLS_CERT_ALTNAME_INVALID)");
-    expect(dials).toHaveLength(1);
+    // A refused name sent nothing (`DialFailure.unsent`): tried once more, refused again.
+    expect(dials).toHaveLength(2);
   });
 
   test("the time it may take, and the plugin's own signal", async () => {
