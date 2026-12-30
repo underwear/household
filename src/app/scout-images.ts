@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { imageArch, isPlaceholderLock, parseImageLock, type ImageLock } from "../core/image-lock";
+import { imageArch, isPlaceholderLock, parseImageLock, type ImageLock, type PreparedImage } from "../core/image-lock";
+import { HouseholdError } from "../core/errors";
+import type { ScoutImage as FrozenScoutImage } from "../core/scouts";
 import { futureBuildProblem, isPlaceholderScoutLock, parseScoutImageLock, pinnedScoutImage, scoutImageName, scoutLockProblem, type ScoutImageLock, type ScoutPin } from "../core/scout-image-lock";
 import { runCommand } from "../infra/process";
 import { COMPILED } from "../infra/release";
@@ -10,10 +12,10 @@ import embeddedScoutLock from "./release-scout-images.json" with { type: "json" 
 import { REPO_ROOT, VERSION } from "./version";
 
 /*
- * The standard scout images (scouts v2, P1.0): one per harness, `household-scout-<harness>`, built FROM that release's
- * harness image with the standard tools (`src/scout-image/`), pinned by the release's scout lock
- * (`core/scout-image-lock.ts`), a file of its own beside the image lock. Listed read-only (`house images`, `house
- * doctor`): nothing runs on them yet, scouts start on them in a later release.
+ * The standard scout images (scouts v2): one per harness, `household-scout-<harness>`, built FROM that release's harness
+ * image with the standard tools (`src/scout-image/`), pinned by the release's scout lock (`core/scout-image-lock.ts`), a
+ * file of its own beside the image lock. Every scout boots its harness's (P1.3), made ready off the reload queue
+ * (`ScoutImageReadiness`); `house images` and `house doctor` list them, and `house images pull` downloads them.
  */
 
 /** The release asset holding the scout lock, listed in the release's SHA256SUMS. */
@@ -124,12 +126,12 @@ const short = (digest: string) => `${digest.slice(0, 19)}…`;
 export function scoutImageStatusLine({ harness, source, state }: ImageStatus<ScoutImageSource>): { ok: boolean; text: string } {
   const what = `standard scout image of ${harness}`;
   if (source.kind === "unavailable") return { ok: false, text: `${what}: ${source.reason}` };
-  if (source.kind === "build") return { ok: true, text: `${what}: from its folder in this development checkout (listed only: scouts do not use it yet)` };
+  if (source.kind === "build") return { ok: true, text: `${what}: built here from its folder, on its harness's image, when a scout first needs it (this is a development checkout)` };
   const pinned = `${what}: pinned ${short(source.pin.manifest)}, built ${source.pin.builtAt.slice(0, 10)} on ${short(source.pin.parent.slice(source.pin.parent.indexOf("@") + 1))}`;
   if (state === "verified") return { ok: true, text: `${pinned}, downloaded and verified` };
-  if (state === "absent") return { ok: true, text: `${pinned}, not downloaded (listed only: scouts do not use it yet)` };
+  if (state === "absent") return { ok: true, text: `${pinned}, not downloaded yet: downloaded and verified when a scout first needs it (or now: \`house images pull\`)` };
   if (state === "unreadable") return { ok: false, text: `${pinned}: microsandbox's description of it was not understood, so it cannot be verified (is microsandbox the pinned version?)` };
-  if (state === "mismatch") return { ok: false, text: `${pinned}: what microsandbox holds is not the image this release was built with; it is refused` };
+  if (state === "mismatch") return { ok: false, text: `${pinned}: what microsandbox holds is not the image this release was built with; it is refused (\`house images pull\` downloads the right one)` };
   return { ok: true, text: `${pinned}, not checked: microsandbox could not be asked` };
 }
 
@@ -144,4 +146,83 @@ export async function scoutImageStatuses(scouts: readonly ScoutImage[], sources:
     try { return await sources(image, context, parents.get(image)); } catch (error) { return { kind: "unavailable", reason: `where it comes from could not be told (${(error as Error).message})` }; }
   };
   return imageStatuses(scouts, safely, inspect);
+}
+
+/**
+ * Which image a scout run waits for: its harness's standard scout image as its card froze it, by release and digest (or
+ * as built here). Two runs share one preparation only when this is the same, whatever their harness's name says.
+ */
+export const scoutImageKey = (harness: string, image: FrozenScoutImage): string => `${scoutImageName(harness)}@${image.release}@${image.digest ?? image.built ?? "unknown"}`;
+
+/**
+ * Standard scout images being made ready, off the reload queue, keyed by the frozen image identity (`scoutImageKey`):
+ * runs waiting for the same image share one preparation, each waiting on its own signal. One that leaves (its run ended)
+ * stops only its own wait; the preparation (a download) is cancelled once the last waiter left. Nothing is kept once it
+ * settles: each run checks what it got, and its VM is made from that alone. `stop` cancels everything and waits for it
+ * to end (a stop drains). A prefetch (`prefetch`) waits as one more waiter, until the stop.
+ */
+export class ScoutImageReadiness {
+  private readonly entries = new Map<string, { promise: Promise<PreparedImage>; control: AbortController; waiters: number }>();
+  /** Every preparation started and not settled yet, a cancelled one too: what `stop` waits for. */
+  private readonly running = new Set<Promise<unknown>>();
+  /** Ends every prefetch's wait at the stop. */
+  private readonly lifetime = new AbortController();
+  private stopped = false;
+
+  /** `key`'s image ready, made by `make` (on the preparation's own signal) unless a preparation of it runs already. */
+  ready(key: string, make: (signal: AbortSignal) => Promise<PreparedImage>, signal: AbortSignal): Promise<PreparedImage> {
+    if (this.stopped) return Promise.reject(new HouseholdError("Household is stopping"));
+    if (signal.aborted) return Promise.reject(new HouseholdError("no longer waited for"));
+    let entry = this.entries.get(key);
+    if (!entry) {
+      const control = new AbortController();
+      const made = entry = { promise: Promise.resolve().then(() => make(control.signal)), control, waiters: 0 };
+      const settled = made.promise.then(() => undefined, () => undefined).finally(() => {
+        this.running.delete(settled);
+        if (this.entries.get(key) === made) this.entries.delete(key);
+      });
+      this.running.add(settled);
+      this.entries.set(key, made);
+    }
+    const shared = entry;
+    shared.waiters++;
+    return new Promise<PreparedImage>((resolve, reject) => {
+      let done = false;
+      const leave = () => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener("abort", left);
+        shared.waiters--;
+      };
+      const left = () => {
+        leave();
+        reject(new HouseholdError("no longer waited for"));
+        // The last one gone while it runs: its download stops, and the next run starts a fresh one.
+        if (shared.waiters === 0 && this.entries.get(key) === shared) {
+          this.entries.delete(key);
+          shared.control.abort();
+        }
+      };
+      signal.addEventListener("abort", left, { once: true });
+      shared.promise.then((image) => { if (!done) { leave(); resolve(image); } }, (error: unknown) => { if (!done) { leave(); reject(error); } });
+    });
+  }
+
+  /** `key`'s image made ready ahead of any run (a workspace whose scouts are on): its failure is only logged by `failed`. */
+  prefetch(key: string, make: (signal: AbortSignal) => Promise<PreparedImage>, failed: (error: unknown) => void = () => {}): void {
+    if (this.stopped || this.entries.has(key)) return;
+    void this.ready(key, make, this.lifetime.signal).catch((error: unknown) => { if (!this.lifetime.signal.aborted) failed(error); });
+  }
+
+  /** How many runs (and prefetches) wait for `key` now; 0 when nothing prepares it. */
+  waiting(key: string): number { return this.entries.get(key)?.waiters ?? 0; }
+
+  /** Everything cancelled (no new preparation starts), and resolved once every preparation under way has ended. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.lifetime.abort();
+    for (const entry of this.entries.values()) entry.control.abort();
+    this.entries.clear();
+    await Promise.all([...this.running]);
+  }
 }

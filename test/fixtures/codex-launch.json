@@ -536,7 +536,7 @@
     ]
   },
   "s-meter": {
-    "image": "household-agent-codex-app-server",
+    "image": "household-scout-codex-app-server",
     "env": {
       "PLAYWRIGHT_BROWSERS_PATH": "/opt/household/playwright",
       "RUSTUP_HOME": "/opt/household/rustup",
@@ -556,6 +556,8 @@
       "HOUSEHOLD_SKILLS_LINKS": ".claude/skills:.agents/skills",
       "HTTPS_PROXY": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
       "https_proxy": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
+      "HTTP_PROXY": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
+      "http_proxy": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
       "HOUSEHOLD_PET_TOKEN": "token-work-s-meter"
@@ -564,10 +566,10 @@
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "s-meter",
-      "household.launch": "63b30270efde7f8f",
-      "household.env": "63b30270efde7f8f",
-      "household.placement": "scout/plain@63b30270efde7f8f",
-      "household.disk": "household.work.s-meter.me.docker"
+      "household.launch": "4fb8611b5fdfafba",
+      "household.env": "4fb8611b5fdfafba",
+      "household.placement": "scout/plain@4fb8611b5fdfafba",
+      "household.disk": "none"
     },
     "mounts": [
       {
@@ -586,17 +588,11 @@
         "source": "/state/tls/ca.crt",
         "target": "/etc/household/ca.crt",
         "readOnly": true
-      },
-      {
-        "type": "disk",
-        "source": "household.work.s-meter.me.docker",
-        "target": "/var/lib/docker",
-        "size": "10G"
       }
     ]
   },
   "s-apps": {
-    "image": "household-agent-codex-app-server",
+    "image": "household-scout-codex-app-server",
     "env": {
       "PLAYWRIGHT_BROWSERS_PATH": "/opt/household/playwright",
       "RUSTUP_HOME": "/opt/household/rustup",
@@ -616,6 +612,8 @@
       "HOUSEHOLD_SKILLS_LINKS": ".claude/skills:.agents/skills",
       "HTTPS_PROXY": "http://household:token-work-s-apps@host.microsandbox.internal:3128",
       "https_proxy": "http://household:token-work-s-apps@host.microsandbox.internal:3128",
+      "HTTP_PROXY": "http://household:token-work-s-apps@host.microsandbox.internal:3128",
+      "http_proxy": "http://household:token-work-s-apps@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
       "HOUSEHOLD_PET_TOKEN": "token-work-s-apps"
@@ -624,10 +622,10 @@
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "s-apps",
-      "household.launch": "93fb008b31f607d8",
-      "household.env": "93fb008b31f607d8",
-      "household.placement": "scout/signin@93fb008b31f607d8",
-      "household.disk": "household.work.s-apps.me.docker"
+      "household.launch": "ab61e7906ee36ae6",
+      "household.env": "ab61e7906ee36ae6",
+      "household.placement": "scout/signin@ab61e7906ee36ae6",
+      "household.disk": "none"
     },
     "mounts": [
       {
@@ -646,12 +644,6 @@
         "source": "/state/tls/ca.crt",
         "target": "/etc/household/ca.crt",
         "readOnly": true
-      },
-      {
-        "type": "disk",
-        "source": "household.work.s-apps.me.docker",
-        "target": "/var/lib/docker",
-        "size": "10G"
       }
     ]
   }

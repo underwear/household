@@ -448,7 +448,7 @@
     ]
   },
   "s-meter": {
-    "image": "household-agent-claude-code-tmux",
+    "image": "household-scout-claude-code-tmux",
     "env": {
       "PLAYWRIGHT_BROWSERS_PATH": "/opt/household/playwright",
       "RUSTUP_HOME": "/opt/household/rustup",
@@ -475,6 +475,8 @@
       "HOUSEHOLD_SKILLS_LINKS": ".claude/skills:.agents/skills",
       "HTTPS_PROXY": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
       "https_proxy": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
+      "HTTP_PROXY": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
+      "http_proxy": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
       "HOUSEHOLD_PET_TOKEN": "token-work-s-meter"
@@ -483,10 +485,10 @@
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "s-meter",
-      "household.launch": "f572852cd985bd8a",
-      "household.env": "f572852cd985bd8a",
-      "household.placement": "scout/plain@f572852cd985bd8a",
-      "household.disk": "household.work.s-meter.me.docker"
+      "household.launch": "1789e9551c529a14",
+      "household.env": "1789e9551c529a14",
+      "household.placement": "scout/plain@1789e9551c529a14",
+      "household.disk": "none"
     },
     "mounts": [
       {
@@ -505,12 +507,6 @@
         "source": "/state/tls/ca.crt",
         "target": "/etc/household/ca.crt",
         "readOnly": true
-      },
-      {
-        "type": "disk",
-        "source": "household.work.s-meter.me.docker",
-        "target": "/var/lib/docker",
-        "size": "10G"
       }
     ]
   }

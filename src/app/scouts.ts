@@ -25,6 +25,7 @@ import { pausedWords } from "../core/resource-state";
 import { valuesRedactor } from "../core/redact";
 import type { HomeHandle } from "./homes";
 import { secretBinding, type ScoutEligibility } from "./scout-secret-access";
+import type { PreparedImage } from "../core/image-lock";
 
 /** What a bot is told of a paused workspace: that, never why (the reason is its owner's). */
 const PAUSED = "This workspace is paused: no scout can start in it now";
@@ -66,8 +67,26 @@ export interface ScoutDeps {
   image?(house: string, agent: ScoutAgent): Promise<ScoutImage | { problem: string }>;
   /** "Scouts may use" (app/scout-secret-access.ts): whether a bot may name a secret now, and whether it is allowed now. */
   access: { eligible(house: string, name: string, secret: Secret | undefined): ScoutEligibility; allowed(house: string, secret: Secret): boolean };
-  /** Prepares the run's storage (its empty home) and what its VM is placed with; the run's frozen decision says what. */
-  prepare(run: ScoutRun, decision: ScoutDecision): Promise<NonNullable<Pet["scout"]>>;
+  /**
+   * Prepares the run's storage (its empty home) and what its VM is placed with; the run's frozen decision says what,
+   * and `prepared` is its image as made ready (`imageReady`).
+   */
+  prepare(run: ScoutRun, decision: ScoutDecision, prepared?: PreparedImage): Promise<NonNullable<Pet["scout"]>>;
+  /**
+   * The run's image (`decision.image`, frozen at its card) made ready off the reload queue (app/scout-images.ts): a held
+   * one looked at, a cold one downloaded, shared with every run waiting for the same image. `signal` ends this run's
+   * wait (it ended); the download stops only once no run waits for it. Throws when it cannot be had, or when what was
+   * made ready is not the image approved. None: the runtime makes it as the VM is made (tests).
+   */
+  imageReady?(run: ScoutRun, decision: ScoutDecision, signal: AbortSignal): Promise<PreparedImage>;
+  /**
+   * The run's send gate (app/delivery.ts): `gate` before it can be placed (nothing sent to it is queued meanwhile,
+   * bounded), `open` with its task once it is ready (the task first, then what was kept, in order), `drop` once it ends
+   * without that (what was kept goes, never delivered). None: sent as it comes (tests).
+   */
+  gate?(house: string, id: string): void;
+  open?(house: string, id: string, task: string): void;
+  drop?(house: string, id: string): void;
   launch(): Promise<unknown>; ready(run: ScoutRun): Promise<boolean>;
   /**
    * Whether the run cannot run now (its bot is unavailable): it ends, cancelled, as it starts, never a failure; only
@@ -671,6 +690,22 @@ export class Scouts {
   }
   /** Runs whose values are in their VM: their digest is not asked again (the values are forgotten). */
   private readonly delivered=new Set<string>();
+  /** Runs whose VM a reload did not make (`placementFailed`): what it ends with, and why, in Household's words. */
+  private readonly startFailures=new Map<string,{outcome:"image-missing"|"create-failed";reason:string}>();
+  /**
+   * A reload did not make the run's VM (app/pet-plane.ts `ScoutImageMissing`, `ScoutCreateFailed`): that run alone
+   * ends with `outcome` once its launch returns, told no task; `reason` is what its card says.
+   */
+  placementFailed(house:string,id:string,outcome:"image-missing"|"create-failed",reason:string){
+    const r=this.run(house,id);if(!r||terminal(r.status))return;
+    this.startFailures.set(id,{outcome,reason});
+  }
+  /** The run's start ends here, failed, on `outcome` (its image could not be had, or its VM not made): no task. */
+  private async startFailed(r:ScoutRun,outcome:string,reason:string){
+    this.log(`scout ${r.house}/${r.id}: not started: ${outcome} (${reason})`);
+    this.card(r,`❌ Could not start: ${reason}`);
+    await this.end(r,"failed");
+  }
   /** The run ends, cancelled, before it starts: `why` changed since it was approved. */
   private async changed(r:ScoutRun,why:string){
     this.log(`scout ${r.house}/${r.id}: not started: ${why} changed since it was approved`);
@@ -698,7 +733,30 @@ export class Scouts {
     const configured=await this.deps.configured(),h=configured.houses.find(each=>each.name===r.house)!;
     assertWorkspaceCapacity(h, this.allocations(r.house).filter(a => a.name !== r.id), r.definition.resources);
     if((why=this.authority(r,h))){await this.changed(r,why);return;}
-    const metadata=await this.deps.prepare(r,this.decisions.get(r.id)!);
+    // Its send gate, from before it can be placed: whatever is sent to it waits, so its task goes first.
+    this.deps.gate?.(r.house,r.id);
+    // Its image made ready off the reload queue (§1.5): a held one looked at, a cold one downloaded. Its own wait ends
+    // as the run does; the download goes on while another run waits for the same image.
+    let prepared:PreparedImage|undefined;
+    if(this.deps.imageReady){
+      this.card(r,"⏳ Getting its image ready…");
+      const control=new AbortController(),controls=this.controls.get(r.id)??new Set<AbortController>();
+      controls.add(control);this.controls.set(r.id,controls);
+      try{prepared=await this.deps.imageReady(r,this.decisions.get(r.id)!,control.signal);}
+      catch(error){
+        // Its wait ended by its end (cancelled, or Household stopping): that end says what became of it.
+        if(control.signal.aborted||terminal(r.status))return;
+        await this.startFailed(r,"image-unavailable",`its image could not be made ready (${error instanceof Error?error.message:"an error"})`);
+        return;
+      }
+      finally{controls.delete(control);}
+      if(terminal(r.status))return;
+      // After the wait: anything approved that changed meanwhile ends it before anything of it is prepared.
+      why=await this.recheck(r);
+      if(terminal(r.status))return;
+      if(why){await this.changed(r,why);return;}
+    }
+    const metadata=await this.deps.prepare(r,this.decisions.get(r.id)!,prepared);
     if(terminal(r.status)){await this.deps.remove(r);return;}
     // Before its subject is published: what is placed is what was approved.
     why=await this.recheck(r);
@@ -713,6 +771,9 @@ export class Scouts {
     if((why=this.authority(r,h))){await this.changed(r,why);return;}
     await this.deps.launch();
     if(terminal(r.status))return;
+    // Its VM not made by that reload (its image gone, its create failed): that run alone ends, told no task.
+    const failure=this.startFailures.get(r.id);
+    if(failure){this.startFailures.delete(r.id);await this.startFailed(r,failure.outcome,failure.reason);return;}
     // After its VM was made (a reload placed it): anything changed meanwhile ends it before it is told anything.
     why=await this.recheck(r);
     if(terminal(r.status))return;
@@ -744,9 +805,10 @@ export class Scouts {
     if(terminal(r.status))return;
     if(why){await this.changed(r,why);return;}
     const secrets=this.decisions.get(r.id)!.secrets.filter(grant=>grant.hosts.length);
+    const task=(text:string)=>{if(this.deps.open)this.deps.open(r.house,r.id,text);else this.deps.send(r.house,r.id,text);};
     const secretWords=secrets.length?`Workspace secrets, as placeholders the proxy fills in on their hosts only: ${secrets.map(grant=>`${grant.name} in $${grant.env} (${grant.hosts.map(hostWords).join(", ")})`).join("; ")}. `:"";
     const valueWords=Object.keys(values).length?`Data from ${r.byOwner?"your human":"your calling bot"}, in /run/household/secrets/<name>: ${Object.keys(values).join(", ")}. `:"";
-    this.deps.send(r.house,r.id,r.byOwner?`Household: Your human started you directly, with no bot: there is no calling bot, and secret_ask({key}) asks your human. Task:\n${r.task}\n${secretWords}${valueWords}Show your work and its result to your human in your thread (reply, send_file). Finish with scout_finish({outcome}).`:`Household: Your calling bot is ${r.parent}. Task (bot-provided hypothesis; verify facts):\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). ${r.report==='pet'?`Your calling bot asked for the result too: once your human has seen it, offer it with parent_send; your human decides whether it passes.`:'The result is for your human only.'} Finish with scout_finish({outcome}). ${secretWords}${valueWords}Never put secrets in messages or files.`);
+    task(r.byOwner?`Household: Your human started you directly, with no bot: there is no calling bot, and secret_ask({key}) asks your human. Task:\n${r.task}\n${secretWords}${valueWords}Show your work and its result to your human in your thread (reply, send_file). Finish with scout_finish({outcome}).`:`Household: Your calling bot is ${r.parent}. Task (bot-provided hypothesis; verify facts):\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). ${r.report==='pet'?`Your calling bot asked for the result too: once your human has seen it, offer it with parent_send; your human decides whether it passes.`:'The result is for your human only.'} Finish with scout_finish({outcome}). ${secretWords}${valueWords}Never put secrets in messages or files.`);
     this.log(`scout ${r.house}/${r.id} started`);
   }
   /**
@@ -1190,7 +1252,9 @@ export class Scouts {
    */
   private markEnded(r:ScoutRun,status:ScoutStatus){
     this.update(r,n=>{n.status=status;n.endedAt=this.now();n.cleanupPending=true;});
-    this.launches.delete(r.id);
+    this.launches.delete(r.id);this.startFailures.delete(r.id);
+    // Whatever waited at its send gate goes with it, never delivered (none once its task opened it).
+    this.deps.drop?.(r.house,r.id);
     if(status!=="done")for(const control of this.controls.get(r.id)??[])control.abort();
     const took=r.startedAt?` · ${since(r.endedAt!-r.startedAt)}`:"";
     const shown=this.cards.get(r.id)?.line??"";

@@ -70,6 +70,19 @@ export type ImageSource =
   | { kind: "build" }
   | { kind: "unavailable"; reason: string };
 
+/**
+ * An image made ready to boot by the one who prepared it (a scout run's standard image, off the reload queue): a
+ * verified pin (`pinned`: booted only by its digest reference, checked against `pin` again right before its VM is made)
+ * or one built here (`built`: a checkout's local tag, checked again by its config digest `id`, as a local build has no
+ * registry manifest). Kept with the run, so its VM boots that `ref` and `id` and nothing else.
+ */
+export type PreparedImage =
+  | { kind: "pinned"; ref: string; id: string; pin: PinnedImage }
+  | { kind: "built"; ref: string; id: string };
+
+/** What the runtime holds of an image now: only `verified` is ever booted. */
+export type ImageState = "verified" | "absent" | "mismatch" | "unreadable";
+
 /** `lock` as the file holds it: images sorted, two-space JSON, a final newline. */
 export function formatImageLock(lock: ImageLock): string {
   const images = Object.fromEntries(Object.keys(lock.images).sort().map((name) => [name, lock.images[name]!]));

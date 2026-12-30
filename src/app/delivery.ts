@@ -240,6 +240,12 @@ export class Delivery {
    * fence (nothing is refused, all waits), and nothing typed into its VM meanwhile.
    */
   private readonly backup = new Map<string, { count: number; thawed: Promise<void>; thaw: () => void }>();
+  /**
+   * Scout runs still starting (`gateSend`), each with what was sent to it meanwhile, in order: kept here, never queued,
+   * so its task goes first once it is open (`openSend`); at most `GATE_MAX`. Not a hold: a hold keeps its launch back.
+   * The gate orders delivery; it approves nothing.
+   */
+  private readonly gates = new Map<string, MessageDraft[]>();
 
   /** Whether nothing goes out to the bot now: held for a restart (`suspend`), as it cannot run (`hold`), or for a backup. */
   private paused(name: string): boolean {
@@ -674,6 +680,17 @@ export class Delivery {
    * message written in a place is a repeat, or edits, only of one written through the same channel.
    */
   send(house: string, pet: string, draft: MessageDraft): { activity: Activity; queued?: number; waiting?: true } {
+    // A scout run still starting (`gateSend`): kept, in order, until its task has gone first; past the bound, dropped.
+    const gate = this.gates.get(key(house, pet));
+    if (gate) {
+      if (gate.length >= GATE_MAX) {
+        this.events.error(`bot ${house}/${pet}: a message sent while it starts was dropped: ${GATE_MAX} wait for it already`);
+        return { activity: "idle" };
+      }
+      gate.push(draft);
+      this.events.info(`bot ${house}/${pet}: message kept until it has started`);
+      return { activity: "idle", waiting: true };
+    }
     const channel = parsePlaceKey(draft.place)?.channel;
     if (draft.ref !== undefined && this.store.byRef(house, draft.ref, channel)) return this.state(house, pet);
     if (draft.edits === undefined) return this.queue(house, pet, draft);
@@ -801,6 +818,35 @@ export class Delivery {
     const { status, leftover } = result;
     this.events.info(`${name}: ${{ stopped: "stopped by its person", idle: "was doing nothing to stop", failed: "could not be stopped" }[status]}`);
     return { status, ...(leftover === undefined ? {} : { leftover }) };
+  }
+
+  /**
+   * A scout run's send gate closed, from before its run can be placed: nothing sent to it is queued until `openSend`
+   * (chat, its calling bot's passed messages, a retry), each kept in order, at most `GATE_MAX`. Its launch is not held.
+   */
+  gateSend(house: string, pet: string): void {
+    if (!this.gates.has(key(house, pet))) this.gates.set(key(house, pet), []);
+  }
+
+  /** The gate open (the run's agent ready): `first` (its task) queued first, then what was kept, in order. Nothing when none is closed. */
+  openSend(house: string, pet: string, first: MessageDraft): void {
+    const kept = this.gates.get(key(house, pet));
+    if (!kept) return;
+    this.gates.delete(key(house, pet));
+    for (const draft of [first, ...kept]) this.send(house, pet, draft);
+  }
+
+  /** A run that ended without its task (cancelled, failed): its gate goes with what was kept, none of it ever queued. */
+  dropSend(house: string, pet: string): void {
+    const kept = this.gates.get(key(house, pet));
+    if (!kept) return;
+    this.gates.delete(key(house, pet));
+    if (kept.length) this.events.info(`bot ${house}/${pet}: ${kept.length} message${kept.length === 1 ? "" : "s"} sent while it started not delivered: it ended`);
+  }
+
+  /** Whether a scout run's send gate is closed (`gateSend`). */
+  gated(house: string, pet: string): boolean {
+    return this.gates.has(key(house, pet));
   }
 
   /** Hold queued messages and ignore old session events while its VM is restarting. */
@@ -1001,6 +1047,7 @@ export class Delivery {
     this.fences.delete(name);
     this.waiting.delete(name);
     this.keptAsIs.delete(name);
+    this.gates.delete(name);
     this.probing.get(name)?.next?.();
     this.probing.delete(name);
   }
@@ -1013,6 +1060,7 @@ export class Delivery {
     this.fences.clear();
     this.waiting.clear();
     this.keptAsIs.clear();
+    this.gates.clear();
     for (const state of this.probing.values()) state.next?.();
     this.probing.clear();
   }
@@ -1751,6 +1799,8 @@ export class Delivery {
 }
 
 const key = (house: string, pet: string) => `${house}/${pet}`;
+/** The most messages a scout run's send gate keeps while it starts (`Delivery.gateSend`). */
+export const GATE_MAX = 32;
 
 /** How many of what waits are held (`Delivery.holdOrigin`), for a log line (`inner`: inside its parentheses already); nothing when none is. */
 const heldNote = (inbox: { size: number; deliverable: number }, inner = false) => {

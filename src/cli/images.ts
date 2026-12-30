@@ -12,9 +12,9 @@ import { legacyBlocks } from "../app/plugin-inherited";
 
 /**
  * `house images [pull]`: each harness's image (pinned by digest in a release) and whether microsandbox holds it,
- * verified; `pull` downloads and verifies the pinned ones it does not hold (`house update` runs the new release's, so
- * its restart waits for no download). Then each harness's standard scout image, read-only: listed with its pin and
- * whether microsandbox holds it, never pulled (scouts do not use it yet). A failure sets the exit code; nothing falls back to a tag.
+ * verified, then each harness's standard scout image (what every scout boots) the same way; `pull` downloads and
+ * verifies the pinned ones it does not hold (`house update` runs the new release's, so its restart and its first scout
+ * wait for no download). A failure sets the exit code; nothing falls back to a tag.
  */
 export async function images(paths: Paths, pull: boolean): Promise<void> {
   // A fenced daemon, or one that cannot say: refused. A running one: its validated storage. None: a snapshot of its own.
@@ -36,9 +36,8 @@ export async function images(paths: Paths, pull: boolean): Promise<void> {
 }
 
 /**
- * What `house images` prints, line by line through `print`: each harness's image (pulled first with `pull`, when
- * pinned and not verified), then each standard scout image, which is only listed (`pullPinned` is never called for
- * one). Resolves to whether any line is a failure.
+ * What `house images` prints, line by line through `print`: each harness's image, then each standard scout image, each
+ * pulled first with `pull` when pinned and not verified. Resolves to whether any line is a failure.
  */
 export async function reportImages({ statuses, scouts, pull, pullPinned, say: print }: {
   statuses: ImageStatus[];
@@ -64,6 +63,16 @@ export async function reportImages({ statuses, scouts, pull, pullPinned, say: pr
     if (!ok) failed = true;
   }
   for (const status of scouts) {
+    if (pull && status.source.kind === "pinned" && status.state !== "verified") {
+      try {
+        await pullPinned(status.source.pin, () => print(`downloading the standard scout image of ${status.harness}…`));
+        status.state = "verified";
+      } catch (error) {
+        print(`✗ standard scout image of ${status.harness}: ${inline((error as Error).message)}`);
+        failed = true;
+        continue;
+      }
+    }
     const { ok, text } = scoutImageStatusLine(status);
     print(`${ok ? "✓" : "✗"} ${text}`);
     if (!ok) failed = true;

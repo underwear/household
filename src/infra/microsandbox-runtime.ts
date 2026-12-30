@@ -15,7 +15,7 @@ import { containedFile, folderSize, freeAt, imageUse, type FolderSize, type MsbD
 import { fileIdentity, MicrosandboxStorageWatch, socketPathProblem, touchPin, type FolderIdentities, type MicrosandboxSnapshot } from "./microsandbox-paths";
 import type { MsbReach } from "./microsandbox-isolation";
 import { HouseholdError } from "../core/errors";
-import type { ImageSource, PinnedImage } from "../core/image-lock";
+import type { ImageSource, ImageState, PinnedImage, PreparedImage } from "../core/image-lock";
 import type { DiskUse, HostFree } from "../core/metrics";
 import { collectCommand } from "./process";
 import type { HomeVolume } from "../core/names";
@@ -144,6 +144,12 @@ export interface MicrosandboxOptions {
   run?: MicrosandboxRun;
   /** Where an agent image comes from (`app/agent-images.ts`): pinned, built here, or not obtainable. None: built here. */
   images?: (tag: string, contextDir?: string) => Promise<ImageSource>;
+  /**
+   * Where a standard scout image comes from (`app/scout-images.ts`): `sources` asked with its folder (`context`: a
+   * checkout's `src/scout-image`, none in a release) and its harness image's; `context` is what a checkout builds it
+   * from, on the harness image it resolved. None: built here.
+   */
+  scoutImages?: { context?: string; sources: (image: string, contextDir?: string, parentContext?: string) => Promise<ImageSource> };
   /** The wait before a pull's second try, doubled before its third. */
   pullRetryMs?: number;
   /** Where msb keeps its VMs' folders and its volumes (as resolved at the start, `storage`, unless a test says). */
@@ -180,7 +186,7 @@ export class ImageUnreadable extends HouseholdError {
 }
 
 /** What msb holds of a pinned image (`pinState`). */
-export type PinState = "verified" | "absent" | "mismatch" | "unreadable";
+export type PinState = ImageState;
 
 /**
  * A pinned image as `msb image inspect <pin.ref> --format json` answered: `verified` when msb's digest of it (the arch's
@@ -221,6 +227,8 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   private readonly afterSetup = new Map<string, () => Promise<void>>();
   /** VMs started without guest services (`ContainerSpec.noGuestServices`). */
   private readonly withoutServices = new Set<string>();
+  /** VMs started without their setup and on-start execs (`ContainerSpec.noEnvironmentPhases`). */
+  private readonly withoutPhases = new Set<string>();
   private readonly setupRunSources = new Map<string, string>();
   private readonly setupRuns = new Map<string, Promise<EnvironmentSetupResult>>();
   private readonly setupResults = new Map<string, EnvironmentSetupResult>();
@@ -439,6 +447,73 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return found;
   }
 
+  /** Each standard scout image's source as first resolved in this process: one answer for a card and its VM. */
+  private readonly scoutSources = new Map<string, Promise<ImageSource>>();
+  /**
+   * Where standard scout image `image` comes from (`MicrosandboxOptions.scoutImages`), its harness image `parent` built
+   * from `parentContext`: resolved once per process, as `imageSource` is, so what a Run card shows is what its VM boots.
+   */
+  scoutImageSource(image: string, parentContext: string | undefined): Promise<ImageSource> {
+    const key = `${image}\0${parentContext ?? ""}`;
+    let found = this.scoutSources.get(key);
+    if (!found) {
+      const scouts = this.options.scoutImages;
+      found = Promise.resolve(scouts ? scouts.sources(image, scouts.context, parentContext) : { kind: "build" as const });
+      found.catch(() => { if (this.scoutSources.get(key) === found) this.scoutSources.delete(key); });
+      this.scoutSources.set(key, found);
+    }
+    return found;
+  }
+
+  /**
+   * Standard scout image `image` made ready to boot, off the reload queue (`PreparedImage`): its pin, pulled by its
+   * digest and checked (a held one only checked), or, in a checkout, built here from its folder `FROM` its harness image
+   * `parent` as resolved for the bots (the pinned harness image by its digest, or the one built here). A pin that cannot
+   * be had is refused, or built here only where its source is `buildable` (a checkout); a compiled Household never
+   * builds. `signal` ends a pull and its retries (its run left), and so does a stop's `cancel()`.
+   */
+  async prepareScoutImage(image: string, parent: string, parentContext: string | undefined, signal?: AbortSignal): Promise<PreparedImage> {
+    await this.ready();
+    const cancelled = signal ? AbortSignal.any([signal, this.running.signal]) : this.running.signal;
+    const source = await this.scoutImageSource(image, parentContext);
+    const buildHere = async (): Promise<PreparedImage> => {
+      const context = this.options.scoutImages?.context;
+      if (context === undefined) throw new HouseholdError(`no image context: Household doesn't know where the folder of ${image} is, so it can't build it here`);
+      const from = await this.imageSource(parent, parentContext);
+      if (from.kind === "unavailable") throw new HouseholdError(from.reason);
+      let agentImage = parent;
+      if (from.kind === "pinned") agentImage = from.pin.ref;
+      else if (parentContext === undefined) throw new HouseholdError(`no image context: Household doesn't know where the folder of ${parent} is, so it can't build ${image} here`);
+      else await this.options.builder.buildImage(parent, parentContext);
+      if (cancelled.aborted) throw new Lapsed(`the image ${image}`);
+      return { kind: "built", ref: image, id: await this.buildImage(image, context, { AGENT_IMAGE: agentImage }) };
+    };
+    if (source.kind === "build") return buildHere();
+    if (source.kind === "unavailable") throw new HouseholdError(source.reason);
+    let pullError: Error;
+    try { return { kind: "pinned", ref: source.pin.ref, id: await this.pullPinned(source.pin, undefined, cancelled), pin: source.pin }; }
+    catch (error) { pullError = error as Error; }
+    if (!source.buildable || cancelled.aborted || pullError instanceof ImageMismatch || pullError instanceof ImageUnreadable) throw pullError;
+    try { return await buildHere(); }
+    catch (error) { throw new Error(`${pullError.message}; building it here failed too: ${(error as Error).message}`); }
+  }
+
+  /**
+   * What msb holds of a prepared image now, read within `timeoutMs` (a bounded look, never a pull): a pin by both its
+   * digests (`pinState`), a local build by its config digest (it has no registry manifest). No answer in time, or a
+   * failed read: `absent`.
+   */
+  async inspectImage(image: PreparedImage, timeoutMs: number): Promise<ImageState> {
+    const inspect = await this.msb(["image", "inspect", image.ref, "--format", "json"], { timeoutMs });
+    if (image.kind === "pinned") return pinState(inspect, image.pin);
+    if (!inspect.ok) return "absent";
+    let value: unknown;
+    try { value = JSON.parse(inspect.stdout); } catch { return "unreadable"; }
+    const parsed = msbImage.safeParse(value);
+    const config = parsed.success ? parsed.data.config?.digest : undefined;
+    return config === undefined ? "unreadable" : config === image.id ? "verified" : "mismatch";
+  }
+
   /**
    * What msb holds of a pinned image (`pinState`): only `verified` is ever booted.
    */
@@ -451,7 +526,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * pulled by that digest (msb checks every blob against it), retrying a registry's passing refusals; either way checked
    * against the pin's manifest and config digests before it is used. Resolves to its config digest.
    */
-  async pullPinned(pin: PinnedImage, fetching?: () => void): Promise<string> {
+  async pullPinned(pin: PinnedImage, fetching?: () => void, signal?: AbortSignal): Promise<string> {
     // Another image under the digest reference: refused, and it goes, so the next try can pull the right one.
     const refuse = async () => {
       await this.msb(["image", "remove", pin.ref]).catch(() => undefined);
@@ -465,7 +540,9 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     let reason = "";
     for (let attempt = 0; attempt < PULL_ATTEMPTS; attempt++) {
       if (attempt) await Bun.sleep((this.options.pullRetryMs ?? 3000) * attempt);
-      const result = await this.msb(["pull", "--quiet", pin.ref], { timeoutMs: 30 * 60_000 });
+      // Its waiter gone (`signal`, a scout run's): no further try, and the one under way is killed.
+      if (signal?.aborted) break;
+      const result = await this.msb(["pull", "--quiet", pin.ref], { timeoutMs: 30 * 60_000, ...(signal ? { signal } : {}) });
       if (result.ok) {
         const got = await this.checkPinned(pin);
         if (got === "verified") return pin.config;
@@ -473,14 +550,15 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
         if (got === "unreadable") throw new ImageUnreadable(pin.ref);
       }
       reason = result.stderr.trim().split("\n")[0] ?? "";
-      if (this.running.signal.aborted) break;
+      if (this.running.signal.aborted || signal?.aborted) break;
     }
+    if (signal?.aborted && !this.running.signal.aborted) throw new Lapsed(`the download of ${pin.ref}`);
     throw new HouseholdError(`could not download the image ${pin.ref}${reason ? ` (${reason})` : ""}: bots on it cannot start until it can be downloaded`);
   }
 
-  async buildImage(tag: string, contextDir: string): Promise<string> {
+  async buildImage(tag: string, contextDir: string, buildArgs?: Readonly<Record<string, string>>): Promise<string> {
     await this.ready();
-    const id = (await this.options.builder.buildImage(tag, contextDir)).trim();
+    const id = (await this.options.builder.buildImage(tag, contextDir, buildArgs)).trim();
     const cached = await this.msb(["image", "inspect", tag, "--format", "json"]);
     if (cached.ok && this.json(msbImage, cached.stdout).config?.digest === id) return id;
     const dir = await mkdtemp(join(tmpdir(), "household-msb-image-"));
@@ -521,8 +599,8 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * `stat`s): the image files of its root's writable layers (as its root-disk record lists them) and its Docker disk's.
    * Every file counted is resolved and must stay inside the VM's or the volume's own folder.
    */
-  async diskUse(name: string, disk: string): Promise<{ system: DiskUse | null; docker: DiskUse | null }> {
-    if (!VOLUME_NAME.test(name) || !VOLUME_NAME.test(disk)) throw new Error("invalid microsandbox name");
+  async diskUse(name: string, disk: string | undefined): Promise<{ system: DiskUse | null; docker: DiskUse | null }> {
+    if (!VOLUME_NAME.test(name) || (disk !== undefined && !VOLUME_NAME.test(disk))) throw new Error("invalid microsandbox name");
     const dirs = this.storageDirs();
     if (!dirs) return { system: null, docker: null };
     const images = async (folder: string | undefined, paths: (folder: string) => Promise<string[]>): Promise<DiskUse | null> => {
@@ -541,6 +619,8 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     });
     // What the folder takes on the host is all its files; the disk's size is its active image's: `disk.raw`, the one
     // image msb keeps for a named disk volume (msb 0.7.13 creates it so; a lock file sits beside it).
+    // A VM with no Docker disk (a scout's): its root alone.
+    if (disk === undefined) return { system, docker: null };
     const volume = await ownFolder(dirs.volumes, disk);
     const files = volume ? await images(volume, async (folder) => (await readdir(folder)).map((file) => join(folder, file))) : null;
     const active = volume ? await containedFile(join(volume, "disk.raw"), volume).then((file) => file ? imageUse(file) : null) : null;
@@ -652,6 +732,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     if (spec.afterSetup) this.afterSetup.set(spec.name, spec.afterSetup); else this.afterSetup.delete(spec.name);
     const still = spec.still;
     if (spec.noGuestServices) this.withoutServices.add(spec.name); else this.withoutServices.delete(spec.name);
+    if (spec.noEnvironmentPhases) this.withoutPhases.add(spec.name); else this.withoutPhases.delete(spec.name);
     const args = ["create", spec.image, "--name", spec.name, "--pull", "never", "--cpus", String(spec.cpus ?? this.options.cpus ?? 2), "--memory", spec.limits?.memory ?? "1G", "--no-net"];
     for (const port of new Set([this.options.proxyPort, this.options.relayPort])) args.push("--net-rule", `allow@host:tcp:${port}`);
     for (const [key, value] of Object.entries(spec.env ?? {})) args.push("--env", `${key}=${value}`);
@@ -690,9 +771,11 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     if ((item.config?.env ?? []).some((each) => each.key === "HOUSEHOLD_SKILLS_DIRECTORY")) {
       await this.checked(["exec", "--stream", "--no-tty", name, "--", "python3", "-"], { stdin: GUEST_SKILLS_SETUP });
     }
-    await this.runEnvironmentPhase(name, "setup", true);
+    // A VM with no setup and no on-start (a scout's: its image holds its tools) runs neither exec, not even the wrapper.
+    const phases = !this.withoutPhases.has(name);
+    if (phases) await this.runEnvironmentPhase(name, "setup", true);
     await this.afterSetup.get(name)?.();
-    await this.runEnvironmentPhase(name, "onStart", true);
+    if (phases) await this.runEnvironmentPhase(name, "onStart", true);
     // Asked at the dispatch of the agent's start, after every await of the launch (its setup, `afterSetup`, msb's
     // readiness): one no longer to be launched starts nothing (the caller stops its VM).
     const job = (await this.checked(["exec", "--detach", "--no-stdin", "--no-tty", name, "--", ...command], {}, still)).trim();

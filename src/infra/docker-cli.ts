@@ -23,8 +23,9 @@ export class DockerCli implements ImageBuilder {
   }
 
   /** The id is stable while nothing changed: a provenance attestation would make every build a new image. */
-  async buildImage(tag: string, contextDir: string): Promise<string> {
-    return this.dockerOrThrow(["build", "--quiet", "--provenance=false", "--tag", tag, contextDir], BUILD_TIMEOUT_MS);
+  async buildImage(tag: string, contextDir: string, buildArgs: Readonly<Record<string, string>> = {}): Promise<string> {
+    const args = Object.entries(buildArgs).flatMap(([name, value]) => ["--build-arg", `${name}=${value}`]);
+    return this.dockerOrThrow(["build", "--quiet", "--provenance=false", ...args, "--tag", tag, contextDir], BUILD_TIMEOUT_MS);
   }
 
   /** An OCI-compatible archive for a runtime other than Docker. */

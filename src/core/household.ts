@@ -22,10 +22,11 @@ export interface Pet {
   /**
    * Runtime-only: a scout run (`Scouts.expanded`). `gatewaySecrets`: the workspace secrets the owner approved for it,
    * each frozen to its usable hosts and its binding (amendments 3, 4); `skillsPath`: Household's read-only scout skill,
-   * its only skill (none: its VM is never made); `image`: what it was approved on; `setup`: what runs before its agent (only the `/work` link, until
-   * the standard scout image carries it: P1.3).
+   * its only skill (none: its VM is never made); `image`: what it was approved on; `prepared`: that image as its run made
+   * it ready, off the reload queue (none: its VM is never made). Nothing runs before its agent: its standard scout image
+   * holds its tools and its `/work` link.
    */
-  scout?: { gatewaySecrets?: import("./secrets").PlacedSecret[]; definition: string; parent: string; homePath: string; skillsPath?: string; instructions: string; network: NetworkPolicy; image?: ScoutImage; setup?: string };
+  scout?: { gatewaySecrets?: import("./secrets").PlacedSecret[]; definition: string; parent: string; homePath: string; skillsPath?: string; instructions: string; network: NetworkPolicy; image?: ScoutImage; prepared?: import("./image-lock").PreparedImage };
   /** Runtime-only worker identity; workers are persisted separately from configured pets. */
   sideworker?: { parent: string; cwd: string; parentHome?: string; /** Its own git worktree's branch, when it has one. */ branch?: string };
   /** False temporarily stops the pet; omission means enabled. */

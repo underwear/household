@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdtemp, readdir, rm, stat, mkdir, writeFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GUEST_SCOUT_VALUES, legacySkillFolders, SCOUT_SETUP, SCOUT_VALUE_ROOT, ScoutStorage, scoutValueCommand } from "../../src/infra/scout-storage";
+import { GUEST_SCOUT_VALUES, legacySkillFolders, SCOUT_VALUE_ROOT, ScoutStorage, scoutValueCommand } from "../../src/infra/scout-storage";
 
 async function withRoot(run: (root: string, storage: ScoutStorage) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), "scout-storage-"));
@@ -65,10 +65,6 @@ test("root's part writes a value only into a memory-backed folder: not one after
     expect((await stat(join(values, "city"))).mode & 0o777).toBe(0o600);
     expect((await stat(values)).mode & 0o777).toBe(0o700);
   } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test("what runs before a scout's agent is only the /work link: nothing installs, nothing else runs", () => {
-  expect(SCOUT_SETUP).toBe('set -e\nln -sfn "$HOME/work" /work 2>/dev/null || sudo -n ln -sfn "$HOME/work" /work\n');
 });
 
 test("earlier capabilities' skills folders are counted per workspace, by their names' pattern only, nothing in them read", () => withRoot(async (root) => {

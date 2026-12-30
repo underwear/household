@@ -1,7 +1,9 @@
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { AGENT_TOOL_ENV } from "../core/install-env";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
-import type { ScoutImage } from "../core/scouts";
+import { scoutImageLabel, type ScoutImage } from "../core/scouts";
+import type { ImageState, PreparedImage } from "../core/image-lock";
+import { scoutImageName } from "../core/scout-image-lock";
 import { petResources, type ResourceAllocation } from "../core/resources";
 import type { EnvironmentPhase } from "../core/environment";
 import type { DiskUse, HostFree } from "../core/metrics";
@@ -34,6 +36,13 @@ const LABEL = { owner: "household.owner", house: "household.house", pet: "househ
 const placementLabel = (placed: PlacedPet, launch: string) => ({ [LABEL.placement]: `${placementOf(profileOf(placed))}@${launch}` });
 /** A VM spec's placement label, written wherever its launch label is. */
 const placementOfVm = (vm: { spec: { labels?: Record<string, string> } }) => vm.spec.labels?.[LABEL.placement] === undefined ? {} : { [LABEL.placement]: vm.spec.labels[LABEL.placement]! };
+/**
+ * The disk label of a VM made with no Docker disk (a scout's): its deletion removes no disk, and monitoring reads none.
+ * A VM with no disk label at all was made before that label, with its pet's legacy disk (`diskOf`).
+ */
+const NO_DISK = "none";
+/** How long a scout's prepared image is looked at right before its VM is made: a read, never a pull. */
+const SCOUT_IMAGE_LOOK_MS = 10_000;
 /** Labels Household's own throwaway VMs (`runUtility`), by instance: never `LABEL.owner`, whose VMs no placement wants a reload stops (`reconcile`). */
 const UTILITY_LABEL = "household.utility";
 /** Runtime states of a pet that lives: a paused one (an export reading its home) is not recreated. */
@@ -111,7 +120,7 @@ export interface PlannedMount { mount: Mount; writable?: WritableArea; volume?: 
  * and `botWritableHostPaths` the folders bots can write to), so the two cannot drift. A new mount says whether, and
  * where, the bot can write through it.
  */
-export function petMountPlan(placed: Pick<PlacedPet, "house" | "pet" | "scout" | "sideworker" | "volumes">, agentHome: string, skillsPath: string | undefined, disk: string, sources: { builtinSkills: string; caCert: string }): PlannedMount[] {
+export function petMountPlan(placed: Pick<PlacedPet, "house" | "pet" | "scout" | "sideworker" | "volumes">, agentHome: string, skillsPath: string | undefined, disk: string | undefined, sources: { builtinSkills: string; caCert: string }): PlannedMount[] {
   const { house, pet } = placed;
   return [
     // A scout's one skill (amendment 9): Household's scout skill folder, read-only where a VM's skills are, nothing else
@@ -127,7 +136,8 @@ export function petMountPlan(placed: Pick<PlacedPet, "house" | "pet" | "scout" |
     ...(placed.sideworker ? [{ mount: { type: "volume" as const, source: homeVolume(house, placed.sideworker.parent), target: placed.sideworker.parentHome ?? agentHome }, writable: { area: "homes" as const } }] : []),
     ...(placed.volumes ?? []).map((volume) => ({ mount: { type: "bind" as const, source: volume.path, target: volumeTarget(volume.name), readOnly: volume.access === "read" }, volume, writable: { area: "volume" as const, path: volume.path } })),
     { mount: { type: "bind" as const, source: sources.caCert, target: PET_CA_CERT, readOnly: true } },
-    { mount: { type: "disk" as const, source: disk, target: "/var/lib/docker", size: DOCKER_DISK_SIZE } },
+    // No Docker disk for a scout (decision P3): it runs no Docker service.
+    ...(placed.scout || disk === undefined ? [] : [{ mount: { type: "disk" as const, source: disk, target: "/var/lib/docker", size: DOCKER_DISK_SIZE } }]),
   ];
 }
 
@@ -252,7 +262,7 @@ function counted(runtime: ExecutionRuntime, changes: Map<string, VmChanges>, hel
 /** An agent's image being prepared or ready, and who waits to hear that it is being downloaded. */
 interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: boolean; /** Still being prepared: only then does it take listeners. */ pending: boolean; listeners: Set<() => void> }
 
-type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage" | "imageSource">;
+type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage" | "imageSource" | "scoutImageSource" | "prepareScoutImage" | "inspectImage">;
 
 /** What the runtime answers from the host's own files, without its CLI: allowed whatever its storage did. */
 const HOST_ONLY = new Set(["spawnStream", "mountedShares", "msbReach", "msbOverlap", "msbShareRefusal", "msbIsolation", "trackShares", "executable", "msbEnv", "storageIdentities", "storageMoved", "storageAtStart", "vmFolderId", "runtimeBootId", "diskUse", "homeMountTag", "homeUse", "homeFree", "hostFree", "cancel", "configureEnvironmentSetup", "environmentSetupResult"]);
@@ -287,11 +297,16 @@ export const lineageOf = (info: Pick<ContainerInfo, "labels">): string => info.l
 /** Which VM `info` is (see `VmIdentity` in app/deletions.ts). */
 export const identityOf = (info: Pick<ContainerInfo, "labels">): string => `id:${lineageOf(info)}`;
 /**
- * The Docker disk a VM mounts: the one its label names, or for a VM made before that label, the pet's legacy disk. Only
- * a VM created anew gets a disk named for this instance (`petScopedDisk`); one recreated keeps the disk it had, so no
- * existing VM changes disk (nor identity, nor launch).
+ * The Docker disk a VM mounts: the one its label names, or for a VM made before that label, the pet's legacy disk; none
+ * for one made with none (`NO_DISK`, a scout's). Only a VM created anew gets a disk named for this instance
+ * (`petScopedDisk`); one recreated keeps the disk it had, so no existing VM changes disk (nor identity, nor launch).
  */
-const diskOf = (info: Pick<ContainerInfo, "labels">, house: string, pet: string): string => info.labels[LABEL.disk] ?? petDockerDisk(house, pet);
+const diskOf = (info: Pick<ContainerInfo, "labels">, house: string, pet: string): string | undefined => {
+  const label = info.labels[LABEL.disk];
+  return label === NO_DISK ? undefined : label ?? petDockerDisk(house, pet);
+};
+/** A monitored VM's disk, when it has one (a scout's has none). */
+const diskField = (disk: string | undefined) => (disk === undefined ? {} : { disk });
 /** The placement a VM was launched for, as its label records it (any launch). */
 const placementOfLabels = (labels: Record<string, string>) => /^(.+)@[^@]+$/.exec(labels[LABEL.placement] ?? "")?.[1];
 /** The placement a VM runs for now: its label's, written with its current launch; undefined otherwise. */
@@ -316,6 +331,35 @@ export interface VmDeletion { house: string; pet: string; vm?: string; phase: "a
 const diskOutcome = (removal: "removed" | "absent" | undefined): "deleted" | "absent" => (removal === "absent" ? "absent" : "deleted");
 /** `disk`: "absent" when it was gone already (none listed), "deleted" when this deletion removed it. */
 export type VmDeletionResult = { done: true; vm: "deleted" | "absent"; disk: "deleted" | "absent" | "kept"; diskKept?: string } | { skipped: string };
+
+/**
+ * A scout's VM was not made because the image its run made ready is not what microsandbox holds now (`state`: gone, or
+ * other bytes): its run's outcome is `image-missing`, and it is told no task.
+ */
+export class ScoutImageMissing extends HouseholdError {
+  readonly outcome = "image-missing" as const;
+  constructor(readonly state: Exclude<ImageState, "verified">) { super(state === "absent" ? "its image is gone; run it again" : "its image is not the one made ready for it; run it again"); }
+}
+
+/**
+ * A scout's VM could not be made (an ordinary failure of the runtime's, `cause`): that run's outcome alone
+ * (`create-failed`), what it made of its VM removed; the reload goes on with the others.
+ */
+export class ScoutCreateFailed extends HouseholdError {
+  readonly outcome = "create-failed" as const;
+  constructor(readonly cause: unknown) { super(`its VM could not be made (${cause instanceof Error ? cause.message : "an error"})`); }
+}
+
+/** The outcome of a scout's VM that was not made, when it is one of those two: what its run ends with. */
+export const scoutCreateOutcome = (error: unknown): "image-missing" | "create-failed" | undefined =>
+  error instanceof ScoutImageMissing || error instanceof ScoutCreateFailed ? error.outcome : undefined;
+
+/** Whether `prepared` is the image `approved` names: a pin by its config digest; a build here only as built here. */
+export function sameScoutImage(approved: ScoutImage | undefined, prepared: PreparedImage | undefined, harness: string): boolean {
+  if (!approved || !prepared) return false;
+  if (approved.digest !== undefined) return prepared.kind === "pinned" && prepared.id === approved.digest;
+  return approved.built === "checkout" && prepared.kind === "built" && prepared.ref === scoutImageName(harness);
+}
 
 /**
  * One isolated VM per pet, labelled with house, pet and the hashes of its identity and launch configuration; what a
@@ -581,7 +625,7 @@ export class PetPlane {
         const lineage = live.labels[LABEL.lineage], launch = live.labels[LABEL.launch];
         if (!this.runtime.removeContainerIf) return { skipped: "the runtime cannot remove a VM on a condition, so it is kept" };
         if (!lineage && !launch) return { skipped: "its VM carries no label to check it by, so it is kept" };
-        disk = diskOf(live, house, pet);
+        disk = diskOf(live, house, pet) ?? NO_DISK;
         if (phase === "asked") mark("removing", disk);
         const expected: Record<string, string> = { [LABEL.owner]: this.owner, ...(lineage ? { [LABEL.lineage]: lineage } : { [LABEL.launch]: launch! }) };
         return this.runtime.removeContainerIf(name, expected);
@@ -592,6 +636,7 @@ export class PetPlane {
         // Ours went, and another VM has its name now (outside Household): its disk may be that one's.
         this.note("error", `${name}: deleted, but another VM (another lineage or Household) has its name now; its disk is kept`);
         mark("vm-gone", disk);
+        if (disk === NO_DISK) return { done: true, vm: "deleted", disk: "absent" };
         return { done: true, vm: "deleted", disk: "kept", ...(disk ? { diskKept: disk } : {}) };
       }
       removedNow = outcome === "removed";
@@ -599,6 +644,8 @@ export class PetPlane {
     }
     if (phase !== "vm-gone") mark("vm-gone", disk);
     if (vmOnly) return { done: true, vm: vmOutcome, disk: "kept" };
+    // Made with no disk (a scout's): nothing more goes.
+    if (disk === NO_DISK) return { done: true, vm: vmOutcome, disk: "absent" };
     disk ??= petDockerDisk(house, pet);
     // A disk named for this instance is its own; one of a legacy name only when this run removed the VM mounting it,
     // that exact VM, and saw it gone: after a crash, a failure or an unproven removal, nothing proves whose it is.
@@ -698,7 +745,7 @@ export class PetPlane {
         failed.push({ house: placed.house, pet: placed.pet, what: "place", error });
         continue;
       }
-      this.runtime.configureEnvironmentSetup?.(name, placed.scout?.setup ?? placed.environment?.setup, placed.environment?.onStart);
+      this.runtime.configureEnvironmentSetup?.(name, placed.scout ? undefined : placed.environment?.setup, placed.scout ? undefined : placed.environment?.onStart);
       // A VM that is not running gets its folders as they can be mounted now: a stored mount of a folder gone since (an
       // unplugged disk) would keep it from starting, and one that came back is mounted. A running one is left as it is.
       const remount = !!current && !ALIVE.has(current.state) && (current.labels[LABEL.volumes] ?? "") !== (vm.spec.labels?.[LABEL.volumes] ?? "");
@@ -739,14 +786,25 @@ export class PetPlane {
           continue;
         }
         if (current && current.state !== "stopped") await this.progress.run("sending stopped notice", () => onStopped({ house: placed.house, pet: placed.pet }), placed);
+        // A scout's VM is made only from the image its run made ready, as microsandbox holds it now (a bounded look,
+        // `--pull never`): gone or other bytes, nothing is made, and that run alone ends (`image-missing`).
+        if (placed.scout) {
+          const state = await this.progress.run("checking the scout's image", () => this.scoutImageState(placed), placed);
+          if (state !== "verified") { failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutImageMissing(state) }); continue; }
+        }
         // A fresh one (nothing removed) is asked again after every await of its preparation, right before it is made;
         // the runtime asks once more right before its agent starts (`still`).
         if (!current && !still()) { skipped(); continue; }
+        const spec = withLineage(vm.spec, current, placed);
         try {
-          await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer({ ...withLineage(vm.spec, current, placed), still }), placed), placed);
+          await this.progress.run("starting VM and agent", () => this.launch(name, vm, () => this.runtime.runContainer({ ...spec, still }), placed), placed);
         } catch (error) {
-          if (!(error instanceof Lapsed)) throw error;
-          skipped();
+          if (error instanceof Lapsed) { skipped(); continue; }
+          if (!placed.scout) throw error;
+          // A scout's create that failed is its run's outcome alone (`create-failed`): what it made of its VM goes, on
+          // the lineage it was made with, and the reload goes on with the others (a sibling bot still starts).
+          await this.progress.run("removing the scout's unfinished VM", async () => this.runtime.removeContainerIf?.(name, { [LABEL.owner]: this.owner, [LABEL.lineage]: spec.labels![LABEL.lineage]! }), placed).catch(() => undefined);
+          failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutCreateFailed(error) });
           continue;
         }
         moved?.();
@@ -880,7 +938,7 @@ export class PetPlane {
     if (placed.agent.sessionFile && !this.runtime.resetSession) throw new Error("runtime cannot reset this harness’s session");
     const moved = await this.prepareInstructions(placed);
     const vm = await this.vm(placed, current);
-    this.runtime.configureEnvironmentSetup?.(name, placed.scout?.setup ?? placed.environment?.setup, placed.environment?.onStart);
+    this.runtime.configureEnvironmentSetup?.(name, placed.scout ? undefined : placed.environment?.setup, placed.scout ? undefined : placed.environment?.onStart);
     await onLeave();
     const wasStopped = current.state === "stopped";
     await this.beforeStop(placed.house, placed.pet);
@@ -942,10 +1000,30 @@ export class PetPlane {
    * when the runtime can't say before it makes one.
    */
   async scoutImage(name: string, context: string | undefined, label: string, release: string): Promise<ScoutImage | { problem: string } | undefined> {
-    if (!this.runtime.imageSource) return undefined;
-    const source = await this.runtime.imageSource(harnessImageName(name), context);
+    if (!this.runtime.scoutImageSource) return undefined;
+    const source = await this.runtime.scoutImageSource(scoutImageName(name), context);
     if (source.kind === "unavailable") return { problem: source.reason };
-    return { label: `${label} image`, release, ...(source.kind === "pinned" ? { digest: source.pin.config } : { built: "checkout" as const }) };
+    return { label: scoutImageLabel(label), release, ...(source.kind === "pinned" ? { digest: source.pin.config } : { built: "checkout" as const }) };
+  }
+
+  /**
+   * Harness `agent`'s standard scout image made ready (`ContainerRuntime.prepareScoutImage`), off the reload queue:
+   * never `image()` (a reload never joins a scout's download, nor a scout a bot's). Nothing is kept here: sharing one
+   * preparation between runs, and its cancellation, is the caller's (app/scout-images.ts `ScoutImageReadiness`).
+   */
+  prepareScoutImage(agent: Pick<AgentAdapter, "name" | "imageContext">, signal: AbortSignal): Promise<PreparedImage> {
+    if (!this.runtime.prepareScoutImage) return Promise.reject(new HouseholdError("this runtime has no standard scout image"));
+    return this.runtime.prepareScoutImage(scoutImageName(agent.name), harnessImageName(agent.name), agent.imageContext, signal);
+  }
+
+  /** What microsandbox holds of a placed scout's prepared image now: a bounded look, never a pull. */
+  private async scoutImageState(placed: PlacedPet): Promise<ImageState> {
+    const prepared = placed.scout?.prepared;
+    if (!prepared || !this.runtime.inspectImage) return "absent";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<ImageState>((resolve) => { timer = setTimeout(() => resolve("absent"), SCOUT_IMAGE_LOOK_MS + 1_000); });
+    try { return await Promise.race([this.runtime.inspectImage(prepared, SCOUT_IMAGE_LOOK_MS).catch(() => "absent" as const), late]); }
+    finally { clearTimeout(timer); }
   }
 
   private image({ name, context }: { name: string; context?: string | undefined }, fetching?: () => void): Promise<{ ref: string; id: string }> {
@@ -1101,7 +1179,7 @@ export class PetPlane {
       const placement = placementOf(profileOf(placed));
       const ours = !!info && ownerOf(info) === this.owner && launchedPlacement(info.labels) === placement && !!before && before === await folderId(container) && changes !== undefined && changes === this.settled(container);
       result.push({ house: placed.house, pet: placed.pet, agent: placed.agent.name, container, state, home: effectivePetHome(placed, placed.agent.home), placement, ...(ours ? { changes } : {}),
-        ...(placed.scout ? {} : { volume: homeVolume(placed.house, placed.pet) }), ...(ours ? { disk: diskOf(info!, placed.house, placed.pet), vm: before!, ...(info!.root ? { root: info!.root } : {}) } : {}) });
+        ...(placed.scout ? {} : { volume: homeVolume(placed.house, placed.pet) }), ...(ours ? { ...diskField(placed.scout ? undefined : diskOf(info!, placed.house, placed.pet)), vm: before!, ...(info!.root ? { root: info!.root } : {}) } : {}) });
     }
     const present = new Set(result.map((pet) => pet.container));
     for (const container of this.disabledVms.keys()) if (!present.has(container)) this.disabledVms.delete(container);
@@ -1141,7 +1219,7 @@ export class PetPlane {
    */
   async vmStorage(pet: MonitoredPet): Promise<{ system: DiskUse | null; docker: DiskUse | null; homeTag: string | null } | null> {
     const runtime = this.runtime;
-    if (!pet.vm || !pet.disk || !runtime.diskUse || !runtime.vmFolderId) return null;
+    if (!pet.vm || !runtime.diskUse || !runtime.vmFolderId) return null;
     const same = async () => await runtime.vmFolderId!(pet.container).catch(() => null) === pet.vm;
     if (!(await same())) return null;
     const disks = await runtime.diskUse(pet.container, pet.disk);
@@ -1245,14 +1323,13 @@ export class PetPlane {
   /** `current`: its VM now, whose disk a recreation keeps; none, and it gets a new disk named for this instance. */
   private async vm(placed: PlacedPet, current: ContainerInfo | undefined): Promise<PetVm> {
     const { house, pet, agent, model, reasoningEffort, mode, settings, keyUse, secrets = [] } = placed;
-    let image = await this.image({ name: agent.name, context: agent.imageContext });
-    // A scout boots the image its Run card approved: a pinned one by that very config digest (never one built here
-    // instead, after a failed pull), one built here only as built here.
-    const approved = placed.scout?.image;
-    // Approved on a pin the image prepared earlier is not (a pull that failed then, built here instead): prepared afresh
-    // for this scout alone, the bots' prepared image left as it is (their VMs never change for it).
-    if (approved?.digest !== undefined && image.id !== approved.digest) image = await this.runtime.prepareImage(harnessImageName(agent.name), agent.imageContext);
-    if (approved && (approved.digest !== undefined ? image.id !== approved.digest : approved.built === "checkout" && image.ref !== harnessImageName(agent.name))) throw new HouseholdError(`scout ${house}/${pet}: its VM would boot another image than its Run card approved; nothing was started`);
+    // A scout boots its standard scout image as its run made it ready (off the reload queue), never its harness's: a
+    // pinned one by the very config digest its Run card approved (never one built here instead, after a failed pull),
+    // one built here only as built here. Nothing is prepared, pulled or built here for it.
+    const prepared = placed.scout?.prepared;
+    if (placed.scout && !prepared) throw new HouseholdError(`scout ${house}/${pet}: its image was not made ready; nothing was started`);
+    if (placed.scout && !sameScoutImage(placed.scout.image, prepared, agent.name)) throw new HouseholdError(`scout ${house}/${pet}: its VM would boot another image than its Run card approved; nothing was started`);
+    const image = prepared ? { ref: prepared.ref, id: prepared.id } : await this.image({ name: agent.name, context: agent.imageContext });
     const name = petContainer(house, pet);
     const { host, proxyPort, relayPort } = this.transport;
     const token = this.transport.tokenFor({ house, pet });
@@ -1284,6 +1361,9 @@ export class PetPlane {
       ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot", withOwnLayout(this.layouts(), agent)) : {}),
       HTTPS_PROXY: proxy,
       https_proxy: proxy,
+      // A scout reaches plain-HTTP sites on port 80 too (amendment 8): through the same proxy, never intercepted, no
+      // secret filled in. A bot's environment is as it was.
+      ...(placed.scout ? { HTTP_PROXY: proxy, http_proxy: proxy } : {}),
       NO_PROXY: host,
       no_proxy: host,
       HOUSEHOLD_PET_TOKEN: token,
@@ -1293,7 +1373,8 @@ export class PetPlane {
     for (const [variable, value] of Object.entries(connectors)) if (env[variable] !== value) throw new HouseholdError(`${agent.label} would launch ${house}/${pet} with ${variable} other than Household decided (whether the account's connectors are on is Household's to say)`);
     const labels = { [LABEL.owner]: this.owner, [LABEL.house]: house, [LABEL.pet]: pet };
     // The disk its VM mounts now, kept by a recreation; a new VM gets one named for this instance (`diskOf`).
-    const disk = current && ownerOf(current) === this.owner ? diskOf(current, house, pet) : petScopedDisk(house, pet, this.owner);
+    // None for a scout (no Docker service, decision P3).
+    const disk = placed.scout ? undefined : current && ownerOf(current) === this.owner ? diskOf(current, house, pet) : petScopedDisk(house, pet, this.owner);
     // Placement: msb's files kept from every folder bots can reach, this bot's own shares counted (`msbIsolation`), and
     // those recorded at once (no await between) as reachable, so no launch meanwhile misses them.
     const plan = petMountPlan(placed, agent.home, skillsPath, disk, { builtinSkills: this.builtinSkills(), caCert: this.caCert });
@@ -1317,10 +1398,14 @@ export class PetPlane {
     const whole = hash(env);
     const { cpus, memoryMiB } = petResources(placed);
     const spec: ContainerSpec = {
-      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, [LABEL.env]: whole, ...placementLabel(placed, launch), [LABEL.disk]: disk, ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
+      name, image: image.ref, env, labels: { ...labels, [LABEL.identity]: identity, [LABEL.launch]: launch, [LABEL.env]: whole, ...placementLabel(placed, launch), [LABEL.disk]: disk ?? NO_DISK, ...(mountedVolumes(mounts) ? { [LABEL.volumes]: mountedVolumes(mounts) } : {}) }, mounts,
       cpus, limits: { ...PET_LIMITS, memory: `${memoryMiB}M` },
-      ...(placed.environment?.onStart === undefined ? {} : { environmentOnStart: placed.environment.onStart }),
-      ...(placed.scout?.setup !== undefined ? { environmentSetup: placed.scout.setup } : placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),
+      // A scout's VM (decision P3): no guest services, no Docker, no setup and no on-start exec; its image holds its
+      // tools and its `/work` link.
+      ...(placed.scout ? { noGuestServices: true, noEnvironmentPhases: true } : {
+        ...(placed.environment?.onStart === undefined ? {} : { environmentOnStart: placed.environment.onStart }),
+        ...(placed.environment?.setup === undefined ? {} : { environmentSetup: placed.environment.setup }),
+      }),
     };
     return { spec, identity, launch, env: whole, key: Object.keys(keyUse.env), secrets: [...secretVariables] };
   }

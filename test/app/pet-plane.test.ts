@@ -1,13 +1,14 @@
 import { PetInstructions } from "../../src/infra/pet-instructions";
 import { harnessImageName } from "../../src/app/harness-images";
-import type { ImageSource } from "../../src/core/image-lock";
+import type { ImageSource, PreparedImage } from "../../src/core/image-lock";
+import { scoutImageName } from "../../src/core/scout-image-lock";
 import type { ScoutImage } from "../../src/core/scouts";
 import { HouseSkills } from "../../src/infra/house-skills";
 import { tempDir, waitFor } from "../helpers";
 import { expect, test } from "bun:test";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { PlacedPet } from "../../src/app/agents";
-import { identityOf, PetPlane, petChange } from "../../src/app/pet-plane";
+import { identityOf, PetPlane, petChange, petMountPlan, ScoutCreateFailed, scoutCreateOutcome, ScoutImageMissing } from "../../src/app/pet-plane";
 import { FakeRuntime } from "./fake-runtime";
 import { existsSync, mkdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1118,25 +1119,32 @@ function scoutSkills(): string {
   return root;
 }
 
+/** A scout run as a reload places it: its image approved and made ready (a build here unless said), its one skill. */
+function scoutRun(pet: string, more: Partial<NonNullable<PlacedPet["scout"]>> = {}, skillsPath: string | undefined = scoutSkills()): PlacedPet {
+  const image: ScoutImage = { label: "standard scout image of Fake agent", release: "1.0.0", built: "checkout" };
+  const prepared: PreparedImage = { kind: "built", ref: scoutImageName(agent.name), id: "sha256:scout-1" };
+  return { ...pets[0]!, pet, scout: { definition: "scout", parent: "sibling", homePath: `/private/${pet}/home`, ...(skillsPath === undefined ? {} : { skillsPath }), instructions: "", image, prepared, network: { kind: "allowlist", allow: [] }, ...more } };
+}
+
 test("scout runs mount only their own home and Household's scout skill, read-only; no value of theirs is in their create arguments or on the host", async () => {
   const {runtime,plane}=setup();
   plane.builtinSkillsFrom(()=>"/release/share/builtin-skills");
   const skills=scoutSkills();
   const scoutAgent={...agent,skillsDirectory:".fake/skills",env:({home,workspace,instructions,scout}:Parameters<AgentAdapter["env"]>[0])=>({HOME:home!,CWD:workspace!,INSTRUCTIONS:instructions,SCOUT:String(scout)})};
-  await plane.reconcile({ wanted: [{...pets[0]!,pet:"sc-a",agent:scoutAgent,scout:{definition:"scout",parent:"sibling",homePath:"/private/run/home",skillsPath:skills,instructions:"",setup:"echo scout",network:{kind:"allowlist",allow:[]}},instructions:"SCOUT ONLY"}] });
+  runtime.held.set(scoutImageName(agent.name), "verified");
+  await plane.reconcile({ wanted: [{...scoutRun("sc-a",{},skills),agent:scoutAgent,instructions:"SCOUT ONLY"}] });
   const spec=runtime.specs[0]!;
   expect(spec.env?.INSTRUCTIONS).toBe("SCOUT ONLY");
   expect(spec.env?.SCOUT).toBe("true");
   expect(spec.env?.HOME).toBe("/home/fake");expect(spec.env?.CWD).toBe("/work");
-  expect(spec.environmentSetup).toBe("echo scout");
   expect(spec.afterSetup).toBeUndefined();
-  // Its effective mounts (amendment 9): the scout skill read-only where skills are, its home, the CA, its disk; never
-  // the workspace's skills, Household's built-in or plugins' tree, a bot's home, or a host folder of values (amendment 7).
+  // Its effective mounts (amendment 9): the scout skill read-only where skills are, its home, the CA; never a Docker
+  // disk (decision P3), the workspace's skills, Household's built-in or plugins' tree, a bot's home, or a host folder of
+  // values (amendment 7).
   expect(spec.mounts?.map(mount=>({type:mount.type,source:mount.source,target:mount.target,...("readOnly" in mount&&mount.readOnly?{readOnly:true}:{})}))).toEqual([
     {type:"bind",source:skills,target:"/opt/household/skills",readOnly:true},
-    {type:"bind",source:"/private/run/home",target:"/home/fake"},
+    {type:"bind",source:"/private/sc-a/home",target:"/home/fake"},
     {type:"bind",source:"/state/tls/ca.crt",target:"/etc/household/ca.crt",readOnly:true},
-    {type:"disk",source:expect.stringContaining("sc-a"),target:"/var/lib/docker"},
   ]);
   expect(Object.keys(spec.env??{}).filter(name=>name.startsWith("SCOUT_SECRET_"))).toEqual([]);
   // Its skills are discoverable under every harness through the same links a bot's are (HOUSEHOLD_SKILLS_LINKS), so
@@ -1145,56 +1153,132 @@ test("scout runs mount only their own home and Household's scout skill, read-onl
   expect(spec.env).not.toHaveProperty("HOUSEHOLD_WORKSPACE_SKILLS");
 });
 
+test("a scout's VM spec (decision P3): its standard image as made ready, no disk, no guest services, no setup or on-start exec, plain HTTP through the proxy too", async () => {
+  const {runtime,plane}=setup();
+  runtime.held.set(scoutImageName(agent.name), "verified");
+  const bot = { ...pets[0]!, environment: { setup: "apt-get install -y jq", onStart: "echo hi" } };
+  await plane.reconcile({ wanted: [bot, scoutRun("sc-p")] });
+  const scout=runtime.specs.find(spec=>spec.name.endsWith("sc-p"))!;
+  expect(scout.image).toBe(scoutImageName(agent.name)); // never its harness's image
+  expect(runtime.calls).not.toContain(`build ${scoutImageName(agent.name)}`); // nothing prepared for it in the reload
+  expect(scout.noGuestServices).toBe(true);
+  expect(scout.noEnvironmentPhases).toBe(true);
+  expect(scout.environmentSetup).toBeUndefined();
+  expect(scout.environmentOnStart).toBeUndefined();
+  expect(scout.mounts?.some(mount=>mount.type==="disk")).toBe(false);
+  expect(scout.labels?.["household.disk"]).toBe("none");
+  expect([...runtime.disks].some(disk=>disk.includes("sc-p"))).toBe(false);
+  const proxy="http://household:token-sc-p@host.microsandbox.internal:3128";
+  expect(scout.env).toMatchObject({ HTTPS_PROXY: proxy, https_proxy: proxy, HTTP_PROXY: proxy, http_proxy: proxy, NO_PROXY: "host.microsandbox.internal" });
+  // Its bot beside it keeps all of it, and its environment gets no plain-HTTP proxy.
+  const sibling=runtime.specs.find(spec=>spec.name.endsWith("sibling"))!;
+  expect(sibling.image).toBe(harnessImageName(agent.name));
+  expect(sibling.noGuestServices).toBeUndefined();
+  expect(sibling.noEnvironmentPhases).toBeUndefined();
+  expect(sibling.environmentSetup).toBe("apt-get install -y jq");
+  expect(sibling.environmentOnStart).toBe("echo hi");
+  expect(sibling.mounts?.some(mount=>mount.type==="disk")).toBe(true);
+  expect(sibling.env).not.toHaveProperty("HTTP_PROXY");
+  expect(sibling.env).not.toHaveProperty("http_proxy");
+});
+
+test("a scout has no disk in the inventory or in its deletion: its VM goes, and no disk is looked for", async () => {
+  const {runtime,plane}=setup();
+  runtime.held.set(scoutImageName(agent.name), "verified");
+  const scout=scoutRun("sc-q");
+  Object.assign(runtime, { vmFolderId: async () => "folder-sc-q" });
+  await plane.reconcile({ wanted: [scout] });
+  const [monitored]=await plane.monitoringStates([scout]);
+  expect(monitored).toMatchObject({ vm: "folder-sc-q" }); // its own VM, looked up: what a disk would be read of
+  expect(monitored).not.toHaveProperty("disk");
+  expect(monitored).not.toHaveProperty("volume");
+  // Its mount plan never has a disk, whatever it is given (the one builder of VM mounts).
+  expect(petMountPlan(scout, "/home/fake", undefined, "household.work.sc-q.docker", { builtinSkills: "/b", caCert: "/ca" }).some((planned) => planned.mount.type === "disk")).toBe(false);
+  const vm=identityOf(runtime.containers.get("household.work.sc-q")!);
+  const marks: [string, string | undefined][] = [];
+  const result=await plane.deleteVm({ house: "work", pet: "sc-q", vm, phase: "asked" }, (phase, disk) => { marks.push([phase, disk]); });
+  expect(result).toEqual({ done: true, vm: "deleted", disk: "absent" });
+  expect(runtime.calls.filter(call=>call.startsWith("rm disk"))).toEqual([]);
+  // Resumed after a crash once its VM went: still no disk looked for.
+  const again=await plane.deleteVm({ house: "work", pet: "sc-q", vm, phase: "vm-gone", disk: marks.at(-1)![1]! }, () => {});
+  expect(again).toEqual({ done: true, vm: "absent", disk: "absent" });
+  expect(runtime.calls.filter(call=>call.startsWith("rm disk"))).toEqual([]);
+});
+
 test("a scout whose skill source is missing is never made: no fallback to the workspace's skills", async () => {
   const {runtime,plane}=setup();
-  const scout=(skillsPath?:string)=>({...pets[0]!,pet:"sc-b",scout:{definition:"scout",parent:"sibling",homePath:"/private/b/home",...(skillsPath===undefined?{}:{skillsPath}),instructions:"",network:{kind:"allowlist" as const,allow:[]}}});
+  runtime.held.set(scoutImageName(agent.name), "verified");
   for (const missing of [undefined, join(tempDir(),"nothing-here")]) {
-    const result=await plane.reconcile({ wanted: [scout(missing)] });
+    const scout=scoutRun("sc-b");
+    if (missing === undefined) delete scout.scout!.skillsPath; else scout.scout!.skillsPath = missing;
+    const result=await plane.reconcile({ wanted: [scout] });
     expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-b"))).toEqual([]);
     expect(result.failed.map(each=>[each.pet,each.what,(each.error as Error).message])).toEqual([["sc-b","place","scout work/sc-b: Household's scout skill is missing from this installation: reinstall Household"]]);
   }
 });
 
-test("a scout's card and its VM use one image: the runtime's resolution is what the card shows, and a VM that would boot another is never made", async () => {
+test("a scout's card and its VM use one image, its harness's standard scout image: the runtime's resolution is what the card shows, and a VM that would boot another is never made", async () => {
   const {runtime,plane}=setup();
-  const skills=scoutSkills();
   const digest=`sha256:${"4".repeat(64)}`;
-  let source: ImageSource = { kind: "pinned", pin: { ref: "registry.example/household-agent-fake@sha256:1", manifest: `sha256:${"1".repeat(64)}`, config: digest, index: `sha256:${"5".repeat(64)}` } };
-  let resolved = 0;
-  Object.assign(runtime, { imageSource: async () => { resolved++; return source; } });
-  expect(await plane.scoutImage("fake", undefined, "Fake", "1.0.0")).toEqual({ label: "Fake image", release: "1.0.0", digest });
+  const pin = { ref: "registry.example/household-scout-fake-agent@sha256:1", manifest: `sha256:${"1".repeat(64)}`, config: digest, index: `sha256:${"5".repeat(64)}` };
+  let source: ImageSource = { kind: "pinned", pin };
+  const asked: string[] = [];
+  Object.assign(runtime, { scoutImageSource: async (image: string) => { asked.push(image); return source; } });
+  expect(await plane.scoutImage("fake-agent", undefined, "Fake", "1.0.0")).toEqual({ label: "standard scout image of Fake", release: "1.0.0", digest });
   source = { kind: "build" };
-  expect(await plane.scoutImage("fake", undefined, "Fake", "1.0.0")).toEqual({ label: "Fake image", release: "1.0.0", built: "checkout" });
+  expect(await plane.scoutImage("fake-agent", undefined, "Fake", "1.0.0")).toEqual({ label: "standard scout image of Fake", release: "1.0.0", built: "checkout" });
   source = { kind: "unavailable", reason: "no pinned image" };
-  expect(await plane.scoutImage("fake", undefined, "Fake", "1.0.0")).toEqual({ problem: "no pinned image" });
-  expect(resolved).toBe(3);
-  // Approved on a pinned digest, the runtime gives another (built here after a failed pull): refused, nothing made.
-  const scout=(image: ScoutImage)=>({...pets[0]!,pet:"sc-c",scout:{definition:"scout",parent:"sibling",homePath:"/private/c/home",skillsPath:skills,instructions:"",image,network:{kind:"allowlist" as const,allow:[]}}});
-  const refused=await plane.reconcile({ wanted: [scout({ label: "Fake image", release: "1.0.0", digest })] });
+  expect(await plane.scoutImage("fake-agent", undefined, "Fake", "1.0.0")).toEqual({ problem: "no pinned image" });
+  expect(asked).toEqual(["household-scout-fake-agent", "household-scout-fake-agent", "household-scout-fake-agent"]); // never the harness's image
+  // Approved on a pinned digest, made ready as built here (a pull that failed): refused, nothing made.
+  const pinned: ScoutImage = { label: "standard scout image of Fake", release: "1.0.0", digest };
+  runtime.held.set(scoutImageName(agent.name), "verified");
+  const refused=await plane.reconcile({ wanted: [scoutRun("sc-c",{ image: pinned })] });
   expect(refused.failed.map(each=>(each.error as Error).message)).toEqual(["scout work/sc-c: its VM would boot another image than its Run card approved; nothing was started"]);
+  // Approved on a pin, made ready as another pin: refused too.
+  const other: PreparedImage = { kind: "pinned", ref: pin.ref, id: `sha256:${"9".repeat(64)}`, pin: { ...pin, config: `sha256:${"9".repeat(64)}` } };
+  const otherPin=await plane.reconcile({ wanted: [scoutRun("sc-c",{ image: pinned, prepared: other })] });
+  expect(otherPin.failed).toHaveLength(1);
+  // Not made ready at all: refused, never prepared here.
+  const unprepared=scoutRun("sc-c");delete unprepared.scout!.prepared;
+  const none=await plane.reconcile({ wanted: [unprepared] });
+  expect(none.failed.map(each=>(each.error as Error).message)).toEqual(["scout work/sc-c: its image was not made ready; nothing was started"]);
   expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-c"))).toEqual([]);
-  // Approved as built here, and built here: made.
-  const made=await plane.reconcile({ wanted: [scout({ label: "Fake image", release: "1.0.0", built: "checkout" })] });
+  expect(runtime.calls.filter(call=>call.startsWith("build")||call.startsWith("prepare"))).toEqual([]);
+  // Approved on its pin, made ready on it, and held: made from that very reference.
+  const good: PreparedImage = { kind: "pinned", ref: pin.ref, id: digest, pin };
+  runtime.held.set(pin.ref, "verified");
+  const made=await plane.reconcile({ wanted: [scoutRun("sc-c",{ image: pinned, prepared: good })] });
   expect(made.failed).toEqual([]);
-  expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-c"))).toHaveLength(1);
+  expect(runtime.specs.find(spec=>spec.name.endsWith("sc-c"))!.image).toBe(pin.ref);
 });
 
-test("a scout approved on a pin is made once the pin can be had: an image built here after a failed pull is prepared afresh for it alone, the bots' VMs untouched", async () => {
+test("a scout whose image is lost before its VM is made ends `image-missing`; one whose create fails ends `create-failed`, cleaned up; a sibling bot starts either way", async () => {
   const {runtime,plane}=setup();
-  const skills=scoutSkills();
-  const digest=`sha256:${"4".repeat(64)}`, pinned = "registry.example/household-agent-fake@sha256:1";
-  // The first preparation's pull fails, so it is built here; a later one pulls the pin.
-  let prepared = 0;
-  runtime.prepareImage = async (tag: string) => (++prepared === 1 ? { ref: tag, id: "sha256:built-here" } : { ref: pinned, id: digest });
-  await plane.reconcile({ wanted: [pets[0]!] });
-  const bot = runtime.specs.find((spec) => spec.name.endsWith("sibling"))!;
-  expect(bot.image).toBe(harnessImageName(pets[0]!.agent.name));
-  const scout = {...pets[0]!,pet:"sc-d",scout:{definition:"scout",parent:"sibling",homePath:"/private/d/home",skillsPath:skills,instructions:"",image:{ label: "Fake image", release: "1.0.0", digest },network:{kind:"allowlist" as const,allow:[]}}};
-  const made = await plane.reconcile({ wanted: [pets[0]!, scout] });
-  expect(made.failed).toEqual([]);
-  expect(runtime.specs.find((spec) => spec.name.endsWith("sc-d"))!.image).toBe(pinned);
-  expect(runtime.specs.filter((spec) => spec.name.endsWith("sibling"))).toEqual([bot]); // the bot's VM never remade for it
-  expect(prepared).toBe(2);
+  // Lost: microsandbox no longer holds it (removed since it was made ready). Nothing is pulled: `--pull never`.
+  const lost=await plane.reconcile({ wanted: [scoutRun("sc-m"), pets[1]!] });
+  expect(lost.failed.map(each=>[each.pet,scoutCreateOutcome(each.error),(each.error as Error).message])).toEqual([["sc-m","image-missing","its image is gone; run it again"]]);
+  expect(lost.started.map(each=>each.pet)).toEqual(["chair"]);
+  expect(runtime.specs.filter(spec=>spec.name.endsWith("sc-m"))).toEqual([]);
+  // Other bytes under its reference: the same, said so.
+  runtime.held.set(scoutImageName(agent.name), "mismatch");
+  const other=await plane.reconcile({ wanted: [scoutRun("sc-n")] });
+  expect(other.failed[0]!.error).toBeInstanceOf(ScoutImageMissing);
+  expect((other.failed[0]!.error as Error).message).toBe("its image is not the one made ready for it; run it again");
+  // Held, but its create fails (an ordinary failure of the runtime's) after part of it was made: that scout alone, its
+  // unfinished VM removed on its lineage; the bot after it in the same reload still starts.
+  runtime.held.set(scoutImageName(agent.name), "verified");
+  const create=runtime.runContainer.bind(runtime);
+  runtime.runContainer=async spec=>{ if(spec.name.endsWith("sc-f")){ await create(spec); throw new Error("microsandbox create failed"); } return create(spec); };
+  const failed=await plane.reconcile({ wanted: [scoutRun("sc-f"), pets[0]!] });
+  expect(failed.failed.map(each=>[each.pet,scoutCreateOutcome(each.error)])).toEqual([["sc-f","create-failed"]]);
+  expect(failed.failed[0]!.error).toBeInstanceOf(ScoutCreateFailed);
+  expect(failed.started.map(each=>each.pet)).toEqual(["sibling"]);
+  expect(runtime.containers.has("household.work.sc-f")).toBe(false);
+  expect(runtime.containers.get("household.work.sibling")?.state).toBe("running");
+  // A bot's own create failure is still the reload's, as before.
+  runtime.runContainer=async spec=>{ if(spec.name.endsWith("desk")) throw new Error("boom"); return create(spec); };
+  await expect(plane.reconcile({ wanted: [{ ...pets[1]!, pet: "desk" }] })).rejects.toThrow("boom");
 });
 
 test("staged reductions remain reserved across daemon adoption until the VM restarts", async () => {

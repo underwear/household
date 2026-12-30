@@ -2,7 +2,7 @@ import type { CommitGuard } from "../core/agent";
 import type { EnvironmentPhase } from "../core/environment";
 import type { EnvironmentSetupResult } from "./environment-setup";
 import type { HomeVolume } from "../core/names";
-import type { ImageSource } from "../core/image-lock";
+import type { ImageSource, ImageState, PreparedImage } from "../core/image-lock";
 
 /** What Household does with a pet's VM and its storage (MicrosandboxRuntime, host home storage); faked in tests. */
 export interface ContainerRuntime {
@@ -18,6 +18,18 @@ export interface ContainerRuntime {
    * image and process: what a scout's Run card shows is what its VM is made from. None: not known before it is made.
    */
   imageSource?(tag: string, contextDir: string | undefined): Promise<ImageSource>;
+  /**
+   * Where standard scout image `image` (`household-scout-<harness>`) comes from, its harness image's folder
+   * `parentContext`: resolved once per image and process, as `imageSource` is. None: scouts have no standard image here.
+   */
+  scoutImageSource?(image: string, parentContext: string | undefined): Promise<ImageSource>;
+  /**
+   * Standard scout image `image` made ready to boot (pulled by its pin, or built here `FROM` harness image `parent`, as
+   * `prepareImage` decides for that one): what a scout run's VM is made from. `signal` ends its download (its run left).
+   */
+  prepareScoutImage?(image: string, parent: string, parentContext: string | undefined, signal?: AbortSignal): Promise<PreparedImage>;
+  /** What the runtime holds of a prepared image now, read within `timeoutMs`: never a pull. */
+  inspectImage?(image: PreparedImage, timeoutMs: number): Promise<ImageState>;
   /** Starts detached, unprivileged; the container is removed when it exits. */
   runContainer(spec: ContainerSpec): Promise<void>;
   isRunning(name: string): Promise<boolean>;
@@ -75,6 +87,11 @@ export interface ContainerSpec {
   limits?: { pids: number; memory: string };
   /** Skip the guest services (nested Docker and its readiness): a throwaway VM that runs one command needs none. */
   noGuestServices?: boolean;
+  /**
+   * Skip the setup and on-start execs, their wrappers included (a scout's VM: its image holds its tools, nothing is
+   * installed at its start). The trust setup and the skill links still run.
+   */
+  noEnvironmentPhases?: boolean;
   /** Called once its setup script has run, before its agent starts: what was open for the setup only closes. */
   afterSetup?: () => Promise<void>;
   /**
@@ -118,7 +135,8 @@ export interface ContainerInfo {
 
 /** Image production is independent of the execution runtime (Docker builds, microsandbox imports). */
 export interface ImageBuilder {
-  buildImage(tag: string, contextDir: string): Promise<string>;
+  /** `buildArgs`: the build's arguments (a scout image's `AGENT_IMAGE`, its parent). */
+  buildImage(tag: string, contextDir: string, buildArgs?: Readonly<Record<string, string>>): Promise<string>;
   exportImage(tag: string, file: string): Promise<void>;
   cancel(): void;
 }
@@ -164,8 +182,8 @@ export type PetRuntime = Pick<ContainerRuntime,
   configureEnvironmentSetup?(name: string, setup?: string, onStart?: string): void;
   /** Last completed setup result from this runtime instance, without guest IO. */
   environmentSetupResult?(name: string, phase?: EnvironmentPhase): EnvironmentSetupResult | undefined;
-  /** What VM `name`'s root disk and its disk `disk` take on the host and their sizes, without entering the VM: cheap. */
-  diskUse?(name: string, disk: string): Promise<{ system: import("../core/metrics").DiskUse | null; docker: import("../core/metrics").DiskUse | null }>;
+  /** What VM `name`'s root disk and its disk `disk` (none: it has none) take on the host and their sizes, without entering the VM: cheap. */
+  diskUse?(name: string, disk: string | undefined): Promise<{ system: import("../core/metrics").DiskUse | null; docker: import("../core/metrics").DiskUse | null }>;
   /** The tag VM `name` mounted home volume `volume` with, as the runtime recorded it; null when not on record. */
   homeMountTag?(name: string, volume: string): Promise<string | null>;
   /** A home volume's size on the host: a walk of the folder, slow on a big one (`FolderSize`). */

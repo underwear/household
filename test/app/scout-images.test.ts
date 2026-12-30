@@ -3,8 +3,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LOCK_ASSET, type ImageStatus } from "../../src/app/agent-images";
 import { publishedLock as v028PublishedLock } from "../fixtures/v028-image-lock/published-lock";
-import { builtScoutLock, publishedScoutLock, SCOUT_LOCK_ASSET, scoutImageContext, scoutImages, scoutImageSources, scoutImageStatuses, scoutImageStatusLine, type ScoutImageSource } from "../../src/app/scout-images";
-import { formatImageLock, type ImageLock } from "../../src/core/image-lock";
+import { builtScoutLock, publishedScoutLock, SCOUT_LOCK_ASSET, scoutImageContext, scoutImageKey, ScoutImageReadiness, scoutImages, scoutImageSources, scoutImageStatuses, scoutImageStatusLine, type ScoutImageSource } from "../../src/app/scout-images";
+import { formatImageLock, type ImageLock, type PreparedImage } from "../../src/core/image-lock";
 import { formatScoutImageLock, isPlaceholderScoutLock, type ScoutImageLock } from "../../src/core/scout-image-lock";
 import { reportImages } from "../../src/cli/images";
 import { runCommand } from "../../src/infra/process";
@@ -154,16 +154,18 @@ test("a scout folder missing from a checkout (sparse, deleted) is unavailable, s
   expect(site.asked).toEqual([]);
 });
 
-test("the standard scout image's lines in house images: pinned, built here or unavailable; read-only, so house images pull never pulls one", async () => {
+test("the standard scout image's lines in house images: pinned, built here or unavailable; house images pull downloads a pinned one as it does a harness's", async () => {
   const scout = (source: ScoutImageSource, state?: ImageStatus["state"]): ImageStatus<ScoutImageSource> => ({ harness: "x", source, ...(state ? { state } : {}) });
   const pinned = { kind: "pinned" as const, pin: ARM64_PIN };
   const head = `standard scout image of x: pinned ${D("8").slice(0, 19)}…, built 2026-12-30 on ${D("3").slice(0, 19)}…`;
   expect(scoutImageStatusLine(scout(pinned, "verified"))).toEqual({ ok: true, text: `${head}, downloaded and verified` });
-  expect(scoutImageStatusLine(scout(pinned, "absent"))).toEqual({ ok: true, text: `${head}, not downloaded (listed only: scouts do not use it yet)` });
+  expect(scoutImageStatusLine(scout(pinned, "absent"))).toEqual({ ok: true, text: `${head}, not downloaded yet: downloaded and verified when a scout first needs it (or now: \`house images pull\`)` });
   expect(scoutImageStatusLine(scout(pinned, "mismatch")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unreadable")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unknown"))).toEqual({ ok: true, text: `${head}, not checked: microsandbox could not be asked` });
-  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, text: "standard scout image of x: from its folder in this development checkout (listed only: scouts do not use it yet)" });
+  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, text: "standard scout image of x: built here from its folder, on its harness's image, when a scout first needs it (this is a development checkout)" });
+  // Nothing says it is only listed any more: scouts boot it.
+  for (const state of ["verified", "absent", "mismatch", "unreadable", "unknown"] as const) expect(scoutImageStatusLine(scout(pinned, state)).text).not.toMatch(/listed only|do not use it/);
   expect(scoutImageStatusLine(scout({ kind: "unavailable", reason: "why" }))).toEqual({ ok: false, text: "standard scout image of x: why" });
 
   const harnessPin = { ref: `ghcr.io/underwear/household-agent-x@${D("3")}`, manifest: D("3"), config: D("4"), index: D("0") };
@@ -174,9 +176,16 @@ test("the standard scout image's lines in house images: pinned, built here or un
   };
   expect(await run(true, [scout(pinned, "absent")])).toEqual({
     failed: false,
-    pulled: [harnessPin.ref],
-    lines: [`✓ image of x: pinned ${D("3").slice(0, 19)}…, downloaded and verified`, `✓ ${head}, not downloaded (listed only: scouts do not use it yet)`],
+    pulled: [harnessPin.ref, ARM64_PIN.ref],
+    lines: [`✓ image of x: pinned ${D("3").slice(0, 19)}…, downloaded and verified`, `✓ ${head}, downloaded and verified`],
   });
+  // Without pull: listed, never pulled; a verified one is not pulled again.
+  expect(await run(false, [scout(pinned, "absent")])).toMatchObject({ failed: false, pulled: [] });
+  expect((await run(true, [scout(pinned, "verified")])).pulled).toEqual([harnessPin.ref]);
+  // One whose download fails: said, and the exit is a failure.
+  const lines: string[] = [];
+  const failed = await reportImages({ statuses: [], scouts: [scout(pinned, "absent")], pull: true, pullPinned: async () => { throw new Error("registry down"); }, say: (text) => lines.push(text) });
+  expect({ failed, lines }).toEqual({ failed: true, lines: ["✗ standard scout image of x: registry down"] });
   expect(await run(false, [scout(pinned, "mismatch")])).toMatchObject({ failed: true, pulled: [] });
   expect((await run(false, [scout({ kind: "unavailable", reason: "why" })])).lines.at(-1)).toBe("✗ standard scout image of x: why");
 });
@@ -192,4 +201,84 @@ test("a checkout at the release tag says so when the published scout lock's buil
   expect(await of(SCOUTS, Date.parse("2026-12-30T12:00:00Z"))).toMatchObject({ kind: "pinned" });
   // Within the skew: believed.
   expect(await of(SCOUTS, Date.parse("2026-12-30T09:55:00Z"))).toMatchObject({ kind: "pinned" });
+});
+
+/** A preparation the test settles: each one made, with its own signal, resolved or failed by hand. */
+function preparations() {
+  const made: { signal: AbortSignal; resolve: (image: PreparedImage) => void; reject: (error: Error) => void; ended: boolean }[] = [];
+  const make = (signal: AbortSignal) => new Promise<PreparedImage>((resolve, reject) => {
+    const entry = { signal, resolve, reject, ended: false };
+    made.push(entry);
+    // A cancelled download ends a moment after its signal (msb's process is killed).
+    signal.addEventListener("abort", () => setTimeout(() => { entry.ended = true; reject(new Error("cancelled")); }, 20), { once: true });
+  });
+  return { made, make };
+}
+const READY: PreparedImage = { kind: "built", ref: "household-scout-x", id: "sha256:x" };
+
+test("scout image readiness, keyed by the frozen image: two waiters share one preparation; one leaving stops only its own wait, the last one leaving cancels it", async () => {
+  const readiness = new ScoutImageReadiness();
+  const { made, make } = preparations();
+  const key = scoutImageKey("x", { label: "standard scout image of X", release: "1.0.0", digest: D("4") });
+  expect(key).toBe(`household-scout-x@1.0.0@${D("4")}`);
+  // Another release's image, or one built here, is another key: never shared with it.
+  expect(scoutImageKey("x", { label: "l", release: "1.0.1", digest: D("4") })).not.toBe(key);
+  expect(scoutImageKey("x", { label: "l", release: "1.0.0", built: "checkout" })).toBe("household-scout-x@1.0.0@checkout");
+  const first = new AbortController(), second = new AbortController();
+  const a = readiness.ready(key, make, first.signal);
+  const b = readiness.ready(key, make, second.signal);
+  await Bun.sleep(0);
+  expect(made).toHaveLength(1);
+  expect(readiness.waiting(key)).toBe(2);
+  first.abort();
+  await expect(a).rejects.toThrow("no longer waited for");
+  expect(made[0]!.signal.aborted).toBe(false); // the other still waits
+  made[0]!.resolve(READY);
+  expect(await b).toEqual(READY);
+  expect(readiness.waiting(key)).toBe(0);
+  // Settled: nothing kept; the next run starts a fresh preparation (a look at what microsandbox holds).
+  const c = new AbortController();
+  const again = readiness.ready(key, make, c.signal);
+  await Bun.sleep(0);
+  expect(made).toHaveLength(2);
+  // Alone and leaving: its preparation is cancelled, and a run after it starts afresh.
+  c.abort();
+  await expect(again).rejects.toThrow("no longer waited for");
+  expect(made[1]!.signal.aborted).toBe(true);
+  const d = readiness.ready(key, make, new AbortController().signal);
+  await Bun.sleep(0);
+  expect(made).toHaveLength(3);
+  made[2]!.reject(new Error("could not download the image"));
+  await expect(d).rejects.toThrow("could not download the image");
+});
+
+test("scout image readiness drains at the stop: every preparation cancelled and waited for, nothing new started; a prefetch waits until then", async () => {
+  const readiness = new ScoutImageReadiness();
+  const { made, make } = preparations();
+  const failed: unknown[] = [];
+  readiness.prefetch("k1", make, (error) => failed.push(error));
+  readiness.prefetch("k1", make); // one already under way: not started twice
+  await Bun.sleep(0);
+  expect(made).toHaveLength(1);
+  // A run joins the prefetch; leaving, it cancels nothing: the prefetch still waits.
+  const run = new AbortController();
+  const waited = readiness.ready("k1", make, run.signal);
+  run.abort();
+  await expect(waited).rejects.toThrow();
+  expect(made[0]!.signal.aborted).toBe(false);
+  const other = readiness.ready("k2", make, new AbortController().signal);
+  await Bun.sleep(0);
+  const stopped = readiness.stop();
+  let done = false;
+  void stopped.then(() => { done = true; });
+  await Bun.sleep(5);
+  expect(made.every((each) => each.signal.aborted)).toBe(true);
+  expect(done).toBe(false); // waits for the downloads to end
+  await stopped;
+  expect(made.every((each) => each.ended)).toBe(true);
+  await expect(other).rejects.toThrow();
+  expect(failed).toEqual([]); // a prefetch cancelled by the stop is no failure
+  await expect(readiness.ready("k3", make, new AbortController().signal)).rejects.toThrow("Household is stopping");
+  readiness.prefetch("k4", make);
+  expect(made).toHaveLength(2);
 });

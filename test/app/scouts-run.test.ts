@@ -5,6 +5,7 @@ import { agentSubjects, stillBound, type PlacedPet } from "../../src/app/agents"
 import type { Household, Pet } from "../../src/core/household";
 import type { Secret } from "../../src/core/secrets";
 import { imageWords, secretHostsWords, shortDigest, type ScoutDecision } from "../../src/core/scouts";
+import type { PreparedImage } from "../../src/core/image-lock";
 import { runView } from "../../src/app/scout-routes";
 import { scoutProjection } from "../../src/core/agent-records";
 import { scoutImageOf } from "../../src/app/scout-image";
@@ -193,17 +194,20 @@ test("the Run card (amendment 2): network entries with port and reach, the provi
   expect(card).toContain(`<code>${shortDigest(placed.scout!.image!.digest!)}</code>`);
 });
 
-test("the image a run is frozen to: a release's pinned config digest, whole (cards show it short); a checkout claims none and says it built it", () => {
+test("the image a run is frozen to: its harness's standard scout image, by the release's pinned config digest, whole (cards show it short); a checkout claims none and says it built it", () => {
   const digest = (n: string) => `sha256:${n.repeat(64)}`;
-  const platforms = { amd64: { manifest: digest("1"), config: digest("2") }, arm64: { manifest: digest("3"), config: digest("4") } };
-  const lock = { version: "0.29.0", registry: "ghcr.io/example/household", revision: "a".repeat(40), images: { "household-agent-claude-code-tmux": { index: digest("5"), platforms } } };
-  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "Claude Code image", release: "0.29.0", digest: digest("4") });
-  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "x64" })).toEqual({ label: "Claude Code image", release: "0.29.0", digest: digest("2") });
-  const checkout = scoutImageOf("claude-code-tmux", "Claude Code", { lock: { images: {} }, release: "test", arch: "arm64" });
-  expect(checkout).toEqual({ label: "Claude Code image", release: "test", built: "checkout" });
-  expect(imageWords(checkout)).toBe("Claude Code image (vtest · built from this checkout, no pinned digest)");
+  const at = "2026-12-28T10:00:00Z";
+  const platforms = { amd64: { manifest: digest("1"), config: digest("2"), parentManifest: digest("6"), builtAt: at }, arm64: { manifest: digest("3"), config: digest("4"), parentManifest: digest("7"), builtAt: at } };
+  const lock = { scoutLock: 1 as const, version: "0.29.0", registry: "ghcr.io/example/household", revision: "a".repeat(40), images: { "household-scout-claude-code-tmux": { parent: "household-agent-claude-code-tmux", index: digest("5"), platforms } } };
+  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("4") });
+  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "x64" })).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("2") });
+  // A harness the scout lock has no image for (its harness image alone is not enough): built here, never the harness's.
+  expect(scoutImageOf("codex", "Codex", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "standard scout image of Codex", release: "0.29.0", built: "checkout" });
+  const checkout = scoutImageOf("claude-code-tmux", "Claude Code", { lock: { scoutLock: 1, images: {} }, release: "test", arch: "arm64" });
+  expect(checkout).toEqual({ label: "standard scout image of Claude Code", release: "test", built: "checkout" });
+  expect(imageWords(checkout)).toBe("standard scout image of Claude Code (vtest · built from this checkout, no pinned digest)");
   const card = runCard({ pet: "parent", decision: { task: "x", network: { mode: "open", entries: [] }, providers: [], secrets: [], values: [], valuesDigest: "", agent: { agent: "a", key: "k" }, resources: { cpus: 1, memoryMiB: 512 }, image: checkout, report: "owner", channel: "c", origin: "o", publicOrigin: "p", place: "p", placement: "thread" } });
-  expect(card).toContain("🧰 Image: Claude Code image (vtest · built from this checkout, no pinned digest)");
+  expect(card).toContain("🧰 Image: standard scout image of Claude Code (vtest · built from this checkout, no pinned digest)");
   expect(card).not.toContain("sha256");
 });
 
@@ -543,4 +547,85 @@ test("a pet placed with a scout's frozen secrets keeps only those still bound (t
   expect(stillBound(pet.scout!.gatewaySecrets!, [github])).toEqual([grant]);
   expect(stillBound(pet.scout!.gatewaySecrets!, [{ ...github, env: "OTHER" }])).toEqual([]);
   expect(stillBound([{ ...grant, binding: undefined }], [github])).toEqual([]); // a scout's rule without a binding is none
+});
+
+/** A preparation of a run's image the test settles by hand: each waiter's signal, and what it resolves to. */
+function heldImage() {
+  const waits: { signal: AbortSignal; decision: ScoutDecision; resolve: (image: PreparedImage) => void; reject: (error: Error) => void }[] = [];
+  const imageReady: ScoutDeps["imageReady"] = (_r, decision, signal) => new Promise<PreparedImage>((resolve, reject) => {
+    waits.push({ signal, decision, resolve, reject });
+    signal.addEventListener("abort", () => reject(new Error("no longer waited for")), { once: true });
+  });
+  return { waits, imageReady };
+}
+const READY_IMAGE: PreparedImage = { kind: "pinned", ref: "registry.example/household-scout-claude-code-tmux@sha256:1", id: image.digest, pin: { ref: "registry.example/household-scout-claude-code-tmux@sha256:1", manifest: `sha256:${"1".repeat(64)}`, config: image.digest, index: `sha256:${"5".repeat(64)}` } };
+
+test("after Run, its image is made ready off the reload queue before anything is placed; what was made ready is what its VM is placed with", async () => {
+  const { waits, imageReady } = heldImage();
+  let launched = 0;
+  const placedWith: unknown[] = [];
+  const f = fixture({ extra: { imageReady, launch: async () => { launched++; }, prepare: async (r, decision, prepared) => { placedWith.push(prepared); return { definition: r.scout, parent: r.parent, homePath: "/tmp/run", skillsPath: "/tmp/skills", instructions: "", image: decision.image, ...(prepared ? { prepared } : {}), network: { kind: "allowlist", allow: decision.network.entries.map((entry) => ({ ...entry })) } }; } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(waits).toHaveLength(1);
+  expect(waits[0]!.decision.image).toEqual(image); // the image its card froze
+  expect(placedWith).toEqual([]);
+  expect(launched).toBe(0);
+  expect(placedScout(f.scouts, f.config)).toBeUndefined(); // nothing placed while its image is made ready
+  waits[0]!.resolve(READY_IMAGE); await settle();
+  expect(placedWith).toEqual([READY_IMAGE]);
+  expect(launched).toBe(1);
+  expect(placedScout(f.scouts, f.config)!.scout!.prepared).toEqual(READY_IMAGE);
+  expect(f.sent.some((each) => each.pet === id && each.text.includes("Find tickets"))).toBe(true);
+  await f.scouts.stop();
+});
+
+test("a run whose image cannot be made ready ends failed, told no task; one cancelled while it waits stops its own wait, and nothing of it is placed", async () => {
+  const { waits, imageReady } = heldImage();
+  let launched = 0;
+  const f = fixture({ extra: { imageReady, launch: async () => { launched++; } } });
+  const failed = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  waits[0]!.reject(new Error("could not download the image")); await settle();
+  expect(f.scouts.run("work", failed.id)!.status).toBe("failed");
+  expect(f.logs.some((line) => line.includes(`scout work/${failed.id}: not started: image-unavailable (its image could not be made ready (could not download the image))`))).toBe(true);
+  const cancelled = await f.scouts.spawn(parent, { task: "Find more tickets", network: "open" }); await settle();
+  expect(waits[1]!.signal.aborted).toBe(false);
+  await f.scouts.cancel(parent, cancelled.id); await settle();
+  expect(waits[1]!.signal.aborted).toBe(true);
+  expect(f.scouts.run("work", cancelled.id)!.status).toBe("cancelled"); // its end, never a failure
+  expect(f.prepared).toEqual([]);
+  expect(launched).toBe(2); // only the cleanups' reloads: nothing was placed
+  expect(f.sent.filter((each) => each.pet === failed.id || each.pet === cancelled.id)).toEqual([]);
+  await f.scouts.stop();
+});
+
+test("a VM its reload did not make (its image gone, its create failed) ends that run with that outcome, told no task", async () => {
+  let outcome: "image-missing" | "create-failed" = "image-missing";
+  // The reload that places it does not make its VM: the daemon tells the run so (app/daemon.ts), before the launch returns.
+  let f: ReturnType<typeof fixture> | undefined;
+  f = fixture({ extra: { launch: async () => { const placed = placedScout(f!.scouts, f!.config); if (placed) f!.scouts.placementFailed("work", placed.name, outcome, outcome === "image-missing" ? "its image is gone; run it again" : "its VM could not be made (boom)"); } } });
+  for (const each of ["image-missing", "create-failed"] as const) {
+    outcome = each;
+    const { id } = await f.scouts.spawn(parent, { task: `Task ${each}`, network: "open" }); await settle();
+    expect([each, f.scouts.run("work", id)!.status]).toEqual([each, "failed"]);
+    expect(f.logs.some((line) => line.includes(`scout work/${id}: not started: ${each}`))).toBe(true);
+    expect(f.sent.filter((sent) => sent.pet === id)).toEqual([]);
+  }
+  await f.scouts.stop();
+});
+
+test("its send gate: closed before it can be placed, opened with its task once it is ready; dropped when it ends without it", async () => {
+  const order: string[] = [];
+  const gates = { gate: (_h: string, id: string) => { order.push(`gate ${id}`); }, open: (_h: string, id: string, text: string) => { order.push(`open ${id} ${text.includes("Find tickets") ? "task" : "?"}`); }, drop: (_h: string, id: string) => { order.push(`drop ${id}`); } };
+  let ready = true;
+  const f = fixture({ extra: { ...gates, launch: async () => { order.push("launch"); }, ready: async () => ready } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(order.slice(0, 3)).toEqual([`gate ${id}`, "launch", `open ${id} task`]);
+  expect(f.sent.filter((each) => each.pet === id)).toEqual([]); // its task went through the gate, not around it
+  // One whose agent never comes up: its gate dropped as it ends, never opened.
+  ready = false;
+  order.length = 0;
+  const other = await f.scouts.spawn(parent, { task: "Find tickets again", network: "open" }); await settle();
+  expect(order).toContain(`drop ${other.id}`);
+  expect(order).not.toContain(`open ${other.id} task`);
+  await f.scouts.stop();
 });
