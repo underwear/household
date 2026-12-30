@@ -218,8 +218,8 @@ const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURICom
 
 export type { ServiceView } from "../src/core/login-service";
 
-/** Where the guided setup's bot is checked and watched: the setup of the plugin of its kinds (/setup offers Telegram's). */
-const BOT_SETUP = "/api/plugins/telegram/setup";
+/** Where the guided setup's bot is checked and watched: the setup of plugin `plugin`, whose kind the chosen channel's is (`ChannelKindView.plugin`). */
+const botSetup = (plugin: string) => `/api/plugins/${encodeURIComponent(plugin)}/setup`;
 
 export const api = {
   /** Household's login service: whether it runs Household when the owner logs in, and what runs now (changed only from a terminal). */
@@ -420,21 +420,21 @@ export const api = {
   finishSignin: (source: string, signin: string, code: string) => call<KeysView>("POST", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(signin)}/code`, { code }),
   /** Key `key`'s sign-in left half-way: only sign-in `signin` when given (if it still is the key's), else whatever is under way. */
   cancelSignin: (source: string, key: string, signin?: string) => call<{ tooLate?: boolean }>("DELETE", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}${signin === undefined ? "" : `?id=${encodeURIComponent(signin)}`}`),
-  // The guided setup (/setup): a Telegram bot and the wait for its first message.
+  // The guided setup (/setup): a new bot and the wait for its first message, by the setup of `plugin`, whose kind `kind` is.
   // `read` false: the wait kept for setup, the bot not read (the owner keeps its webhook): the ids are typed.
-  listenBot: (house: string, kind: string, token: string, read = true) => call<BotListenView>("POST", `${BOT_SETUP}/watch`, { house, kind, token, ...(read ? {} : { watch: false }) }),
+  listenBot: (plugin: string, house: string, kind: string, token: string, read = true) => call<BotListenView>("POST", `${botSetup(plugin)}/watch`, { house, kind, token, ...(read ? {} : { watch: false }) }),
   /** What keeps a new bot from being read that its messenger's setup can fix (a webhook set elsewhere); null: nothing. */
-  botProblem: (house: string, kind: string, token: string) => call<{ problem: SetupBotProblem | null }>("POST", `${BOT_SETUP}/bot-problem`, { house, kind, token }),
-  fixBotProblem: (house: string, kind: string, token: string, problem: string) => call<Record<string, never>>("POST", `${BOT_SETUP}/fix-bot-problem`, { house, kind, token, problem }),
-  botListen: (id: string) => call<BotListenStatus & { bot: string }>("GET", `${BOT_SETUP}/watch/${encodeURIComponent(id)}`),
-  listenAgain: (id: string) => call<BotListenStatus & { bot: string }>("POST", `${BOT_SETUP}/watch/${encodeURIComponent(id)}/again`),
+  botProblem: (plugin: string, house: string, kind: string, token: string) => call<{ problem: SetupBotProblem | null }>("POST", `${botSetup(plugin)}/bot-problem`, { house, kind, token }),
+  fixBotProblem: (plugin: string, house: string, kind: string, token: string, problem: string) => call<Record<string, never>>("POST", `${botSetup(plugin)}/fix-bot-problem`, { house, kind, token, problem }),
+  botListen: (plugin: string, id: string) => call<BotListenStatus & { bot: string }>("GET", `${botSetup(plugin)}/watch/${encodeURIComponent(id)}`),
+  listenAgain: (plugin: string, id: string) => call<BotListenStatus & { bot: string }>("POST", `${botSetup(plugin)}/watch/${encodeURIComponent(id)}/again`),
   /**
    * A new channel's own fields (its tokens) checked, and member `member`'s chat with its bot found, by the setup of plugin
    * `plugin`, whose kind `kind` is: for workspace `house` (one there is, or a new one's name). Nothing is written.
    */
-  memberChat: (plugin: string, house: string, kind: string, fields: Record<string, string>, member: string) => call<{ chat: string; owner: string; url: string }>("POST", `/api/plugins/${encodeURIComponent(plugin)}/setup/resolve-chat`, { house, kind, fields, member }),
+  memberChat: (plugin: string, house: string, kind: string, fields: Record<string, string>, member: string) => call<{ chat: string; owner: string; url: string }>("POST", `${botSetup(plugin)}/resolve-chat`, { house, kind, fields, member }),
   /** Everything the setup gathered, made at once. */
   setUp: (setup: SetupFields) => call<WriteView>("POST", "/api/onboarding/setup", setup),
   /** The bot's group asked about again, after its settings changed. */
-  checkGroup: (id: string) => call<BotListenStatus & { bot: string }>("POST", `${BOT_SETUP}/watch/${encodeURIComponent(id)}/check`),
+  checkGroup: (plugin: string, id: string) => call<BotListenStatus & { bot: string }>("POST", `${botSetup(plugin)}/watch/${encodeURIComponent(id)}/check`),
 };
