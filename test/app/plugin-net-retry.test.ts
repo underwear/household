@@ -173,24 +173,36 @@ describe("the production dialer says which failures sent nothing", () => {
     try {
       const reader = child.stdout.getReader();
       let out = "";
-      while (!out.includes("\n")) out += new TextDecoder().decode((await reader.read()).value);
+      while (!out.includes("\n")) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("the server process ended before it listened");
+        out += new TextDecoder().decode(value);
+      }
       const port = Number(/PORT (\d+)/.exec(out)![1]);
       const lines: string[] = [];
       void (async () => { for (;;) { const { value, done } = await reader.read(); if (done) return; lines.push(...new TextDecoder().decode(value).split("\n").filter(Boolean)); } })();
       const call = async (name: string) => {
         let returned = 0;
-        const hook = (_host: string, cert: PeerCertificate) => { const start = Date.now(); while (Date.now() - start < 300) { /* a slow check */ } returned = Date.now(); return checkServerIdentity(name, cert); };
+        const hook = (_host: string, cert: PeerCertificate) => {
+          const start = Date.now();
+          while (Date.now() - start < 300) { /* a slow check */ }
+          const verdict = checkServerIdentity(name, cert);
+          returned = Date.now();
+          return verdict;
+        };
         const outcome = await fetch(`https://127.0.0.1:${port}/x`, { method: "POST", body: "{}", keepalive: false, proxy: false, tls: { serverName: name, ca, checkServerIdentity: hook } } as RequestInit)
           .then((response) => response.text(), (error: { code?: string }) => `refused ${error.code}`);
         return { outcome, returned };
       };
       const passed = await call(HOST);
       expect(passed.outcome).toBe("ok");
+      expect(passed.returned).toBeGreaterThan(0);
       await Bun.sleep(200);
       expect(lines).toHaveLength(1);
       expect(Number(lines[0]!.split(" ")[1])).toBeGreaterThanOrEqual(passed.returned);
       const refused = await call("other.example.org");
       expect(refused.outcome).toBe("refused ERR_TLS_CERT_ALTNAME_INVALID");
+      expect(refused.returned).toBeGreaterThan(0);
       await Bun.sleep(200);
       expect(lines).toHaveLength(1);
     } finally {
@@ -260,7 +272,7 @@ type Step = "unsent" | "ambiguous" | "thrown" | "ok" | "hang" | { after: number;
  * `ctx.net.fetch` for a plugin declaring `HOST`, over a dialer that plays `steps` in turn (the last one again after);
  * `io` in place of the resolver's parts; `onDial` told each dial (its number) before it plays.
  */
-function scripted(steps: Step[], options: { end?: { atDial: number }; resolve?: Resolve; ownAddresses?: () => string[]; resolveTimeoutMs?: number; onDial?: (nth: number) => void } = {}) {
+function scripted(steps: Step[], options: { end?: { atDial: number }; resolve?: Resolve; ownAddresses?: () => string[]; resolveTimeoutMs?: number; onDial?: (nth: number) => void; admit?: () => boolean } = {}) {
   const gen = new Generation(1);
   const ledger: OutboundLedger = { dispatched: 0, refused: 0 };
   const entry = parseOutboundEntry(HOST, { wildcards: false });
@@ -287,7 +299,7 @@ function scripted(steps: Step[], options: { end?: { atDial: number }; resolve?: 
     socket() { throw new Error("no sockets here"); },
   };
   const scope: NetScope = {
-    label: "Fixture", entries: [entry], alive: () => gen.alive, admit: () => gen.alive, park: (error) => Promise.reject(error), onEnd: (fn) => gen.onFinish(fn),
+    label: "Fixture", entries: [entry], alive: () => gen.alive, admit: () => gen.alive && (options.admit?.() ?? true), park: (error) => Promise.reject(error), onEnd: (fn) => gen.onFinish(fn),
     offWords: () => "plugin Fixture is turned off", redact: (text) => text, enter: (_what, fn) => fn(), ledger,
   };
   const net = pluginNet(scope, {
@@ -374,13 +386,22 @@ describe("ctx.net.fetch tries a request again once, when that can do no harm", (
   });
 
   test("the retry runs within the exchange's time, and the generation's end stops it before it is dialed", async () => {
+    // Its jitter (up to NET_RETRY_JITTER_MS) well within half the time, so the retry is dialed and runs out of time.
     const slow = scripted(["unsent", "hang"]);
-    expect((await failed(slow.fetch({ timeoutMs: 400 }))).message).toBe("plugin Fixture could not reach api.example.org: the request took longer than 0.4 s");
+    expect((await failed(slow.fetch({ timeoutMs: 1_000 }))).message).toBe("plugin Fixture could not reach api.example.org: the request took longer than 1 s");
     expect(slow.dials()).toBe(2);
     const ended = scripted(["unsent", "ok"], { end: { atDial: 1 } });
     const off = await failed(ended.fetch({ method: "POST", body: "{}" }));
     expect(off.message).toBe("plugin Fixture is turned off");
     expect(ended.dials()).toBe(1);
+  });
+
+  test("a retry whose lookup took it past half its time is not dialed: the first failure is told as it was, unsent", async () => {
+    let resolves = 0;
+    const net = scripted(["unsent", "ok"], { resolve: async () => { if (++resolves === 2) await Bun.sleep(600); return [PUBLIC]; } });
+    expect(await failed(net.fetch({ method: "POST", body: "{}", timeoutMs: 1_000 }))).toEqual({ message: "plugin Fixture could not reach api.example.org (ECONNRESET)", unsent: true });
+    expect(resolves).toBe(2);
+    expect(net.dials()).toBe(1);
   });
 
   test("a retry whose time ran out while the event loop was busy (its timer not fired yet) is not dialed", async () => {
@@ -408,6 +429,61 @@ describe("ctx.net.fetch tries a request again once, when that can do no harm", (
   });
 });
 
+describe("its options are read as properties, once", () => {
+  /** `ctx.net.fetch` for a plugin declaring two hosts: the first redirects to the second; each dial's host and headers. */
+  function redirecting() {
+    const gen = new Generation(1);
+    const entries = [HOST, "files.example.org"].map((host) => { const entry = parseOutboundEntry(host, { wildcards: false }); if ("refused" in entry) throw new Error(entry.refused); return entry; });
+    const dials: { host: string; demo: boolean }[] = [];
+    const dialer: OutboundDialer = {
+      async fetch(pinned, dialed) {
+        dials.push({ host: pinned.serverName, demo: dialed.headers.has("x-demo") });
+        return pinned.serverName === HOST ? new Response(null, { status: 302, headers: { location: "https://files.example.org/" } }) : new Response("there");
+      },
+      socket() { throw new Error("no sockets here"); },
+    };
+    const scope: NetScope = {
+      label: "Fixture", entries, alive: () => gen.alive, admit: () => gen.alive, park: (error) => Promise.reject(error), onEnd: (fn) => gen.onFinish(fn),
+      offWords: () => "plugin Fixture is turned off", redact: (text) => text, enter: (_what, fn) => fn(), ledger: { dispatched: 0, refused: 0 },
+    };
+    return { net: pluginNet(scope, { resolve: async () => [PUBLIC], ownAddresses: () => [], dialer, origins: new Map() }), dials };
+  }
+
+  test("a credential header declared by a getter is never sent to another origin, though named to keep there", async () => {
+    class Options {
+      get credentialHeaders() { return ["x-demo"]; }
+      // Its own field: what a copy of own fields keeps, so only the declaration read as a property holds the header back.
+      keepHeaders = ["x-demo"];
+      headers = { "x-demo": "fixture" };
+      follow = 1;
+    }
+    /** Both through a getter: kept from following only by the declaration, read as a property too. */
+    class Getters {
+      get credentialHeaders() { return ["x-demo"]; }
+      get keepHeaders() { return ["x-demo"]; }
+      get headers() { return { "x-demo": "fixture" }; }
+      get follow() { return 1; }
+    }
+    for (const options of [new Options(), new Getters()]) {
+      const { net, dials } = redirecting();
+      expect(await (await net.fetch(`https://${HOST}/`, options)).text()).toBe("there");
+      expect(dials).toEqual([{ host: HOST, demo: true }, { host: "files.example.org", demo: false }]);
+    }
+  });
+
+  test("a signal given by a getter, aborted already: the caller's reason, nothing dialed", async () => {
+    const stop = new AbortController();
+    const reason = new Error("stopped before it started");
+    stop.abort(reason);
+    class Write { method = "POST"; body = "abc"; get signal() { return stop.signal; } }
+    const { net, dials } = redirecting();
+    let thrown: unknown;
+    try { await net.fetch(`https://${HOST}/`, new Write()); } catch (error) { thrown = error; }
+    expect(thrown).toBe(reason);
+    expect(dials).toEqual([]);
+  });
+});
+
 describe("a retry is checked again as the first try was", () => {
   test("its address became one of this machine's own since: refused, never dialed again", async () => {
     let own: string[] = [];
@@ -423,6 +499,15 @@ describe("a retry is checked again as the first try was", () => {
     expect(await failed(net.fetch({ idempotent: true }))).toEqual({ message: "plugin Fixture may not reach api.example.org: it resolves to an address that is not public", unsent: "none" });
     expect(net.dials()).toBe(1);
     expect(net.addresses).toEqual([PUBLIC]);
+  });
+
+  test("admission closed meanwhile (its plugin draining to its end): the retry is not even looked up again", async () => {
+    let admitting = true;
+    let resolves = 0;
+    const net = scripted(["unsent", "ok"], { admit: () => admitting, onDial: () => { admitting = false; }, resolve: async () => { resolves++; return [PUBLIC]; } });
+    expect((await failed(net.fetch({ method: "POST", body: "{}" }))).message).toBe("plugin Fixture is turned off");
+    expect(resolves).toBe(1);
+    expect(net.dials()).toBe(1);
   });
 
   test("its second lookup gets no answer in time: it fails as a name that does not resolve, never dialed again", async () => {

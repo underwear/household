@@ -110,6 +110,17 @@ function until<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/**
+ * The options of one `ctx.net.fetch`, each field `PluginFetchInit` defines read once, as a property (a getter, an
+ * inherited or a non-enumerable one too: what a spread would lose), into a plain object nothing else changes.
+ */
+function optionsOf(given: unknown): PluginFetchInit {
+  if (given === null || typeof given !== "object") return {};
+  const { method, headers, body, signal, timeoutMs, follow, credentialHeaders, keepHeaders, maxBytes, idempotent } = given as PluginFetchInit;
+  const fields: { [K in keyof Required<PluginFetchInit>]: PluginFetchInit[K] } = { method, headers, body, signal, timeoutMs, follow, credentialHeaders, keepHeaders, maxBytes, idempotent };
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as PluginFetchInit;
+}
+
 /** A wait of `ms`, or `CUT` thrown as soon as `signal` aborts. */
 const pause = (ms: number, signal: AbortSignal) => until(new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.(); }), signal);
 
@@ -177,7 +188,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
   async function netFetch(input: string | URL, given: PluginFetchInit = {}): Promise<Response> {
     // Its options as they are now, once: a caller that changes the object afterwards (reusing it for its next request)
     // changes nothing of this one, least of all whether it may be sent twice.
-    const init: PluginFetchInit = given !== null && typeof given === "object" ? { ...given } : {};
+    const init = optionsOf(given);
     const progress = { reached: false };
     try {
       return await exchange(input, init, progress);
@@ -217,6 +228,8 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     timer.unref?.();
     // The same time on a monotonic clock, read where a timer may not have fired yet (a busy event loop): before a dial.
     const deadline = performance.now() + timeoutMs;
+    /** At least half the exchange's time is left: what a retry needs to start, and to be dialed. */
+    const halfLeft = () => deadline - performance.now() >= timeoutMs / 2;
     const onAbort = () => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     let closeBody: (() => void) | undefined;
@@ -243,14 +256,19 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     try {
       for (let hop = 0; ; hop++) {
         let response: Response;
+        /** The failure a retry is for: told as it is when the retry is not dialed after all (too little time left). */
+        let first: unknown;
         for (;;) {
           // Every attempt, its retry too, checked as the first was: the host declared, its addresses screened now (an
           // address that has become this machine's own, or private, since the first is refused), within the time.
+          if (retried && (ended || !scope.admit())) throw off();
           let pinned: PinnedTarget;
           try { pinned = await pin(target, controller.signal); } catch (error) { throw error === CUT ? stopped(undefined) : error; }
           if (ended || !scope.admit()) throw off();
           if (!controller.signal.aborted && performance.now() >= deadline) { timedOut = true; controller.abort(); }
           if (controller.signal.aborted) throw stopped(undefined);
+          // Half its time still left once the jitter and the lookup are over, or the retry is not dialed (`halfLeft`).
+          if (retried && !halfLeft()) throw stopped(first);
           const request: DialRequest = { method, path: target.path, headers, body, signal: controller.signal };
           scope.ledger.dispatched++;
           scope.dispatched?.();
@@ -268,8 +286,9 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
             // A stream may have been read from already; the time, a cancellation or the end stop it as ever. Only while
             // half its time is left: a retry of a request that failed late (a long poll reset well into its wait) would
             // mostly run out of time, turning a prompt failure into a late one.
-            if (retried || body instanceof ReadableStream || !(unsent || idempotent) || controller.signal.aborted || deadline - performance.now() < timeoutMs / 2) throw stopped(error);
+            if (retried || body instanceof ReadableStream || !(unsent || idempotent) || controller.signal.aborted || !halfLeft()) throw stopped(error);
             retried = true;
+            first = error;
             try { await pause(Math.random() * NET_RETRY_JITTER_MS, controller.signal); } catch { throw stopped(undefined); }
           }
         }
