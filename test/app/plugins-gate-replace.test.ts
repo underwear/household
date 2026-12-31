@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { parseDocument } from "yaml";
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { importHousehold } from "../../src/app/import";
@@ -113,7 +115,7 @@ test("restored from an archive without its code (on, code missing): refused whil
   await daemon.stop();
 }, 120_000);
 
-test("an ordinary start without its copy: its changes wait, undecidable; the same approved code put back while it is turned on starts at once, and they wait for the owner under it, nothing sent; across a restart too", async () => {
+test("an ordinary start without its copy: its changes wait, undecidable; the same approved code put back while it is turned on starts at the next reload (a restart here), and they wait for the owner under it, nothing sent", async () => {
   const source = googleSource();
   const g = await seeded(source);
   rmSync(join(pluginsDir(g.f.paths.stateDir), "google"), { recursive: true });
@@ -123,12 +125,12 @@ test("an ordinary start without its copy: its changes wait, undecidable; the sam
   expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
   // New code: refused while it is turned on.
   expect((await preview(g, v2(source))).status).toBe(400);
-  // The approved code put back: shown so, installed, started at once (a reload), said as it is.
+  // The approved code put back (the client acknowledging it starts at the next reload): installed, not started by the add.
   const shown = await preview(g, source);
   expect(shown.body.preview).toMatchObject({ restores: true, replaces: { digest: digestPluginFolder(source) } });
-  const added = (await g.f.api("POST", "/api/plugins", { nonce: shown.body.preview.nonce, confirm: shown.body.preview.digest }))! as Answer;
-  expect(added.body).toMatchObject({ installed: { id: "google", digest: digestPluginFolder(source), restored: true }, plugin: { id: "google", state: "active", enabled: true } });
-  expect(g.f.lines.some((line) => line.includes(`plugin google 1.0.0 added (${digestPluginFolder(source)}): its approved code back, turned on: on`))).toBe(true);
+  const added = (await g.f.api("POST", "/api/plugins", { nonce: shown.body.preview.nonce, confirm: shown.body.preview.digest, restore: true }))! as Answer;
+  expect(added.body).toMatchObject({ installed: { id: "google", digest: digestPluginFolder(source), restored: true }, plugin: { id: "google", state: "disabled", enabled: true } });
+  expect(g.f.lines.some((line) => line.includes(`plugin google 1.0.0 added (${digestPluginFolder(source)}): its approved code back; turned on, it starts at the next reload`))).toBe(true);
   // Its changes: still waiting for the owner, pinned to the same build; none carried out by the add.
   await Bun.sleep(300);
   for (const id of Object.values(WAITING)) expect([id, recordOf(g.f, id).state, pinOf(recordOf(g.f, id).data)?.build]).toEqual([id, "pending", `local:${digestPluginFolder(source)}`]);
@@ -162,6 +164,72 @@ test("an ordinary start without its copy, then turned off: its waiting changes a
   await Bun.sleep(300);
   expect(states(g)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
   expect(cards(g)).toEqual(before);
+  expect(sent(g)).toEqual([]);
+  await daemon.stop();
+}, 120_000);
+
+/** Plugin `id`'s state as the API shows it. */
+const plugin = async (g: ConnectorGate, id: string) => ((await g.f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; enabled: boolean; reason?: string }[] }).plugins.find((each) => each.id === id)!;
+
+test("a broken section is a failure, not an off: its changes wait and another version is refused, until the off is written and applied, which cancels them; nothing is re-pinned or carried over", async () => {
+  const source = googleSource();
+  const g = await seeded(source);
+  // A typo in household.yaml: `enabled: "yes"`.
+  const doc = parseDocument(readFileSync(g.f.paths.configFile, "utf8"));
+  doc.setIn(["plugins", "google", "enabled"], "yes");
+  writeFileSync(g.f.paths.configFile, doc.toString());
+  const daemon = await run(g, false);
+  expect(await google(g)).toMatchObject({ state: "failed", enabled: false, reason: "its enabled in household.yaml must be true or false" });
+  expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+  const other = v2(source);
+  const refused = await preview(g, other);
+  expect([refused.status, refused.body.error]).toEqual([400, expect.stringContaining("so whether it is turned on can't be told")]);
+  // Fixed to off by hand, not reloaded: still refused (its off, which cancels what waits, hasn't run).
+  doc.setIn(["plugins", "google", "enabled"], false);
+  writeFileSync(g.f.paths.configFile, doc.toString());
+  const early = await preview(g, other);
+  expect([early.status, early.body.error]).toEqual([400, expect.stringContaining("is turned off in household.yaml, but that isn't applied yet")]);
+  for (const id of Object.values(WAITING)) expect([id, recordOf(g.f, id).state, pinOf(recordOf(g.f, id).data)?.build]).toEqual([id, "pending", `local:${digestPluginFolder(source)}`]);
+  // Turned off (applied): what waited is cancelled; the other version goes in off, and turned on, nothing of before.
+  expect((await g.f.api("POST", "/api/plugins/google/disable"))!.status).toBe(200);
+  expect(states(g)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
+  expect((await add(g, other)).body).toEqual({ installed: { id: "google", version: "1.0.0", digest: digestPluginFolder(other) } });
+  const before = cards(g);
+  expect((await g.f.api("POST", "/api/plugins/google/enable"))!.body).toMatchObject({ plugin: { state: "active" } });
+  await Bun.sleep(300);
+  expect(states(g)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
+  expect(cards(g)).toEqual(before);
+  expect(sent(g)).toEqual([]);
+  await daemon.stop();
+}, 120_000);
+
+test("two plugins whose copies are missing record the same kind: one turned off cancels only the changes pinned to it; one with no pin waits while its owner is ambiguous, and is cancelled at the next start once neither is on", async () => {
+  const source = googleSource();
+  const g = await seeded(source);
+  rmSync(join(pluginsDir(g.f.paths.stateDir), "google"), { recursive: true });
+  // Another local plugin's row naming the same kind (as a row from before a claim could), its copy missing too, on.
+  g.f.read((store) => store.plugins.put({ id: "mail-other", version: "1.0.0", digest: "sha256:0", grants: ["connector"], override: false, addedAt: 2, connectors: ["google"] }));
+  await g.f.config.setPlugin("mail-other", { enabled: true });
+  // One change with no pin (as one from before pins).
+  const db = new Database(join(g.f.paths.stateDir, "household.db"));
+  try {
+    const data = JSON.parse((db.query("SELECT data FROM approvals WHERE id = ?").get(WAITING.email) as { data: string }).data) as Record<string, unknown>;
+    delete data.pin;
+    db.run("UPDATE approvals SET data = ? WHERE id = ?", [JSON.stringify(data), WAITING.email]);
+  } finally { db.close(); }
+  let daemon = await run(g, false);
+  expect([(await plugin(g, "google")).state, (await plugin(g, "mail-other")).state]).toEqual(["failed", "failed"]);
+  expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+  // The other one turned off: nothing of Google's is cancelled, pinned or not.
+  expect((await g.f.api("POST", "/api/plugins/mail-other/disable"))!.status).toBe(200);
+  expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+  // Google turned off: its pinned changes are cancelled; the one with no pin waits (another row names its kind).
+  expect((await g.f.api("POST", "/api/plugins/google/disable"))!.status).toBe(200);
+  expect(Object.values(WAITING).map((id) => [id, recordOf(g.f, id).state])).toEqual(Object.values(WAITING).map((id) => [id, id === WAITING.email ? "pending" : "cancelled"]));
+  // The next start: no plugin providing its kind is on, so it is cancelled then (no-provider).
+  await daemon.stop();
+  daemon = await run(g, false);
+  expect(recordOf(g.f, WAITING.email)).toMatchObject({ state: "cancelled", endReason: "no-provider" });
   expect(sent(g)).toEqual([]);
   await daemon.stop();
 }, 120_000);

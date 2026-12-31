@@ -476,9 +476,10 @@ export class PluginConnectors {
    * cancelled with the off words (one being decided by its decision's own check); failed, what it was preparing is
    * cancelled and what waits, waits (undecidable until it runs again); Household stopping, nothing changes.
    * `recorded`: its kinds as its record names them, when its code can't be read (a local copy missing): turned off, what
-   * waits on those no plugin's code provides now is cancelled too, so none of it is carried to code added later.
+   * waits on those no plugin's code provides now is cancelled too, so none of it is carried to code added later: each
+   * change pinned to this plugin, and one with no pin only where it is the kind's sole owner (`sole`).
    */
-  ended(plugin: string, how: "off" | "failed" | "stop", recorded: readonly string[] = []): void {
+  ended(plugin: string, how: "off" | "failed" | "stop", recorded: readonly { kind: string; sole: boolean }[] = []): void {
     const kinds = this.deps.kinds();
     for (const found of kinds) {
       if (found.plugin !== plugin) continue;
@@ -490,9 +491,10 @@ export class PluginConnectors {
       } else if (how === "failed") this.deps.writes.providerFailed(found.kind, PINNED_WORDS.failedPreparing(label));
     }
     if (how !== "off") return;
-    for (const kind of recorded) {
+    for (const { kind, sole } of recorded) {
       if (kinds.some((each) => each.kind === kind)) continue;
-      const count = this.deps.writes.providerGone(kind, (record) => PINNED_WORDS.off(keptLabel(record) ?? this.labels.get(kind) ?? kind));
+      const ours = (record: StoredApproval) => { const pin = pinOf(record.data); return pin ? pin.plugin === plugin : sole; };
+      const count = this.deps.writes.providerGone(kind, (record) => PINNED_WORDS.off(keptLabel(record) ?? this.labels.get(kind) ?? kind), ours);
       if (count) this.deps.log(`connector ${kind}: ${count} waiting change(s) cancelled: plugin ${plugin} was turned off`);
     }
   }

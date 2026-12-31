@@ -921,9 +921,10 @@ export interface PluginHostDeps {
     /**
      * Its run ends (before anything of it is let go): turned off or removed by the owner (`off`), failed, or Household
      * stopping. What waits on its kinds follows the lifecycle (p4-design.md §3.7). `recorded`: its kinds as its record
-     * names them, when its code can't be read (a local copy missing): turned off, what waits on them is cancelled too.
+     * names them, when its code can't be read (a local copy missing), each with whether no other plugin names it: turned
+     * off, what waits on them pinned to it is cancelled too (one with no pin only when it is the kind's sole owner).
      */
-    ended?(plugin: string, how: "off" | "failed" | "stop", recorded?: readonly string[]): void;
+    ended?(plugin: string, how: "off" | "failed" | "stop", recorded?: readonly { kind: string; sole: boolean }[]): void;
   };
   /**
    * Core's frame around plugins' credential sources (app/source-values.ts, p4-design.md §5.2): `register` as a plugin
@@ -5456,8 +5457,23 @@ export class PluginHost {
     if (entry.valuesHeld) { delete entry.valuesHeld; this.failedSourcesOff(entry); }
     if (entry.connectorsOwed) {
       delete entry.connectorsOwed;
-      try { this.deps.connectors?.ended?.(entry.id, "off", entry.manifest ? undefined : entry.record?.connectors); } catch { /* cancelled at the next start instead (no-provider) */ }
+      try { this.deps.connectors?.ended?.(entry.id, "off", entry.manifest ? undefined : this.recordedKinds(entry)); } catch { /* cancelled at the next start instead (no-provider) */ }
     }
+  }
+
+  /**
+   * The connector kinds `entry`'s record names (its code unreadable), each with whether it is the only one naming it: no
+   * other plugin installed provides or records it, nor a removed one's row (which keeps owning its kinds).
+   */
+  private recordedKinds(entry: Entry): { kind: string; sole: boolean }[] {
+    let removed: PluginRecord[] | undefined;
+    try { removed = this.deps.records.removedRecords?.() ?? []; } catch { /* unknown: no kind counted sole */ }
+    return (entry.record?.connectors ?? []).map((kind) => ({
+      kind,
+      sole: removed !== undefined
+        && ![...this.entries.values()].some((other) => other !== entry && (other.manifest?.provides.connectors ?? other.record?.connectors ?? []).includes(kind))
+        && !removed.some((row) => row.id !== entry.id && (row.connectors ?? []).includes(kind)),
+    }));
   }
 
   /**
