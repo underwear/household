@@ -144,25 +144,20 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   const statuses = await imageStatuses(harnesses, images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   // Each harness's standard scout image (what every scout boots), read-only: a pinned one and what msb holds of it.
-  let scoutsBuilt = false;
+  // A checkout's scout image (built with Docker on first use) says so on its own line; Docker is never asked here for
+  // it: a connection to a socket-activated Docker could start it, and doctor never starts anything.
   if (scoutImages) {
     const scouts = await scoutImageStatuses(scoutImagesOf(harnesses), scoutImages, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
     findings.push(...scouts.map(scoutImageStatusLine));
-    scoutsBuilt = scouts.some((status) => status.source.kind === "build");
   }
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
-  if (built.length) findings.push({ ok: true, text: `images built here: this is a development checkout (${built.join(", ")})` });
-  // Docker builds them here: the harness images of a checkout, or its scout images alone (one at a release tag pulls
-  // its harness images, and still builds its scout images when no release pins them).
-  if (built.length || scoutsBuilt) {
+  if (built.length) {
+    findings.push({ ok: true, text: `images built here: this is a development checkout (${built.join(", ")})` });
     const docker = await run(["docker", "info", "--format", "{{.OperatingSystem}}, Docker {{.ServerVersion}}"]);
     findings.push(
       docker.ok
         ? { ok: true, text: `docker: ${docker.stdout}` }
-        : built.length
-          ? { ok: false, text: `docker: not reachable (${firstLine(docker.stderr)}); start OrbStack (or Docker)` }
-          // Only the scout images need it: bots run, scouts can't start until it does.
-          : { ok: true, warning: true, text: `docker: not reachable (${firstLine(docker.stderr)}): no scout can start until it runs, since this checkout builds the scout images here; start OrbStack (or Docker)` },
+        : { ok: false, text: `docker: not reachable (${firstLine(docker.stderr)}); start OrbStack (or Docker)` },
     );
   }
   // msb run as Household runs it (`MicrosandboxRuntime.invoke`): its one executable, pinned, fenced and isolated; a
