@@ -76,15 +76,23 @@ test("the cap counts from when a search is asked: one still waiting behind a slo
 });
 
 test("a pet has one search at a time, and all pets a few", async () => {
-  const runner = new HistoryRunner(join(tempDir(), "unused.db"), 300, SLOW);
+  // Deadlines fired by the test, in the order they were armed. With real 300 ms timers the three asked after the slow
+  // one were armed a moment later: the slow one's deadline killed it and started "a" on a fresh process, which could
+  // answer before a's own deadline came.
+  const deadlines: (() => void)[] = [];
+  const runner = new HistoryRunner(join(tempDir(), "unused.db"), 300, SLOW, (_ms, fire) => { deadlines.push(fire); return () => {}; });
   try {
     const slow = runner.search(filter("slow"));
     await expect(runner.search(filter("slow"))).rejects.toThrow("a history search is already running");
-    const others = ["a", "b", "c"].map((house) => runner.search(filter(house)).catch(() => "expired"));
+    const others = ["a", "b", "c"].map((house) => runner.search(filter(house)).catch((error: Error) => error.message));
     await expect(runner.search(filter("d"))).rejects.toThrow("history search is busy: try again in a moment");
+    expect(deadlines).toHaveLength(4); // a refused search arms none
+    for (const fire of deadlines) fire(); // asked together with the slow one: due together
     await expect(slow).rejects.toThrow(TOO_LONG);
-    expect(await Promise.all(others)).toEqual(["expired", "expired", "expired"]); // asked together with the slow one
-    await expect(runner.search(filter("slow"))).rejects.toThrow(TOO_LONG); // its search over, the pet may search again
+    expect(await Promise.all(others)).toEqual([TOO_LONG, TOO_LONG, TOO_LONG]);
+    const again = runner.search(filter("slow")); // its search over, the pet may search again
+    deadlines[4]!();
+    await expect(again).rejects.toThrow(TOO_LONG);
   } finally {
     runner.stop();
   }

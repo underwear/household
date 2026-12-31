@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import type { SourceOut } from "../../src/plugin-api";
 import { ChatgptKeeper, INTERVAL_MS, MAX_RETRY_MS, refreshDueAt, RETRY_MS, type KeeperDeps } from "../../src/plugins/codex-chatgpt/keeper";
 import { storeOf, USABLE_MARGIN_MS } from "../../src/plugins/codex-chatgpt/facts";
 import { ACCOUNT, accessOf, FakeClock, fakeContext, fakeOut, FakeStore, outLog, refOf, settle, storeText, vmScript } from "./codex-chatgpt-kit";
+import type { PluginContext } from "../../src/plugin-api";
 
 /*
  * The ChatGPT keeper (P6.9) on a store with core's rules in small: P6.4's cadence (due a day before expiry or 8 days
@@ -846,4 +848,98 @@ test("round 3 M2 (lapse): an older revision's cutoff passed while the promotion 
   await r.clock.advance(1000);
   await drain(r);
   expect(exchanges).toBe(2);
+});
+
+test("a renewal is said over at the gateway only once its keeper has published the promoted token: its handoff is never taken for a renewal that left no token", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  const old = accessOf(store.text!);
+  // What the gateway hears, in order: each token published, and each renewal it was told of settling.
+  const heard: string[] = [];
+  const out: SourceOut = {
+    ...r.out,
+    publish: (ref, value, expiresAt) => { heard.push(value === old ? "old token" : "new token"); r.out.publish(ref, value, expiresAt); },
+    renewing: (ref, underway) => { r.out.renewing(ref, underway); void underway?.then(() => heard.push("over")); },
+  };
+  // The keeper's read right after the promotion is slow (it reads the store from disk).
+  let release!: () => void;
+  const promote = store.promote.bind(store);
+  store.promote = async (...args) => { await promote(...args); store.readStall = new Promise<void>((resolve) => { release = resolve; }); };
+  await r.keeper.keep(1, [refOf("chatgpt")], out);
+  r.commit();
+  await drain(r);
+  expect(store.promoted).toBe(1);
+  // Promoted, its new token not published yet: still under way at the gateway (requests wait for it).
+  expect(heard).toEqual(["old token"]);
+  release();
+  await drain(r);
+  expect(heard[1]).toBe("new token");
+  expect(heard.slice(2).length).toBeGreaterThan(0);
+  expect(heard.slice(2).every((each) => each === "over")).toBe(true);
+  expect(r.log.published.at(-1)!.token).toBe(accessOf(store.text!));
+});
+
+test("turned off while the read after a promotion is stalled: the renewal is said over at the activation's end (its timers cancelled first, as the host does), its wait's timer and listener gone", async () => {
+  const clock = new FakeClock();
+  const script = vmScript();
+  const store = new FakeStore("chatgpt", dueStore(clock));
+  const { ctx, abort } = fakeContext(clock, new Map([["chatgpt", store]]), script);
+  script.rotate = fresh(clock);
+  // The host's timers: each cancelled as the turn-off begins (step 1), before the signal fires (step 6).
+  const cancels = new Set<() => void>();
+  const timers = { ...ctx.timers, timeout: (fn: () => void, ms: number) => { const cancel = ctx.timers.timeout(fn, ms); cancels.add(cancel); return () => { cancels.delete(cancel); cancel(); }; } };
+  const listeners = new Set<unknown>();
+  const signal = abort.signal;
+  const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+  Object.assign(signal, {
+    addEventListener: (type: string, fn: () => void, options?: AddEventListenerOptions) => { listeners.add(fn); add(type, fn, options); },
+    removeEventListener: (type: string, fn: () => void) => { listeners.delete(fn); remove(type, fn); },
+  });
+  const keeper = new ChatgptKeeper({ ctx: { ...ctx, timers } as unknown as Pick<PluginContext, "signins" | "agents" | "timers" | "log" | "signal">, source: "codex-chatgpt", now: () => clock.now });
+  signal.addEventListener("abort", () => keeper.stopAll(), { once: true });
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  let over = 0;
+  const watched: SourceOut = { ...out, renewing: (ref, underway) => { out.renewing(ref, underway); void underway?.then(() => { over++; }); } };
+  const promote = store.promote.bind(store);
+  store.promote = async (...args) => { await promote(...args); store.readStall = new Promise<void>(() => {}); }; // never answers
+  await keeper.keep(1, [refOf("chatgpt")], watched);
+  commit();
+  await settle();
+  await keeper.idle();
+  await settle();
+  expect(store.promoted).toBe(1);
+  expect(clock.pending()).toContain(10_000); // the wait's bound, armed
+  expect(over).toBe(0);
+  for (const cancel of [...cancels]) cancel(); // the turn-off begins: every timer of the activation cancelled
+  await clock.advance(101_000);
+  expect(over).toBe(0); // still waiting on the stalled read
+  const before = listeners.size;
+  abort.abort(); // the activation's end
+  await settle();
+  expect(over).toBeGreaterThan(0);
+  expect(listeners.size).toBeLessThan(before); // its listener removed
+  expect(clock.pending()).not.toContain(10_000);
+});
+
+test("a renewal's wait settled by its keepers' looks leaves no timer or listener behind", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  const signal = r.abort.signal;
+  let listening = 0;
+  const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+  Object.assign(signal, {
+    addEventListener: (type: string, fn: () => void, options?: AddEventListenerOptions) => { listening++; add(type, fn, options); },
+    removeEventListener: (type: string, fn: () => void) => { listening--; remove(type, fn); },
+  });
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(store.promoted).toBe(1);
+  expect(r.clock.pending()).not.toContain(10_000);
+  expect(listening).toBe(0);
 });

@@ -172,6 +172,8 @@ export interface WebRoutesDeps {
   checks: ChannelChecks;
   /** Why a channel of a kind is refused now, when it is a plugin's that is off or failed (`ChannelRegistry.refusal`). */
   kindRefusal?: (kind: string) => string | undefined;
+  /** The plugin on whose kind a kind is (`PluginHost.kindOwner`): where the admin asks its setup. None: core's own. */
+  kindOwner?: (kind: string) => string | undefined;
   /** The plugin a kind no one knows now needs (installed, off or failed): what an unavailable channel of it is said with. */
   kindPlugin?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
   /** The installed plugin a platform no one knows now is of, off or not working (its owners are kept for it). */
@@ -478,7 +480,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** The store's channel ids (`ConfigStore.channelRef`): what `checkFields` names the other channels a token goes to by. */
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
   // The kinds and platforms as known at each request (a plugin's come and go with it).
-  const channelKinds = () => [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => view);
+  const channelKinds = () => [...deps.channelKinds.values()].map(({ schema: _, ...view }): ChannelKindView => {
+    const plugin = deps.kindOwner?.(view.kind);
+    return plugin === undefined ? view : { ...view, plugin };
+  });
   // What a form needs of a platform (its checks are the server's: an id's, and which bot a token names).
   const platforms = () => [...deps.platforms.values()].map(({ valid: _, botOf: _bot, ...view }) => view);
 

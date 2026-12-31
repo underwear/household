@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { gib, type HostCapacity } from "../../src/core/resources";
 import type { SetupBotProblem } from "../../src/core/plugin";
-import { api, type BotListenStatus, type HarnessView, type BotListenView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
+import { api, type BotListenStatus, type ChannelKindView, type HarnessView, type BotListenView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
 import { botPath, navigate, workspacePath } from "../router";
 import { ChoiceList, StepperField, TextField } from "./fields";
 import { Cell, Cluster, FormGrid, List, ListRow, Page, Panel, Stack } from "./layout";
@@ -61,6 +61,8 @@ export interface SetupProps {
   agents: SetupAgent[];
   /** What setup offers for a model (from the harnesses' and sources' declarations). */
   setup: SetupCatalog;
+  /** The kinds of channel known now, each with the plugin whose kind it is (`/api/me`): whose setup a channel's checks ask. */
+  channelKinds: readonly ChannelKindView[];
   host: HostCapacity;
   refresh: () => Promise<void>;
   /** Where to start (tests). */
@@ -74,7 +76,7 @@ export interface SetupProps {
  * reload. A sign-in is the exception: it saves its key as it ends. The stepper shows what was chosen; a step
  * done opens again until it is all made.
  */
-export function SetupPage({ houses, keys, agents, setup, host, refresh, initial = {} }: SetupProps) {
+export function SetupPage({ houses, keys, agents, setup, channelKinds, host, refresh, initial = {} }: SetupProps) {
   const [draft, setDraft] = useState<SetupDraft>(initial);
   const [made, setMade] = useState<{ house: WorkspaceView; channel?: ChannelDraft; applying: boolean }>();
   // The bot's step is done once the account is chosen: its harness's defaults are chosen until another is.
@@ -139,7 +141,7 @@ export function SetupPage({ houses, keys, agents, setup, host, refresh, initial 
           {at.step === "account" && <AccountStep sub={at.sub} go={go} keys={keys} setup={setup} refresh={refresh} onDone={(key) => choose("account", "key", key)} />}
           {at.step === "workspace" && <WorkspaceStep houses={houses} host={host} chosen={draft.workspace} onDone={(workspace) => choose("workspace", "workspace", workspace)} />}
           {at.step === "channel" && draft.workspace && (
-            <ChannelStep sub={at.sub} go={go} house={draft.workspace.name} onDone={(channel) => choose("channel", "channel", channel)} onSkip={() => choose("channel", "channel", null)} />
+            <ChannelStep sub={at.sub} go={go} house={draft.workspace.name} kinds={channelKinds} onDone={(channel) => choose("channel", "channel", channel)} onSkip={() => choose("channel", "channel", null)} />
           )}
           {at.step === "channel" && !draft.workspace && <Missing step="Workspace" onOpen={() => setAt({ step: "workspace", sub: 0 })} />}
           {at.step === "bot" && draft.key && <BotStep bot={botOf(setup, agents, draft.key.provider)} chosen={draft.bot} onDone={(bot) => choose("bot", "bot", bot)} />}
@@ -327,9 +329,20 @@ function WorkspaceStep({ houses, host, chosen, onDone }: { houses: WorkspaceView
 
 // ── Channel: a messenger, what it needs, then who owns it ───────────────────────────────────────────────────
 
-export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; go: (sub: number) => void; house: string; onDone: (channel: ChannelDraft) => void; onSkip: () => void }) {
+/** The plugin whose channel kind `kind` is, as `/api/me` says (`ChannelKindView.plugin`): where its setup is asked. None: no plugin on has it. */
+export const setupPluginOf = (kinds: readonly ChannelKindView[], kind: string): string | undefined => kinds.find((each) => each.kind === kind)?.plugin;
+
+/** A new bot's check and its yes or no (`BotCheckApi`), asked of the setup of plugin `plugin`. */
+export const pluginBotChecks = (plugin: string): BotCheckApi => ({
+  botProblem: (house, kind, token) => api.botProblem(plugin, house, kind, token),
+  fixBotProblem: (house, kind, token, problem) => api.fixBotProblem(plugin, house, kind, token, problem),
+  listenBot: (house, kind, token, read) => api.listenBot(plugin, house, kind, token, read),
+});
+
+export function ChannelStep({ sub, go, house, kinds, onDone, onSkip }: { sub: number; go: (sub: number) => void; house: string; kinds: readonly ChannelKindView[]; onDone: (channel: ChannelDraft) => void; onSkip: () => void }) {
   const [kind, setKind] = useState<ChannelOption["kind"]>(CHANNELS[0]!.kind);
   const option = CHANNELS.find((each) => each.kind === kind)!;
+  const plugin = setupPluginOf(kinds, kind);
   // What the Setup screen got, for the Check screen.
   const [listen, setListen] = useState<BotListenView>();
   const [unread, setUnread] = useState<string>();
@@ -349,16 +362,24 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
       </Screen>
     );
   }
+  // No plugin on has the kind (its messenger's plugin off or not working): nothing to ask its checks of.
+  if (plugin === undefined) {
+    return (
+      <Screen title={option.label} back={() => go(0)}>
+        <p className="error" role="alert">This messenger is not available now: its plugin is off or not working. Turn it on in Settings → Plugins, or choose another messenger.</p>
+      </Screen>
+    );
+  }
   // plugin-ids: the setup page offers Slack's DM (its tokens, then its owner's member ID: `byMember`) until plugins bring their own setup pages (step 5)
   const byMember = kind === "slack-private";
   if (sub === 1 || (byMember ? !slack : !listen)) {
     return byMember
       ? <SlackTokens option={option} back={() => go(0)} onDone={(tokens) => { setSlack(tokens); go(2); }} />
-      : <TelegramBot option={option} house={house} back={() => go(0)} onDone={forSelection(() => selected.current, option.kind, (started: BotListenView, why?: string) => { setListen(started); setUnread(why); go(2); })} />;
+      : <TelegramBot key={plugin} option={option} house={house} io={pluginBotChecks(plugin)} back={() => go(0)} onDone={forSelection(() => selected.current, option.kind, (started: BotListenView, why?: string) => { setListen(started); setUnread(why); go(2); })} />;
   }
   return byMember
-    ? <SlackOwner house={house} kind={kind} tokens={slack!} back={() => go(1)} onDone={(member, owner) => onDone({ kind, label: option.label, slack: { ...slack!, member, owner } })} />
-    : <TelegramCheck listen={listen!} unread={unread} back={() => go(1)}
+    ? <SlackOwner plugin={plugin} house={house} kind={kind} tokens={slack!} back={() => go(1)} onDone={(member, owner) => onDone({ kind, label: option.label, slack: { ...slack!, member, owner } })} />
+    : <TelegramCheck plugin={plugin} listen={listen!} unread={unread} back={() => go(1)}
       onDone={(owner, group) => onDone({ kind, label: option.label, bot: listen!.bot, telegram: { listen: listen!.id, owner, ...(group ? { group } : {}) }, ...(unread ? { unread } : {}) })} />;
 }
 
@@ -419,7 +440,7 @@ export const forSelection = <A extends unknown[]>(current: () => string, kind: s
   if (current() === kind) done(...args);
 };
 
-export function TelegramBot({ option, house, back, onDone, initialProblem, io = api }: { option: ChannelOption; house: string; back: () => void; onDone: (listen: BotListenView, unread?: string) => void; initialProblem?: AskedProblem; io?: BotCheckApi }) {
+export function TelegramBot({ option, house, back, onDone, initialProblem, io }: { option: ChannelOption; house: string; back: () => void; onDone: (listen: BotListenView, unread?: string) => void; initialProblem?: AskedProblem; io: BotCheckApi }) {
   const [token, setToken] = useState("");
   /** What keeps Household from reading the bot (a webhook set elsewhere), for the token it was found on. */
   const [asked, setAsked] = useState<AskedProblem | undefined>(initialProblem);
@@ -471,7 +492,7 @@ function CheckLine({ ok, children }: { ok: boolean; children: ReactNode }) {
  * itself and checked (Topics on, the bot an admin that may manage topics and delete messages), each line ticked as
  * it comes. A bot Household runs already, or a watch that ended, takes typed ids instead.
  */
-export function TelegramCheck({ listen, unread, back, onDone, initial = { status: "waiting", needsGroup: false } }: { listen: BotListenView; unread?: string; back: () => void; onDone: (owner: { id: string; name?: string }, group?: { id: string; title: string }) => void; initial?: BotListenStatus }) {
+export function TelegramCheck({ plugin, listen, unread, back, onDone, initial = { status: "waiting", needsGroup: false } }: { plugin: string; listen: BotListenView; unread?: string; back: () => void; onDone: (owner: { id: string; name?: string }, group?: { id: string; title: string }) => void; initial?: BotListenStatus }) {
   const [state, setState] = useState<BotListenStatus>(initial);
   const [manual, setManual] = useState("");
   const [manualGroup, setManualGroup] = useState("");
@@ -484,14 +505,14 @@ export function TelegramCheck({ listen, unread, back, onDone, initial = { status
   // The watch: asked about every two seconds while it goes on.
   useEffect(() => {
     if (state.status !== "waiting" || gone) return;
-    const ask = () => void api.botListen(listen.id).then(setState, (error) => { if (error instanceof Error && error.message.startsWith("no such")) setGone(error.message); });
+    const ask = () => void api.botListen(plugin, listen.id).then(setState, (error) => { if (error instanceof Error && error.message.startsWith("no such")) setGone(error.message); });
     ask();
     const timer = setInterval(ask, 2000);
     return () => clearInterval(timer);
-  }, [listen.id, state.status, gone]);
+  }, [plugin, listen.id, state.status, gone]);
 
-  const again = () => action.run(async () => setState(await api.listenAgain(listen.id)));
-  const recheck = () => action.run(async () => setState(await api.checkGroup(listen.id)));
+  const again = () => action.run(async () => setState(await api.listenAgain(plugin, listen.id)));
+  const recheck = () => action.run(async () => setState(await api.checkGroup(plugin, listen.id)));
   const typed = state.status === "timeout" || state.status === "failed" || state.status === "manual";
   const group = state.group;
   const groupReady = !state.needsGroup || (!!group && group.problems.length === 0);
@@ -565,13 +586,13 @@ function SlackTokens({ option, back, onDone }: { option: ChannelOption; back: ()
   );
 }
 
-function SlackOwner({ house, kind, tokens, back, onDone }: { house: string; kind: string; tokens: { token: string; appToken: string }; back: () => void; onDone: (member: string, owner: string) => void }) {
+function SlackOwner({ plugin, house, kind, tokens, back, onDone }: { plugin: string; house: string; kind: string; tokens: { token: string; appToken: string }; back: () => void; onDone: (member: string, owner: string) => void }) {
   const [member, setMember] = useState("");
   const action = useAction();
   return (
     <Screen title="Your Slack account" hint="You become the workspace's owner. Household finds your DM with the app; nothing is sent." back={back} primary={
       <button className="btn primary" disabled={action.busy || !member.trim()} onClick={() => action.run(async () => {
-        const found = await api.memberChat("slack", house, kind, tokens, member.trim());
+        const found = await api.memberChat(plugin, house, kind, tokens, member.trim());
         onDone(member.trim(), found.owner);
       })}>{action.busy ? "Finding your DM…" : "Next"}</button>
     }>

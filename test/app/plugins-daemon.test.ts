@@ -191,6 +191,26 @@ test("a plugin kind's field checks run as its code when a channel is saved; its 
   }
 }, 20_000);
 
+test("the admin's kinds name the plugin whose kind each is (where its setup is asked); core's own name none; off, its kind is gone", async () => {
+  const { paths, deps } = setup([rooms()]);
+  const registry = new ChannelRegistry(new Map());
+  const config = new ConfigStore(paths.configFile, registry.kinds, [], configCheck(knownAgents(), { cpus: 8, memoryMiB: 16384 }, registry.platforms));
+  const daemon = await startDaemon({ ...deps, config, channels: registry });
+  const kinds = async () => (await callControl<{ status: number; body: { channelKinds: { kind: string; builtin?: true; plugin?: string }[] } }>(paths.socket, "/api", { method: "GET", path: "/api/me" }))!.body.channelKinds;
+  try {
+    const known = await kinds();
+    expect(known.find((kind) => kind.kind === "chat-room")?.plugin).toBe("rooms");
+    const core = known.filter((kind) => kind.kind !== "chat-room");
+    expect(core.length).toBeGreaterThan(0); // the web chat's, at least
+    expect(core.filter((kind) => kind.plugin !== undefined)).toEqual([]);
+    await config.setPlugin("rooms", { enabled: false });
+    await callControl(paths.socket, "/reload");
+    expect((await kinds()).some((kind) => kind.kind === "chat-room")).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
 test("no python3 found where Household runs: status and the plugins' view say so (null), never a path", async () => {
   const { paths, deps } = setup([]);
   const daemon = await startDaemon({ ...deps, plugins: { ...deps.plugins, python: undefined, findPython: () => undefined } });

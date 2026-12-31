@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { spyOn } from "bun:test";
 import { closeSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
 import { pluginsDir, type LegacyGrant } from "../../src/app/plugin-host";
@@ -11,7 +10,7 @@ import type { AgentEvent } from "../../src/core/agent-events";
 import type { InboxSourceContribution, PluginContext, PluginTool, ProcessLedger } from "../../src/core/plugin";
 import { houseInboxSchema, type HouseInbox } from "../../src/core/house-inboxes";
 import { runsDir } from "../../src/infra/plugin-process";
-import { waitFor } from "../helpers";
+import { SHARED_TMP, waitFor } from "../helpers";
 import { mailbox, mailCertificates, type MailboxOptions, type MailCertificates } from "../plugins/mail-servers";
 import { telegramOrigins } from "../plugins/telegram-kit";
 import { FAKE_HARNESS, FIXTURE, fakeHarness, fixtureDatabase, householdFixture } from "./household-fixture";
@@ -416,8 +415,11 @@ export const V0251_LOGIN = { username: "gate@example.com", password: "gate-mail-
 /** The mail each of its mailboxes held and v0.25.1 read (its subject). */
 export const V0251_OLD = { imap: "Old IMAP mail", pop3: "Old POP3 mail" } as const;
 
-/** The lock a gate run holds while it listens on the seed's ports (`portsLock`). */
-export const PORTS_LOCK = join(tmpdir(), "household-gate-mail-ports.lock");
+/**
+ * The lock a gate run holds while it listens on the seed's ports (`portsLock`): in the temp dir every run shares, never
+ * its own tree's, so concurrent runs on one machine wait for each other.
+ */
+export const PORTS_LOCK = join(SHARED_TMP, "household-gate-mail-ports.lock");
 
 /** Whether process `pid` is alive (one of another user's counts: it is not ours to signal). */
 const living = (pid: number) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as { code?: string }).code === "EPERM"; } };

@@ -73,8 +73,13 @@ test("a home's size is du's total: hard links once, links not followed; unreadab
 
 test("a walk that runs out of time is too large to measure; a stopped one is not measured", async () => {
   const home = tempDir();
-  for (let i = 0; i < 200; i++) mkdirSync(join(home, `d${i}`, "e"), { recursive: true });
-  expect(await folderSize(home, { timeoutMs: 1 })).toEqual({ tooLarge: true });
+  // A walk that never ends: the wrapper in front of du (where `nice` goes) never starts it. A real du with a 1 ms
+  // bound raced its timer, and on a fast runner finished first (measured, not too large).
+  const stuck = join(tempDir(), "stuck");
+  writeFileSync(stuck, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+  const started = Date.now();
+  expect(await folderSize(home, { timeoutMs: 50, nice: stuck })).toEqual({ tooLarge: true });
+  expect(Date.now() - started).toBeLessThan(10_000); // given up at its bound, the walk killed: never waited out
   const stop = new AbortController();
   stop.abort();
   expect(await folderSize(home, { signal: stop.signal })).toBeNull();

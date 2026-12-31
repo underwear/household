@@ -4906,6 +4906,14 @@ export class PluginHost {
     };
   }
 
+  /**
+   * The id of the plugin on that describes channel kind `kind`, if any: where a client asks its setup
+   * (`/api/plugins/<id>/setup/*`).
+   */
+  kindOwner(kind: string): string | undefined {
+    return this.described().find(({ described }) => described.messenger?.kinds.some((each) => each.spec.kind === kind))?.id;
+  }
+
   /** The messenger setup of the plugin on that describes channel kind `kind` (`messengerSetup`), if any. */
   setupFor(kind: string): WrappedSetup | undefined {
     for (const entry of this.sorted()) {

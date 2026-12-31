@@ -3805,6 +3805,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         channelKinds: channelRegistry.liveKinds,
         checks: channelRegistry.liveChecks,
         kindRefusal: channelRegistry.refusal,
+        kindOwner: (kind) => plugins.kindOwner(kind),
         kindPlugin: channelRegistry.needs,
         platformPlugin: (platform) => plugins.offOwner("platform", platform),
         resolveChat: memberChats({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),

@@ -27,6 +27,9 @@ opt in:
 `test/helpers.ts`, preloaded for every test, removes `HOUSEHOLD_*` and proxy variables from the environment so the
 machine running the tests cannot leak into them. It keeps the opt-in ones: `HOUSEHOLD_QA_*`,
 `HOUSEHOLD_NATIVE_ADAPTER_SMOKE` and `HOUSEHOLD_PRIVATE_BACKUP`.
+It also gives the run a temp tree of its own (`household-test-*` in the temp dir), with a home and `TMPDIR` inside it:
+what the tests, the code under test and the processes they start put in a temp folder is removed with it when the run
+ends, and a later run sweeps the tree of one that was killed. Use `tempDir()` for a test's folders.
 
 ## The rules check and its baseline
 

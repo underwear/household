@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { renderToStaticMarkup } from "react-dom/server";
-import { BotStep, DoneStep, SetupPage, TelegramBot, TelegramCheck, botChecks, botDraftOf, forSelection, botStart, setupFields, signedInDraft, withChoice, type AskedProblem, type BotCheckApi, type SetupDraft } from "./components/setup";
+import { BotStep, ChannelStep, DoneStep, SetupPage, TelegramBot, TelegramCheck, botChecks, botDraftOf, forSelection, botStart, pluginBotChecks, setupFields, setupPluginOf, signedInDraft, withChoice, type AskedProblem, type BotCheckApi, type SetupDraft } from "./components/setup";
 import { CHANNELS, botChoice, guidePieces } from "../src/core/onboarding";
 import { setupCatalogOf } from "../src/app/agents";
 import { routeOf } from "./router";
-import type { KeyView } from "./api";
+import { api as webApi, type ChannelKindView, type KeyView } from "./api";
 
 const HOST = { cpus: 8, memoryMiB: 16384 };
 /** What /api/me gives: the catalog of the built-in harnesses and sources. */
@@ -13,8 +13,10 @@ const SETUP = setupCatalogOf(withClaudeCode());
 const claude = { name: "claude", provider: "anthropic", kind: "subscription" } as KeyView;
 /** The harnesses as /api/me describes them: their models, each with its efforts. */
 const AGENTS = [...withClaudeCode().values()].map(({ name, label, models, defaultModel, modelOptions }) => ({ name, label, models, defaultModel, modelOptions: models.map((id) => modelOptions?.(id) ?? { id, label: id }) }));
+/** The setup's kinds as /api/me gives them, each with the plugin whose kind it is (a made-up id: the client routes by it, never by name). */
+const KINDS = CHANNELS.map(({ kind, label, description }) => ({ kind, label, description, plugin: `messenger-of-${kind}` }) as ChannelKindView);
 const page = (props: Partial<Parameters<typeof SetupPage>[0]>) =>
-  renderToStaticMarkup(<SetupPage houses={[]} keys={[]} agents={AGENTS} setup={SETUP} host={HOST} refresh={async () => {}} {...props} />);
+  renderToStaticMarkup(<SetupPage houses={[]} keys={[]} agents={AGENTS} setup={SETUP} channelKinds={KINDS} host={HOST} refresh={async () => {}} {...props} />);
 const current = (html: string) => /<li class="setup-step current" aria-current="step">.*?<span class="setup-name">([^<]+)</.exec(html)?.[1];
 const steps = (html: string) => [...html.matchAll(/<li class="setup-step (\w+)"/g)].map((match) => match[1]);
 
@@ -180,7 +182,7 @@ function checkApi(answers: { problem?: typeof PROBLEM | null; fix?: () => Promis
 }
 
 test("a new bot its messenger can't read (a webhook): what it is, the question, Yes and No, and what a no means", () => {
-  const html = renderToStaticMarkup(<TelegramBot option={CHANNELS[0]!} house="home" back={() => {}} onDone={() => {}} initialProblem={{ token: "A", problem: PROBLEM }} />);
+  const html = renderToStaticMarkup(<TelegramBot option={CHANNELS[0]!} house="home" io={checkApi().io} back={() => {}} onDone={() => {}} initialProblem={{ token: "A", problem: PROBLEM }} />);
   expect(html).toContain(PROBLEM.says);
   expect(html).toContain("<b>Remove it? Messages waiting for that webhook are discarded.</b>");
   expect(html).toContain(">Yes</button>");
@@ -221,10 +223,10 @@ test("a no: the wait started without reading the bot, its reason kept to the end
   const checks = botChecks(api.io, "home", "telegram-dm");
   expect(await checks.no({ token: "A", problem: PROBLEM })).toEqual({ listen: LISTEN("A"), unread: PROBLEM.declined });
   expect(api.calls).toEqual(["listen A unread"]);
-  const check = renderToStaticMarkup(<TelegramCheck listen={LISTEN("A")} unread={PROBLEM.declined} back={() => {}} onDone={() => {}} />);
+  const check = renderToStaticMarkup(<TelegramCheck plugin="messenger-x" listen={LISTEN("A")} unread={PROBLEM.declined} back={() => {}} onDone={() => {}} />);
   expect(check).not.toContain("send the bot any message");
   // A group, its webhook kept: what it needs, its id typed; nothing found by itself.
-  const group = renderToStaticMarkup(<TelegramCheck listen={LISTEN("A")} unread={PROBLEM.declined} initial={{ status: "manual", needsGroup: true }} back={() => {}} onDone={() => {}} />);
+  const group = renderToStaticMarkup(<TelegramCheck plugin="messenger-x" listen={LISTEN("A")} unread={PROBLEM.declined} initial={{ status: "manual", needsGroup: true }} back={() => {}} onDone={() => {}} />);
   expect(group).toContain("Add the bot to your group as an admin (Manage topics, Delete messages), and type the group&#x27;s id below.");
   expect(group).not.toContain("finds it by itself");
   const house = { name: "home", pets: [{ name: "assistant", display: "Assistant", state: "running" }] } as never;
@@ -319,5 +321,47 @@ test("the guide before a group's token says what Household finds by itself; the 
   const groups = CHANNELS.find((channel) => channel.kind === "telegram-group")!;
   expect(groups.steps.join(" ")).not.toContain("finds the group by itself");
   expect(groups.found).toBe("Household finds the group by itself and checks it.");
-  expect(renderToStaticMarkup(<TelegramBot option={groups} house="home" back={() => {}} onDone={() => {}} />)).toContain("Household finds the group by itself and checks it.");
+  expect(renderToStaticMarkup(<TelegramBot option={groups} house="home" io={checkApi().io} back={() => {}} onDone={() => {}} />)).toContain("Household finds the group by itself and checks it.");
+});
+
+test("a channel's checks go to the setup of the plugin whose kind it is, as /api/me names it: never a messenger's path written in the client", async () => {
+  expect(setupPluginOf(KINDS, "telegram-group")).toBe("messenger-of-telegram-group");
+  expect(setupPluginOf(KINDS, "slack-private")).toBe("messenger-of-slack-private");
+  expect(setupPluginOf([], "telegram-group")).toBeUndefined();
+  const original = globalThis.fetch;
+  const requests: { url: string; method: string; body?: unknown }[] = [];
+  try {
+    globalThis.fetch = (async (url, options) => {
+      requests.push({ url: String(url), method: options!.method!, ...(options!.body ? { body: JSON.parse(options!.body as string) } : {}) });
+      return Response.json({ problem: null, id: "w1", bot: "@fake_bot" });
+    }) as typeof fetch;
+    const io = pluginBotChecks("rooms");
+    await io.botProblem("home", "room-chat", "T");
+    await io.fixBotProblem("home", "room-chat", "T", "webhook-1");
+    await io.listenBot("home", "room-chat", "T", false);
+    await webApi.botListen("rooms", "w/1");
+    await webApi.listenAgain("rooms", "w1");
+    await webApi.checkGroup("rooms", "w1");
+    await webApi.memberChat("rooms", "home", "room-dm", { token: "T" }, "M1");
+    expect(requests).toEqual([
+      { url: "/api/plugins/rooms/setup/bot-problem", method: "POST", body: { house: "home", kind: "room-chat", token: "T" } },
+      { url: "/api/plugins/rooms/setup/fix-bot-problem", method: "POST", body: { house: "home", kind: "room-chat", token: "T", problem: "webhook-1" } },
+      { url: "/api/plugins/rooms/setup/watch", method: "POST", body: { house: "home", kind: "room-chat", token: "T", watch: false } },
+      { url: "/api/plugins/rooms/setup/watch/w%2F1", method: "GET" },
+      { url: "/api/plugins/rooms/setup/watch/w1/again", method: "POST" },
+      { url: "/api/plugins/rooms/setup/watch/w1/check", method: "POST" },
+      { url: "/api/plugins/rooms/setup/resolve-chat", method: "POST", body: { house: "home", kind: "room-dm", fields: { token: "T" }, member: "M1" } },
+    ]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a messenger whose plugin is not on (its kind not in /api/me) is said unavailable at its setup, nothing asked of a plugin", () => {
+  const off = renderToStaticMarkup(<ChannelStep sub={1} go={() => {}} house="home" kinds={[]} onDone={() => {}} onSkip={() => {}} />);
+  expect(off).toContain("This messenger is not available now: its plugin is off or not working.");
+  expect(off).not.toContain("Bot token");
+  const on = renderToStaticMarkup(<ChannelStep sub={1} go={() => {}} house="home" kinds={KINDS} onDone={() => {}} onSkip={() => {}} />);
+  expect(on).toContain("Bot token");
+  expect(on).not.toContain("not available now");
 });
