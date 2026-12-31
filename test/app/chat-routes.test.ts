@@ -69,13 +69,22 @@ async function setup() {
   return { chat, records, dm, web, delivered, lines, call, page, write, incarnation, ended, reload, stateKey };
 }
 
+/** A scout run whose thread opened in the web chat while it ran (its card or a message is there), then ended. */
+async function openedRun(f: Awaited<ReturnType<typeof setup>>, name: string, pets: House["pets"] = [{ name: "sibling", title: "Sibling" }, { name: "chair" }]) {
+  await f.reload(work([...pets, { name, scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } }]));
+  await f.chat.reply("work", name, "its card", undefined, undefined, "regular", `pet:${name}@c2`);
+  await f.reload(work(pets));
+}
+
 test("the workspace's agents and one agent's channels: every bot and helper in the web chat, ended scout runs readable", async () => {
   const f = await setup();
   await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }]));
   f.records.incarnations.ensure("work", "sibling", "bot");
+  await openedRun(f, "scout-old", [{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }]);
   f.ended.push({ name: "scout-old", title: "Researcher #2", emoji: "🔭", parent: "sibling" });
-  // QA m11: one that never started (its start failed, or it was stopped first) has no thread: never listed.
-  f.ended.push({ name: "scout-never", title: "Scout #3", emoji: "🧭", parent: "sibling", notStarted: true });
+  // QA m11 (GPT 7): one whose thread never opened here (Run refused, its image or VM never made, whatever its start
+  // time says) has nothing to read: never listed.
+  f.ended.push({ name: "scout-never", title: "Scout #3", emoji: "🧭", parent: "sibling" });
   const agents = (await f.call("GET", "/chat")).body as ChatAgentsView;
   expect(agents.agents).toEqual([
     { name: "sibling", title: "Sibling", emoji: "🤖", role: "bot", incarnation: f.records.incarnations.current("work", "sibling")!.id },
@@ -293,6 +302,7 @@ test("an ended scout run is read-only even while still placed; titles are masked
   const f = await setup();
   const scout = { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist" as const, allow: [] } };
   await f.reload(work([{ name: "sibling", title: `Sibling ${SECRET}` }, { name: "chair" }, { name: "scout-1", title: "Researcher", scout }]));
+  await f.chat.reply("work", "scout-1", "its card", undefined, undefined, "regular", "pet:scout-1@c2"); // its thread opened
   f.ended.push({ name: "scout-1", title: `Researcher ${SECRET}`, emoji: "🔭", parent: "sibling" });
   const agents = (await f.call("GET", "/chat")).body as ChatAgentsView;
   expect(agents.agents.map((agent) => [agent.name, agent.title, agent.ended ?? false])).toEqual([
@@ -392,10 +402,24 @@ test("a plan too long to show in full is never put in the chat (D-50): it is ans
   await f.chat.stop();
 });
 
-test("QA m11: the ended runs the chat lists: by title and number under their bot; one that never started marked, so it is left out", () => {
-  const run = (over: Partial<Parameters<typeof endedRunsOf>[0][number]>) => ({ id: "scout-1", status: "done", scout: "scout", number: 2, parent: "sibling", startedAt: 1, definition: { title: "Scout", emoji: "🧭" }, ...over }) as Parameters<typeof endedRunsOf>[0][number];
-  expect(endedRunsOf([run({}), run({ id: "scout-2", status: "failed", startedAt: undefined, number: 3 }), run({ id: "scout-3", status: "running" })])).toEqual([
+test("QA m11: the ended runs the chat names: by title and number under their bot, ended ones only", () => {
+  const run = (over: Partial<Parameters<typeof endedRunsOf>[0][number]>) => ({ id: "scout-1", status: "done", scout: "scout", number: 2, parent: "sibling", definition: { title: "Scout", emoji: "🧭" }, ...over }) as Parameters<typeof endedRunsOf>[0][number];
+  expect(endedRunsOf([run({}), run({ id: "scout-2", status: "failed", number: 3 }), run({ id: "scout-3", status: "running" })])).toEqual([
     { name: "scout-1", title: "Scout #2", emoji: "🧭", parent: "sibling" },
-    { name: "scout-2", title: "Scout #3", emoji: "🧭", parent: "sibling", notStarted: true },
+    { name: "scout-2", title: "Scout #3", emoji: "🧭", parent: "sibling" },
   ]);
+});
+
+test("QA m11 (GPT 7): a run whose thread opened stays listed and readable after a later failure; one that failed before it opened is not listed", async () => {
+  const f = await setup();
+  // Its VM failed after its thread opened (its card is there): readable.
+  await openedRun(f, "scout-late");
+  f.ended.push({ name: "scout-late", title: "Scout #4", emoji: "🧭", parent: "sibling" });
+  // Its launch failed before its thread opened (a start time recorded, no thread): nothing to read.
+  f.ended.push({ name: "scout-early", title: "Scout #5", emoji: "🧭", parent: "sibling" });
+  const agents = ((await f.call("GET", "/chat")).body as ChatAgentsView).agents.map((agent) => agent.name);
+  expect(agents).toContain("scout-late");
+  expect(agents).not.toContain("scout-early");
+  expect((await f.page("scout-late")).entries.map((entry) => entry.body)).toEqual([{ markup: "markdown", text: "its card" }]);
+  await f.chat.stop();
 });

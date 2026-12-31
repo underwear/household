@@ -33,15 +33,12 @@ export const MAX_PAGE = 200;
 const MAX_TEXT = 32768;
 
 /** A scout run that has ended: its web chat stays readable, never writable. */
-export interface EndedRun { name: string; title: string; emoji: string; parent: string; /** It ended before it ever ran (its start failed, or it was stopped first): no thread, never listed. */ notStarted?: true }
+export interface EndedRun { name: string; title: string; emoji: string; parent: string }
 
-/**
- * A workspace's scout runs as the web chat lists them once ended: each by its title and number, under the bot that
- * called it; one that never started (no `startedAt`: its start failed, or it was stopped first) marked so.
- */
-export function endedRunsOf(runs: readonly Pick<ScoutRun, "id" | "status" | "scout" | "number" | "parent" | "startedAt" | "definition">[]): EndedRun[] {
+/** A workspace's scout runs that ended, as the web chat names them: each by its title and number, under the bot that called it. */
+export function endedRunsOf(runs: readonly Pick<ScoutRun, "id" | "status" | "scout" | "number" | "parent" | "definition">[]): EndedRun[] {
   return runs.filter((run) => ["done", "failed", "cancelled"].includes(run.status))
-    .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent, ...(run.startedAt === undefined ? { notStarted: true as const } : {}) }));
+    .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent }));
 }
 
 export interface ChatRoutesDeps {
@@ -201,8 +198,15 @@ export function chatRoutes(deps: ChatRoutesDeps) {
       const role = roleOf(pet), { parent } = profileOf(pet);
       return { name: pet.name, title: text(petTitle(pet)), emoji: text(pet.emoji ?? DEFAULT_PET_EMOJI), role, ...(parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
     });
-    // A run that never started has no thread to read: left out of the list (its Scouts entry says what became of it).
-    const ended = endedRuns.filter((run) => !run.notStarted).map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
+    // Listed only when its thread opened here: it has history in the web chat (its card is the first of it). A run that
+    // ended before its thread opened (Run refused, its image or VM never made) has nothing to read; one whose thread
+    // opened before a later failure stays readable.
+    const web = deps.chat.builtinChannel(house);
+    const opened = (name: string) => {
+      const floor = deps.records.incarnations.historyFloor(house, name);
+      return !!web && floor !== undefined && deps.records.botRecords(house, name, web.id, { floor, limit: 1 }).records.length > 0;
+    };
+    const ended = endedRuns.filter((run) => opened(run.name)).map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
     return { agents: [...agents, ...ended] };
   }
 
