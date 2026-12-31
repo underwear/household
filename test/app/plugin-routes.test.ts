@@ -35,10 +35,10 @@ function source(): string {
 }
 
 /** The routes over a fresh Household, or (`given`) over one's state and config again, as a restart does. */
-function setup(given?: { stateDir: string; configFile: string; store: SqliteStore }) {
+function setup(given?: { stateDir?: string; configFile?: string; store?: SqliteStore; apply?: () => Promise<unknown> }) {
   const stateDir = given?.stateDir ?? tempDir();
   const configFile = given?.configFile ?? join(tempDir(), "household.yaml");
-  if (!given) writeFileSync(configFile, "# my household\nplugins:\n  other: {x: 1} # someone else's\n");
+  if (!given?.configFile) writeFileSync(configFile, "# my household\nplugins:\n  other: {x: 1} # someone else's\n");
   const config = new ConfigStore(configFile, knownChannelKinds, []);
   const store = given?.store ?? new SqliteStore(":memory:");
   const marker = new StartMarker(markerPath(stateDir));
@@ -49,7 +49,7 @@ function setup(given?: { stateDir: string; configFile: string; store: SqliteStor
   host.discover();
   const installs = new PluginInstalls({ stateDir, host, records: store.plugins, guarded: async () => [] });
   const log: string[] = [];
-  const routes = pluginRoutes({ host, installs, config, apply: async () => host.reconcile((await config.load()).plugins), log: (line) => log.push(line) });
+  const routes = pluginRoutes({ host, installs, config, apply: async () => { await given?.apply?.(); await host.reconcile((await config.load()).plugins); }, log: (line) => log.push(line) });
   const call = async <T>(method: string, path: string, body?: unknown, surface: "admin" | "cli" = "cli") => {
     const response = (await routes(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }), surface))!;
     return { status: response.status, body: await response.json() as T };
@@ -81,7 +81,15 @@ test("adding is the CLI's only; enable, settings and disable go through househol
   expect((await call("POST", "/api/plugins/notes/enable")).status).toBe(404);
 });
 
-test("adding says what it did: off, or its approved code back while it is turned on, started by a reload and said as it is; the log the same", async () => {
+/** A source of "notes" with `code` as its daemon. */
+function sourceWith(code: string): string {
+  const root = source();
+  writeFileSync(join(root, "daemon.ts"), code);
+  return root;
+}
+
+/** "notes" added, turned on, then Household started again without its copy: failed, code missing, still turned on. */
+async function restored(more: { apply?: () => Promise<unknown> } = {}) {
   const first = setup();
   const folder = source();
   const shown = await first.call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder });
@@ -89,17 +97,52 @@ test("adding says what it did: off, or its approved code back while it is turned
   expect(first.log).toEqual([`plugin notes 1.0.0 added (${shown.body.preview.digest}), off`]);
   expect((await first.call<PluginToggleView>("POST", "/api/plugins/notes/enable")).body).toMatchObject({ plugin: { state: "active" } });
   await first.host.reconcile({});
-  // Started again without its copy (a restore brings no plugin code): failed, code missing, still turned on.
   rmSync(join(pluginsDir(first.stateDir), "notes"), { recursive: true });
-  const again = setup({ stateDir: first.stateDir, configFile: first.configFile, store: first.store });
+  const again = setup({ stateDir: first.stateDir, configFile: first.configFile, store: first.store, ...more });
   await again.host.prepare((await again.config.load()).plugins);
-  expect(again.host.list()[0]).toMatchObject({ state: "failed", enabled: true });
-  const back = await again.call<{ preview: { nonce: string; digest: string; restores?: true } }>("POST", "/api/plugins", { folder });
+  expect(again.host.list()[0]).toMatchObject({ state: "failed", enabled: true, reason: "code missing: run `house plugin add`" });
+  return { ...again, folder, digest: shown.body.preview.digest };
+}
+
+test("adding says what it did: off, or its approved code back, acknowledged by the client, which starts at the next reload (nothing reloaded by the add); the log the same", async () => {
+  const again = await restored();
+  const back = await again.call<{ preview: { nonce: string; digest: string; restores?: true } }>("POST", "/api/plugins", { folder: again.folder });
   expect(back.body.preview.restores).toBe(true);
-  const added = await again.call("POST", "/api/plugins", { nonce: back.body.preview.nonce, confirm: back.body.preview.digest });
-  expect(added.body).toMatchObject({ installed: { id: "notes", version: "1.0.0", digest: shown.body.preview.digest, restored: true }, plugin: { state: "active", enabled: true } });
-  expect(again.log).toEqual([`plugin notes 1.0.0 added (${shown.body.preview.digest}): its approved code back, turned on: on`]);
-  expect(again.host.isOn("notes")).toBe(true);
+  // An older house command sends no acknowledgement: refused, nothing installed, nothing logged.
+  const old = await again.call<{ error: string }>("POST", "/api/plugins", { nonce: back.body.preview.nonce, confirm: back.body.preview.digest });
+  expect([old.status, old.body.error]).toEqual([400, expect.stringContaining("update the house command to this Household's version")]);
+  expect(again.log).toEqual([]);
+  const shown = await again.call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder: again.folder });
+  const added = await again.call("POST", "/api/plugins", { nonce: shown.body.preview.nonce, confirm: shown.body.preview.digest, restore: true });
+  expect(added.body).toMatchObject({ installed: { id: "notes", version: "1.0.0", digest: again.digest, restored: true }, plugin: { state: "disabled", enabled: true } });
+  expect(again.log).toEqual([`plugin notes 1.0.0 added (${again.digest}): its approved code back; turned on, it starts at the next reload`]);
+  expect(again.host.isOn("notes")).toBe(false);
+  // The owner's enable starts it now.
+  expect((await again.call<PluginToggleView>("POST", "/api/plugins/notes/enable")).body).toMatchObject({ plugin: { state: "active" } });
+});
+
+test("an enable under way (its reload held in the queue) keeps an add out: at its preview and at its confirmation; an enable saved between the two, too", async () => {
+  let release: () => void = () => {};
+  let holding = false;
+  const held = await restored({ apply: () => (holding ? new Promise<void>((resolve) => { release = resolve; }) : Promise.resolve()) });
+  // `house plugin enable notes` tries the missing copy again: its retry done, its write saved, its reload held.
+  holding = true;
+  const enabling = held.call<PluginToggleView>("POST", "/api/plugins/notes/enable");
+  await Bun.sleep(50);
+  const other = sourceWith("export const activate = () => undefined; // v2\n");
+  const refused = await held.call<{ error: string }>("POST", "/api/plugins", { folder: other });
+  expect([refused.status, refused.body.error]).toEqual([400, "plugin notes is being turned on or off right now: once `house plugin ls` shows it settled, add it again"]);
+  holding = false;
+  release();
+  await enabling;
+  // Off now; v2 previewed; an enable saved before the confirmation: refused there, as household.yaml says.
+  await held.call("POST", "/api/plugins/notes/disable");
+  const shown = await held.call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder: other });
+  expect(shown.status).toBe(200);
+  await held.config.setPlugin("notes", { enabled: true });
+  const late = await held.call<{ error: string }>("POST", "/api/plugins", { nonce: shown.body.preview.nonce, confirm: shown.body.preview.digest });
+  expect([late.status, late.body.error]).toEqual([400, expect.stringContaining("but still turned on: turn it off first (`house plugin disable notes`), then add it again")]);
+  expect(held.log.filter((line) => line.includes("added"))).toEqual([]);
 });
 
 test("enable on a plugin the breaker keeps off clears its mark and tries it again, and says so", async () => {
@@ -149,7 +192,7 @@ test("an error answered to the owner names no path", async () => {
   const routes = pluginRoutes({
     host: { list: () => [], retry: () => false, label: (id) => id, knows: () => true, unknownLocal: () => undefined, manifestOf: () => undefined, pending: () => [], pendingDecided: () => {}, isOn: () => false },
     installs: { preview: async () => { throw new HouseholdError("could not read /Users/someone/secret/plugins/notes/daemon.ts"); }, confirm: () => { throw new Error("no"); }, remove: () => {} },
-    config: { setPlugin: async () => { throw new Error("no"); }, load: async () => { throw new Error("no"); } } as never,
+    config: { setPlugin: async () => { throw new Error("no"); }, load: async () => ({ houses: [] }) } as never,
     apply: async () => undefined, log: () => {},
   });
   const response = (await routes(new Request("http://household/api/plugins", { method: "POST", body: JSON.stringify({ folder: "/x" }) }), "cli"))!;

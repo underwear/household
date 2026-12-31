@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, write
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { dirname, join } from "node:path";
 import { PluginHost, PortBook, pluginsDir } from "../../src/app/plugin-host";
-import { PluginInstalls, OVERRIDE_WARNING, type PluginPreview } from "../../src/app/plugin-installs";
+import { PluginInstalls, OVERRIDE_WARNING, type InstallContext, type PluginPreview } from "../../src/app/plugin-installs";
 import { runPlugins } from "../../src/cli/plugins";
 import type { Paths } from "../../src/infra/paths";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -31,8 +31,12 @@ function source(id = "notes", files: Record<string, string> = {}, household: Rec
   return root;
 }
 
-/** A host and its installs over `stateDir` and `store` (fresh unless given: a restart passes them on). */
-function setup(bundled: BundledPlugin[] = [], given: { stateDir?: string; store?: SqliteStore; household?: Household } = {}) {
+/**
+ * A host and its installs over `stateDir` and `store` (fresh unless given: a restart passes them on), and household.yaml's
+ * plugins sections as written (`given.sections`): `write` changes them as a hand edit does (not applied), `turn` writes
+ * and reconciles them (an enable, a disable, a reload), `ctx` is what the add's route reads of them.
+ */
+function setup(bundled: BundledPlugin[] = [], given: { stateDir?: string; store?: SqliteStore; sections?: Record<string, unknown>; houses?: Household["houses"] } = {}) {
   const stateDir = given.stateDir ?? tempDir();
   const store = given.store ?? new SqliteStore(":memory:");
   const volume = tempDir();
@@ -42,8 +46,12 @@ function setup(bundled: BundledPlugin[] = [], given: { stateDir?: string; store?
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
   });
   host.discover();
-  const installs = new PluginInstalls({ stateDir, host, records: store.plugins, guarded: async () => [{ path: volume, refusal: "a bot can write this folder: copy the plugin somewhere only you can write" }, { path: stateDir, refusal: "that folder is Household's own" }], ...(given.household ? { household: () => given.household } : {}) });
-  return { stateDir, store, host, installs, volume };
+  const installs = new PluginInstalls({ stateDir, host, records: store.plugins, guarded: async () => [{ path: volume, refusal: "a bot can write this folder: copy the plugin somewhere only you can write" }, { path: stateDir, refusal: "that folder is Household's own" }] });
+  let sections: Record<string, unknown> = given.sections ?? {};
+  const ctx = (busy?: (id: string) => boolean): InstallContext => ({ written: { plugins: sections, houses: given.houses ?? [] }, ...(busy ? { busy } : {}) });
+  const write = (next: Record<string, unknown>) => { sections = next; };
+  const turn = async (next: Record<string, unknown>) => { sections = next; await host.reconcile(next); };
+  return { stateDir, store, host, installs, volume, ctx, write, turn };
 }
 
 test("preview shows the copy; confirming by its digest installs that copy, off, even if the source changed meanwhile", async () => {
@@ -156,17 +164,24 @@ test("the source is resolved once: a link to a folder a bot can write is refused
 });
 
 test("remove: refused while it is turned on, said as it is: on, or failed but still turned on; off, its code goes", async () => {
-  const { installs, host } = setup();
+  const { installs, host, ctx, turn, write } = setup();
   for (const [id, code] of [["notes", "export const activate = () => undefined;\n"], ["broken", "export const activate = () => { throw new Error('no'); };\n"]] as const) {
     const preview = await installs.preview(source(id, { "daemon.ts": code }));
     installs.confirm(preview.nonce, preview.digest);
   }
-  await host.reconcile({ notes: { enabled: true }, broken: { enabled: true } });
+  await turn({ notes: { enabled: true }, broken: { enabled: true } });
   expect(host.list().find((each) => each.id === "broken")!.state).toBe("failed");
-  expect(() => installs.remove("notes")).toThrow("plugin Notes is on: turn it off first (`house plugin disable notes`), then remove it");
-  expect(() => installs.remove("broken")).toThrow("plugin Notes is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable broken`), then remove it");
-  await host.reconcile({});
-  installs.remove("broken");
+  expect(() => installs.remove("notes", ctx())).toThrow("plugin Notes is on: turn it off first (`house plugin disable notes`), then remove it");
+  expect(() => installs.remove("broken", ctx())).toThrow("plugin Notes is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable broken`), then remove it");
+  // Written off, not applied yet; an off under way; a section that can't be read: each refused (P8.0d).
+  write({ broken: { enabled: false } });
+  expect(() => installs.remove("broken", ctx())).toThrow("plugin Notes is turned off in household.yaml, but that isn't applied yet: once `house plugin ls` shows it off, remove it");
+  await turn({});
+  expect(() => installs.remove("broken", ctx((id) => id === "broken"))).toThrow("plugin Notes is being turned on or off right now");
+  write({ broken: { enabled: "yes" } });
+  expect(() => installs.remove("broken", ctx())).toThrow("plugin Notes: its enabled in household.yaml must be true or false, so whether it is turned on can't be told");
+  write({});
+  installs.remove("broken", ctx());
   expect(host.list().some((each) => each.id === "broken")).toBe(false);
 });
 
@@ -208,104 +223,178 @@ test("`house plugin add` of a replacement prints its new hosts next to its new g
   expect(said).toContain("  new hosts: evil.example.com");
 });
 
+
 /*
- * Replacing a plugin turned on (P8.0d): refused while it is turned on, running or failed, as `remove` is; the one
- * exception puts back the code the owner approved where its copy is missing, turned on as it was.
+ * Replacing a plugin turned on (P8.0d): refused while it is turned on (household.yaml as written, the host as last
+ * reconciled, or an enable, a retry or a disable under way), as `remove` is; the one exception puts back the code the
+ * owner approved where the host failed it for its missing copy, and it starts at the next reload.
  */
 
 const V2 = { "daemon.ts": "export const activate = () => undefined; // v2\n" };
+const BROKEN = { "daemon.ts": "export const activate = () => { throw new Error('no'); };\n" };
 
 test("replacing: refused while it is turned on and failed, with the same code or new; allowed once it is off, and it is off then", async () => {
-  const { installs, host } = setup();
-  const broken = source("notes", { "daemon.ts": "export const activate = () => { throw new Error('no'); };\n" });
-  const first = await installs.preview(broken);
-  installs.confirm(first.nonce, first.digest);
-  await host.reconcile({ notes: { enabled: true } });
+  const { installs, host, ctx, turn } = setup();
+  const broken = source("notes", BROKEN);
+  const first = await installs.preview(broken, false, ctx());
+  installs.confirm(first.nonce, first.digest, ctx());
+  await turn({ notes: { enabled: true } });
   expect(host.list()[0]).toMatchObject({ state: "failed", enabled: true });
   const refusal = "plugin Notes is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable notes`), then add it again";
   // Its copy is there (it failed for another reason): neither new code nor the same code goes in while it is turned on.
-  await expect(installs.preview(source("notes", V2))).rejects.toThrow(refusal);
-  await expect(installs.preview(broken)).rejects.toThrow(refusal);
-  await host.reconcile({ notes: { enabled: false } });
-  const second = await installs.preview(source("notes", V2));
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow(refusal);
+  await expect(installs.preview(broken, false, ctx())).rejects.toThrow(refusal);
+  // Tried again (`house plugin enable`'s retry): still turned on, never read as off.
+  host.retry("notes");
+  expect(host.isTurnedOn("notes")).toBe(true);
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow("plugin Notes is turned on, though not running now: turn it off first");
+  await turn({ notes: { enabled: false } });
+  const second = await installs.preview(source("notes", V2), false, ctx());
   expect(second.restores).toBeUndefined();
-  expect(installs.confirm(second.nonce, second.digest).restored).toBe(false);
+  expect(installs.confirm(second.nonce, second.digest, ctx()).restored).toBe(false);
   expect(host.list()[0]).toMatchObject({ state: "disabled", enabled: false });
 });
 
-test("replacing: turned on in household.yaml but not started yet is refused too, said as on", async () => {
-  const { installs, host, stateDir } = setup();
-  const first = await installs.preview(source());
-  installs.confirm(first.nonce, first.digest);
-  // Wanted on as last reconciled, but not running: its previous run's window keeps it waiting (as a reload left it).
-  const entry = (host as unknown as { entries: Map<string, { wanted: boolean }> }).entries.get("notes")!;
-  entry.wanted = true;
-  expect(host.isOn("notes")).toBe(false);
-  await expect(installs.preview(source("notes", V2))).rejects.toThrow("plugin Notes is on: turn it off first (`house plugin disable notes`), then add it again");
-  // Its copy gone meanwhile, but it has not failed for it: no exception, even for the same code.
-  rmSync(join(pluginsDir(stateDir), "notes"), { recursive: true });
-  await expect(installs.preview(source())).rejects.toThrow("plugin Notes is on: turn it off first");
+test("turned on as written, whatever the host last applied: a hand edit not reloaded, an enable saved between the preview and the confirmation, one under way, a section that can't be read; and an off not applied yet", async () => {
+  const { installs, host, ctx, write, turn } = setup();
+  const first = await installs.preview(source(), false, ctx());
+  installs.confirm(first.nonce, first.digest, ctx());
+  // Turned on by a hand edit (or an enable whose reload waits in the queue): the host hasn't applied it.
+  write({ notes: { enabled: true } });
+  expect(host.isTurnedOn("notes")).toBe(false);
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow("plugin Notes is turned on, though not running now: turn it off first (`house plugin disable notes`), then add it again");
+  // Saved between the preview and the confirmation: the confirmation reads the file again, and refuses.
+  write({ notes: { enabled: false } });
+  const shown = await installs.preview(source("notes", V2), false, ctx());
+  write({ notes: { enabled: true } });
+  expect(() => installs.confirm(shown.nonce, shown.digest, ctx())).toThrow("plugin Notes is turned on, though not running now");
+  // An enable, a retry or a disable under way (the route's), at the preview or at the confirmation.
+  write({});
+  const again = await installs.preview(source("notes", V2), false, ctx());
+  expect(() => installs.confirm(again.nonce, again.digest, ctx((id) => id === "notes"))).toThrow("plugin Notes is being turned on or off right now: once `house plugin ls` shows it settled, add it again");
+  await expect(installs.preview(source("notes", V2), false, ctx((id) => id === "notes"))).rejects.toThrow("is being turned on or off right now");
+  // A section that can't be read: whether it is turned on can't be told.
+  write({ notes: { enabled: "yes" } });
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow("plugin Notes: its enabled in household.yaml must be true or false, so whether it is turned on can't be told: turn it off (`house plugin disable notes`, which writes it), then add it again");
+  write({ notes: "on" });
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow("its section in household.yaml must be a map");
+  // On, then written off by hand and not applied: its off (which cancels what waits on it) hasn't run.
+  await turn({ notes: { enabled: true } });
+  write({ notes: { enabled: false } });
+  expect(host.isOn("notes")).toBe(true);
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow("plugin Notes is on: turn it off, then add it again");
+  await turn({ notes: { enabled: false } });
+  expect((await installs.preview(source("notes", V2), false, ctx())).restores).toBeUndefined();
+});
+
+test("a broken section is a failure, never an off: the plugin can't be replaced until its off is written and applied", async () => {
+  const { installs, host, ctx, write, turn } = setup();
+  const first = await installs.preview(source(), false, ctx());
+  installs.confirm(first.nonce, first.digest, ctx());
+  await turn({ notes: { enabled: true } });
+  await turn({ notes: { enabled: "yes" } });
+  expect(host.list()[0]).toMatchObject({ state: "failed", enabled: false });
+  expect([host.isWanted("notes"), host.isTurnedOn("notes")]).toEqual([false, true]);
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow("so whether it is turned on can't be told");
+  // Fixed to off by hand, not applied yet: still failed for its section as last reconciled.
+  write({ notes: { enabled: false } });
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow("plugin Notes is turned off in household.yaml, but that isn't applied yet");
+  await turn({ notes: { enabled: false } });
+  expect(host.isTurnedOn("notes")).toBe(false);
+  expect((await installs.preview(source("notes", V2), false, ctx())).restores).toBeUndefined();
 });
 
 /** "notes" added and on, then Household started again without its copy (a restore brings no plugin code). */
-async function restoredWithoutCode() {
+async function restoredWithoutCode(more: Record<string, string> = {}) {
   const first = setup();
-  const folder = source();
-  const added = await first.installs.preview(folder);
-  first.installs.confirm(added.nonce, added.digest);
-  await first.host.reconcile({ notes: { enabled: true } });
-  expect(first.host.isOn("notes")).toBe(true);
+  const folder = source("notes", more);
+  const added = await first.installs.preview(folder, false, first.ctx());
+  first.installs.confirm(added.nonce, added.digest, first.ctx());
+  await first.turn({ notes: { enabled: true } });
   await first.host.reconcile({});
   rmSync(join(pluginsDir(first.stateDir), "notes"), { recursive: true });
-  const again = setup([], { stateDir: first.stateDir, store: first.store });
+  const again = setup([], { stateDir: first.stateDir, store: first.store, sections: { notes: { enabled: true } } });
   await again.host.prepare({ notes: { enabled: true } });
   expect(again.host.list()[0]).toMatchObject({ state: "failed", enabled: true, reason: "code missing: run `house plugin add`" });
+  expect(again.host.codeMissing("notes")).toBe(true);
   return { ...again, folder, digest: added.digest };
 }
 
-test("the same approved code, put back where its copy is missing while it is turned on: shown so, installed, and it starts as turned on", async () => {
-  const { installs, host, folder, digest, store } = await restoredWithoutCode();
-  const preview = await installs.preview(folder);
-  expect(preview).toMatchObject({ digest, restores: true, replaces: { digest, version: "1.0.0" } });
-  const { record, restored } = installs.confirm(preview.nonce, preview.digest);
+test("the same approved code, put back where the host failed it for its missing copy: shown so, installed once acknowledged, and it starts at the next reload, not before", async () => {
+  const { installs, host, folder, digest, store, ctx } = await restoredWithoutCode();
+  const preview = await installs.preview(folder, false, ctx());
+  expect(preview).toMatchObject({ digest, restores: true, replaces: { digest, version: "1.0.0", newEnvNames: [] } });
+  // An older house command, which doesn't say it starts (it would print "added, off"): refused, nothing installed.
+  expect(() => installs.confirm(preview.nonce, preview.digest, ctx())).toThrow("plugin notes: this puts back its code while it is turned on, so it starts at the next reload, which this house command can't tell you: update the house command to this Household's version, then add it again");
+  expect(existsSync(join(pluginsDir((installs as unknown as { deps: { stateDir: string } }).deps.stateDir), "notes"))).toBe(false);
+  const shown = await installs.preview(folder, false, ctx());
+  const { record, restored } = installs.confirm(shown.nonce, shown.digest, ctx(), true);
   expect([restored, record.digest, store.plugins.get("notes")?.digest]).toEqual([true, digest, digest]);
-  // Known again, still turned on: the next reload (the route asks for one at once) starts it.
+  // Known again, still turned on, not started by the add: the next reload starts it.
   expect(host.list()[0]).toMatchObject({ state: "disabled", enabled: true });
+  expect(host.isOn("notes")).toBe(false);
   await host.reconcile({ notes: { enabled: true } });
   expect(host.isOn("notes")).toBe(true);
 });
 
-test("the exception's limits: new code, or a preview whose plugin changed before the confirmation (turned off, added again, its --override), is refused", async () => {
-  const { installs, host, folder, digest, store, stateDir } = await restoredWithoutCode();
+test("the exception's limits: new code; a failure other than the missing copy (its activate threw, then its folder went); a preview whose plugin changed before the confirmation (turned off, added again, its --override, its settings, an enable under way)", async () => {
+  const { installs, host, folder, digest, store, stateDir, ctx, write, turn } = await restoredWithoutCode();
   // New code while it is turned on: refused, saying what can be put back (named by its id: its code can't be read).
-  await expect(installs.preview(source("notes", V2))).rejects.toThrow(`plugin notes is failed (\`house plugin ls\` says why) but still turned on: turn it off first (\`house plugin disable notes\`), then add it again (while it is turned on, only the code you approved, digest ${digest}, can be put back)`);
-  // Turned off between the preview and the confirmation: what confirming does changed (it would install it off).
-  const shown = await installs.preview(folder);
+  await expect(installs.preview(source("notes", V2), false, ctx())).rejects.toThrow(`plugin notes is failed (\`house plugin ls\` says why) but still turned on: turn it off first (\`house plugin disable notes\`), then add it again (while it is turned on, only the code you approved, digest ${digest}, can be put back)`);
+  // Turned off between the preview and the confirmation (applied): what confirming does changed (it would install it off).
+  const shown = await installs.preview(folder, false, ctx());
   expect(shown.restores).toBe(true);
-  await host.reconcile({ notes: { enabled: false } });
-  expect(() => installs.confirm(shown.nonce, shown.digest)).toThrow("plugin notes changed since you were shown it (added, removed, or turned on or off): run `house plugin add` again");
+  await turn({ notes: { enabled: false } });
+  expect(() => installs.confirm(shown.nonce, shown.digest, ctx(), true)).toThrow("plugin notes changed since you were shown it (added, removed, turned on or off, or its settings): run `house plugin add` again");
   expect(existsSync(join(pluginsDir(stateDir), "notes"))).toBe(false);
+  // Turned on again: still failed for its missing copy (a reconcile of a failed one changes nothing).
+  await turn({ notes: { enabled: true } });
+  expect(host.codeMissing("notes")).toBe(true);
   // Its record changed between the preview and the confirmation: another approval (added again meanwhile).
-  await host.reconcile({ notes: { enabled: true } });
   const record = store.plugins.get("notes")!;
-  const again = await installs.preview(folder);
+  const again = await installs.preview(folder, false, ctx());
   store.plugins.put({ ...record, addedAt: record.addedAt + 1 });
-  expect(() => installs.confirm(again.nonce, again.digest)).toThrow("changed since you were shown it");
+  expect(() => installs.confirm(again.nonce, again.digest, ctx(), true)).toThrow("changed since you were shown it");
+  // Its settings written meanwhile: what it takes over changed.
+  const settled = await installs.preview(folder, false, ctx());
+  write({ notes: { enabled: true, settings: { level: 4 } } });
+  expect(() => installs.confirm(settled.nonce, settled.digest, ctx(), true)).toThrow("changed since you were shown it");
+  write({ notes: { enabled: true } });
+  // An enable or a retry under way at the confirmation.
+  const busy = await installs.preview(folder, false, ctx());
+  expect(() => installs.confirm(busy.nonce, busy.digest, ctx((id) => id === "notes"), true)).toThrow("is being turned on or off right now");
   // Its --override not the record's at the confirmation: refused, as turned on.
-  const third = await installs.preview(folder);
+  const third = await installs.preview(folder, false, ctx());
   store.plugins.put({ ...store.plugins.get("notes")!, override: true });
-  expect(() => installs.confirm(third.nonce, third.digest)).toThrow("is failed (`house plugin ls` says why) but still turned on");
+  expect(() => installs.confirm(third.nonce, third.digest, ctx(), true)).toThrow("is failed (`house plugin ls` says why) but still turned on");
   expect(existsSync(join(pluginsDir(stateDir), "notes"))).toBe(false);
+  store.plugins.put({ ...store.plugins.get("notes")!, override: false });
+  // A copy put in its place by hand since (the host still says code missing): no put-back over it.
+  cpSync(folder, join(pluginsDir(stateDir), "notes"), { recursive: true });
+  expect(host.codeMissing("notes")).toBe(true);
+  await expect(installs.preview(folder, false, ctx())).rejects.toThrow("plugin notes is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable notes`), then add it again");
+});
+
+test("a failure other than the missing copy never qualifies: its activate threw, then its folder was deleted without a start", async () => {
+  const { installs, host, ctx, turn, stateDir } = setup();
+  const folder = source("notes", BROKEN);
+  const first = await installs.preview(folder, false, ctx());
+  installs.confirm(first.nonce, first.digest, ctx());
+  await turn({ notes: { enabled: true } });
+  expect(host.list()[0]).toMatchObject({ state: "failed", enabled: true });
+  rmSync(join(pluginsDir(stateDir), "notes"), { recursive: true });
+  expect(host.codeMissing("notes")).toBe(false);
+  await expect(installs.preview(folder, false, ctx())).rejects.toThrow("plugin Notes is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable notes`), then add it again");
 });
 
 test("a restart in between: a preview made before it is gone; the code put back before it starts as turned on at the next start", async () => {
   const restored = await restoredWithoutCode();
-  const before = await restored.installs.preview(restored.folder);
-  const later = setup([], { stateDir: restored.stateDir, store: restored.store });
+  const before = await restored.installs.preview(restored.folder, false, restored.ctx());
+  const later = setup([], { stateDir: restored.stateDir, store: restored.store, sections: { notes: { enabled: true } } });
   await later.host.prepare({ notes: { enabled: true } });
-  expect(() => later.installs.confirm(before.nonce, before.digest)).toThrow("that preview is gone");
-  const shown = await later.installs.preview(restored.folder);
-  expect(later.installs.confirm(shown.nonce, shown.digest).restored).toBe(true);
+  expect(() => later.installs.confirm(before.nonce, before.digest, later.ctx(), true)).toThrow("that preview is gone");
+  const shown = await later.installs.preview(restored.folder, false, later.ctx());
+  expect(later.installs.confirm(shown.nonce, shown.digest, later.ctx(), true).restored).toBe(true);
   // Household stopped before any reload: the next start finds the copy, and it is turned on.
   const next = setup([], { stateDir: restored.stateDir, store: restored.store });
   await next.host.prepare({ notes: { enabled: true } });
@@ -313,52 +402,76 @@ test("a restart in between: a preview made before it is gone; the code put back 
   expect(next.host.list()[0]).toMatchObject({ enabled: true, state: "active" });
 });
 
-test("the preview says what a replacement takes over: its settings, its data, owners on its platforms, new variables", async () => {
-  const household = {
-    daemon: {}, keys: [], plugins: { notes: { enabled: false, settings: { level: 3, loud: true } } },
-    houses: [{ name: "home", network: {}, pets: [], channels: [], people: { owners: [{ platform: "notes-chat", id: "1" }, { platform: "notes-chat", id: "2" }, { platform: "other", id: "3" }] } }],
-  } as unknown as Household;
-  const { installs } = setup([], { household });
-  const first = await installs.preview(source("notes", {}, { grants: ["storage"] }));
+test("the preview says what a replacement takes over, from household.yaml as written: its settings, its data, owners on its platforms, new variables", async () => {
+  const houses = [{ name: "home", network: {}, pets: [], channels: [], people: { owners: [{ platform: "notes-chat", id: "1" }, { platform: "notes-chat", id: "2" }, { platform: "other", id: "3" }] } }] as unknown as Household["houses"];
+  const { installs, ctx, write } = setup([], { houses, sections: { notes: { enabled: false, settings: { level: 3, loud: true } } } });
+  const first = await installs.preview(source("notes", {}, { grants: ["storage"] }), false, ctx());
   // A first add takes over its settings (written before) and decides who owners on its platforms are; no data yet.
   expect(first.inherits).toEqual({ settings: ["level", "loud"], ownerPlatforms: [] });
-  installs.confirm(first.nonce, first.digest);
-  const second = await installs.preview(source("notes", V2, { grants: ["storage", "messenger"], provides: { platforms: ["notes-chat"], channelKinds: ["notes-room"] }, data: { keeps: "its notes" } }));
-  expect(second.inherits).toEqual({ settings: ["level", "loud"], data: "its notes", ownerPlatforms: [{ platform: "notes-chat", owners: 2 }] });
+  installs.confirm(first.nonce, first.digest, ctx());
+  // A setting written since (not reloaded): shown, as the file says.
+  write({ notes: { enabled: false, settings: { level: 3, loud: true, quiet: false } } });
+  const second = await installs.preview(source("notes", V2, { grants: ["storage", "messenger"], provides: { platforms: ["notes-chat"], channelKinds: ["notes-room"] }, data: { keeps: "its notes" } }), false, ctx());
+  expect(second.inherits).toEqual({ settings: ["level", "loud", "quiet"], data: "its notes", ownerPlatforms: [{ platform: "notes-chat", owners: 2 }] });
   expect(second.replaces?.newEnvNames).toEqual([]);
 });
 
-test("`house plugin add` says what it did: off, or its approved code back and turned on, and what it is now", async () => {
+/** `house plugin add` against `preview`, the confirmation answered `installed`: what it printed, asked and sent. */
+async function cliAdd(preview: unknown, installed: unknown) {
+  const said: string[] = [];
+  const asked: string[] = [];
+  const sent: unknown[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => said.push(args.map(String).join(" "));
+  let error: string | undefined;
+  try {
+    const request = async <T>(_method: string, _path: string, body?: unknown): Promise<T> => { sent.push(body); return ((body as { nonce?: string }).nonce ? installed : { preview }) as T; };
+    await runPlugins({} as Paths, { setPlugin: async () => { throw new Error("not written"); } }, "plugin", ["add", tempDir()], {}, async (question) => { asked.push(question); return true; }, request);
+  } catch (failure) { error = (failure as Error).message; } finally { console.log = log; }
+  return { said, asked, sent, error };
+}
+
+test("`house plugin add` says what it did: off, or its approved code back, which starts at the next reload (or is on); it acknowledges a put-back; an older Household's replacement is refused", async () => {
   const base: PluginPreview = {
     nonce: "n", digest: "sha256:x", manifest: { id: "notes", label: "Notes", version: "1.0.0", description: "Keeps notes.", engines: ">=0.21.0 <0.22.0" },
     grants: [], outbound: [], warnings: [],
     replaces: { version: "1.0.0", digest: "sha256:x", grants: [], outbound: [], newHosts: [], newEnvNames: ["NOTES_MODE"] },
     inherits: { settings: ["level"], data: "its notes", ownerPlatforms: [{ platform: "notes-chat", owners: 1 }] },
   };
-  const run = async (preview: PluginPreview, installed: unknown) => {
-    const said: string[] = [];
-    const asked: string[] = [];
-    const log = console.log;
-    console.log = (...args: unknown[]) => said.push(args.map(String).join(" "));
-    try {
-      const request = async <T>(_method: string, _path: string, body?: unknown): Promise<T> => ((body as { nonce?: string }).nonce ? installed : { preview }) as T;
-      await runPlugins({} as Paths, { setPlugin: async () => { throw new Error("not written"); } }, "plugin", ["add", tempDir()], {}, async (question) => { asked.push(question); return true; }, request);
-    } finally { console.log = log; }
-    return { said, asked };
-  };
-  const off = await run(base, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x" } });
+  const off = await cliAdd(base, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x" } });
   expect(off.asked).toEqual(["Add it (it starts off)? [y/N] "]);
+  expect(off.sent.at(-1)).toEqual({ nonce: "n", confirm: "sha256:x" });
+  expect(off.said).toContain("it takes over:");
   expect(off.said).toContain("  new variables it sets in bots: NOTES_MODE");
   expect(off.said).toContain("  its settings in household.yaml: level");
   expect(off.said).toContain("  what Household keeps for it (its notes): it reads it and may change it");
   expect(off.said).toContain("  1 owner on notes-chat: who they are is its to say");
   expect(off.said.at(-1)).toBe("plugin notes 1.0.0 added, off: `house plugin enable notes` turns it on");
-  const back = await run({ ...base, restores: true }, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x", restored: true }, plugin: { state: "active" } });
-  expect(back.asked).toEqual(["Add it (it starts at once)? [y/N] "]);
-  expect(back.said).toContain("it puts back the code you approved, which is missing; it is turned on, so it starts once added, as it was");
-  expect(back.said.at(-1)).toBe("plugin notes 1.0.0 added: its approved code is back, and it is turned on; now on");
-  const failing = await run({ ...base, restores: true }, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x", restored: true }, plugin: { state: "failed", reason: "its activate threw" } });
-  expect(failing.said.at(-1)).toBe("plugin notes 1.0.0 added: its approved code is back, and it is turned on; now failed: its activate threw");
-  const slow = await run({ ...base, restores: true }, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x", restored: true }, applying: true });
-  expect(slow.said.at(-1)).toBe("plugin notes 1.0.0 added: its approved code is back, and it is turned on; now still starting (house status shows when it is done)");
+  const back = await cliAdd({ ...base, restores: true }, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x", restored: true }, plugin: { state: "disabled" } });
+  expect(back.asked).toEqual(["Put it back (it starts at the next reload)? [y/N] "]);
+  expect(back.sent.at(-1)).toEqual({ nonce: "n", confirm: "sha256:x", restore: true });
+  expect(back.said).toContain("it goes on with:");
+  expect(back.said).toContain("its approved code is put back where it is missing; it is turned on, so it starts at the next reload");
+  expect(back.said.at(-1)).toBe("plugin notes 1.0.0 added: its approved code is back; it is turned on, so it starts at the next reload: `house plugin enable notes` starts it now");
+  const running = await cliAdd({ ...base, restores: true }, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x", restored: true }, plugin: { state: "active" } });
+  expect(running.said.at(-1)).toBe("plugin notes 1.0.0 added: its approved code is back, and it is on");
+  // An older Household's replacement preview (no variables compared): refused before anything is confirmed.
+  const { newEnvNames: _dropped, ...older } = base.replaces!;
+  const old = await cliAdd({ ...base, replaces: older }, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x" } });
+  expect(old.error).toBe("the running Household is older than this house command and replaces plugins on older terms: restart Household on this version (`house service restart`), or use the house command of its version");
+  expect(old.sent).toHaveLength(1);
+});
+
+test("what a failure left for the owner's off (its waiting changes) holds a replacement back until that off is applied", async () => {
+  const first = setup();
+  // A local plugin with a connector kind, recorded, its copy missing, off: discovery fails it, holding its kind's changes.
+  first.store.plugins.put({ id: "notes", version: "1.0.0", digest: "sha256:0", grants: ["connector"], override: false, addedAt: 1, connectors: ["todo"] });
+  const { installs, host, ctx, turn } = setup([], { stateDir: first.stateDir, store: first.store });
+  await host.prepare({});
+  expect(host.holdsFailureWork("notes")).toBe(true);
+  await expect(installs.preview(source(), false, ctx())).rejects.toThrow("plugin notes is turned off in household.yaml, but that isn't applied yet");
+  // The first reload applies the off: what it held goes, and the add is let in.
+  await turn({});
+  expect(host.holdsFailureWork("notes")).toBe(false);
+  expect((await installs.preview(source(), false, ctx())).restores).toBeUndefined();
 });

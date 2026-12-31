@@ -454,6 +454,11 @@ interface Entry {
   valuesHeld?: true;
   /** What waits on its connector kinds was left waiting by its failure: the owner's off cancels it, once. */
   connectorsOwed?: true;
+  /**
+   * Failed because its local copy is missing (discovery found no folder, P8.0d): the one failure whose approved code may
+   * be put back while it is turned on. Any other failure since, or a copy found, clears it.
+   */
+  codeMissing?: true;
   /** Turned on again after a fix (its section, its settings) while its window was open: tried once the window closes. */
   restartPending?: true;
   source: "bundled" | "local";
@@ -1541,6 +1546,7 @@ export class PluginHost {
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
   private fail(entry: Entry, reason: string): void {
+    delete entry.codeMissing;
     // A key source's failure never cuts a renewal under way (p6-design.md §2.10, N3): with a lease open, its run ends
     // here (step 1, its values held) and finishes once its open leases have ended, outside the reload queue (set as
     // `finishing` at once, so what follows leaves it to that finish).
@@ -2125,9 +2131,11 @@ export class PluginHost {
       if (skills) throw new ManifestError(skills);
       entry.label = entry.manifest.label;
       if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; delete entry.clashed; }
+      delete entry.codeMissing;
     } catch (error) {
       // Its own words for a refusal; for anything else (a file that cannot be read) a phrase, never a path.
       this.fail(entry, error instanceof HouseholdError ? error.message : "its copy in Household's state cannot be read: run `house plugin add` again");
+      if (!existsSync(folder)) entry.codeMissing = true;
     }
   }
 
@@ -5228,7 +5236,7 @@ export class PluginHost {
     entry.state = "disabled";
     delete entry.reason;
     delete entry.drainFailed;
-    entry.wanted = false; // the reconcile turns it on as one wanted anew
+    // Still turned on (the owner's wish, as household.yaml says): no longer failed, the next reconcile starts it.
   }
 
   /**
@@ -5787,7 +5795,7 @@ export class PluginHost {
       delete entry.drainFailed;
       entry.state = "disabled";
       delete entry.reason;
-      entry.wanted = false; // the reconcile turns it on as one wanted anew
+      // Its wish kept (it is turned on, as household.yaml says): no longer failed, the next reconcile starts it.
     }
     return breaker;
   }
@@ -5894,6 +5902,30 @@ export class PluginHost {
 
   /** Whether `id` is wanted on by the config as last reconciled. */
   isWanted(id: string): boolean { return !!this.entries.get(id)?.wanted; }
+
+  /**
+   * Whether `id` counts as turned on as last reconciled: wanted on, or failed for a broken section of its own (a failure,
+   * never a turning off: what waits on it waits).
+   */
+  isTurnedOn(id: string): boolean {
+    const entry = this.entries.get(id);
+    return !!entry?.wanted || entry?.sectionProblem === true;
+  }
+
+  /**
+   * Whether `id` still holds what a failure of it left for its owner's off (its credential sources' values, the changes
+   * waiting on its connector kinds): that off, applied, lets them go.
+   */
+  holdsFailureWork(id: string): boolean {
+    const entry = this.entries.get(id);
+    return entry?.valuesHeld === true || entry?.connectorsOwed === true;
+  }
+
+  /** Whether `id` is failed because its local copy is missing, and nothing else since (`Entry.codeMissing`). */
+  codeMissing(id: string): boolean {
+    const entry = this.entries.get(id);
+    return entry?.state === "failed" && entry.codeMissing === true;
+  }
 
   /**
    * Why bundled plugin `id` can't start and every write to its section is refused (p6-design.md, "legacy section,
