@@ -24,7 +24,9 @@ const ago = (value?: string) => {
 
 /** A run's state for people: a dot's tone and a word (its outcome once it is over). */
 export function runState(run: ScoutRunView): { tone: string; label: string } {
+  if (run.stage === "preparing") return { tone: "busy", label: "Getting ready" };
   if (run.status === "waiting_approval") return { tone: "busy", label: "Waiting for approval" };
+  if (run.status === "failed" && run.startFailure) return { tone: "danger", label: `Could not start: ${run.startFailure}` };
   if (run.status === "waiting_owner") return { tone: "busy", label: "Waiting for you" };
   if (run.status === "running") return { tone: "busy", label: "Working" };
   if (run.status === "cancelled") return { tone: "off", label: "Stopped" };

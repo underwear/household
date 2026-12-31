@@ -90,8 +90,8 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  through its login service when it runs as one (else restart it to run the release)
   house doctor                   check images, microsandbox, openssl, the config, the keys, bots and the daemon
   house images [pull]            each harness's image (pinned by digest in a release) and whether it is downloaded and
-                                 verified; pull downloads and verifies them now (house update does, for a new release);
-                                 then each harness's standard scout image, listed only (scouts don't use it yet)
+                                 verified, then each harness's standard scout image (what scouts boot) the same way;
+                                 pull downloads and verifies them now (house update does, for a new release)
   house ls                       keys, secrets, workspaces and bots from the config: never a key's or secret's value,
                                  only its last four characters, length and sha256 fingerprint (values are write-only)
   house key add <name> --provider anthropic|openai [--value <value>] [--note <text>]

@@ -32,7 +32,7 @@ function setup() {
   let setupTransportFailed = false;
   let guestDocker = false;
   let guestReady = true;
-  const builder = { buildImage: async () => "sha256:new", exportImage: async (_tag: string, file: string) => { exports++; writeFileSync(file, "fake image"); }, cancel() { cancelled++; } };
+  const builder = { buildImage: async (_tag: string, _context: string, _args?: Readonly<Record<string, string>>) => "sha256:new", exportImage: async (_tag: string, file: string) => { exports++; writeFileSync(file, "fake image"); }, cancel() { cancelled++; } };
   const run: MicrosandboxRun = async (command, options) => {
     calls.push({ command, options });
     if (command.includes(GUEST_SERVICES_INSTALL)) return { ok: true, stdout: guestDocker ? "installed\n" : "skipped\n", stderr: "" };
@@ -598,7 +598,7 @@ const PIN: PinnedImage = { ref: `ghcr.io/underwear/house-agent@${D("a")}`, manif
  * A runtime whose registry hands out `served` (msb's digest and config digest of what a pull of the pin's reference
  * leaves) on each pull that succeeds; `pulls` say which do. `source`: what `images` says (pinned by default).
  */
-function pulling(pulls: { ok: boolean; stderr?: string }[], { source = { kind: "pinned", pin: PIN } as ImageSource, served = { digest: PIN.manifest, config: PIN.config }, held }: { source?: ImageSource; served?: { digest: string; config: string }; held?: { digest: string; config: string } } = {}) {
+function pulling(pulls: { ok: boolean; stderr?: string }[], { source = { kind: "pinned", pin: PIN } as ImageSource, served = { digest: PIN.manifest, config: PIN.config }, held, scout, onPull }: { source?: ImageSource; served?: { digest: string; config: string }; held?: { digest: string; config: string }; scout?: { context?: string; sources: (image: string, contextDir?: string, parentContext?: string) => Promise<ImageSource> }; onPull?: () => void } = {}) {
   const env = setup();
   const cached = new Map<string, { digest: string; config: string }>(held ? [[PIN.ref, held]] : []);
   const outcomes = [...pulls];
@@ -606,6 +606,7 @@ function pulling(pulls: { ok: boolean; stderr?: string }[], { source = { kind: "
     if (command[1] === "pull") {
       const outcome = outcomes.shift() ?? { ok: false };
       env.calls.push({ command, options });
+      onPull?.();
       if (outcome.ok) cached.set(command.at(-1)!, served);
       return { ok: outcome.ok, stdout: "", stderr: outcome.stderr ?? "", code: outcome.ok ? 0 : 1 };
     }
@@ -617,7 +618,7 @@ function pulling(pulls: { ok: boolean; stderr?: string }[], { source = { kind: "
     }
     return env.run(command, options);
   };
-  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run, pullRetryMs: 1, images: async () => source });
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run, pullRetryMs: 1, images: async () => source, ...(scout ? { scoutImages: scout } : {}) });
   const msbCalls = (verb: string) => env.calls.filter(({ command }) => command[1] === verb || (command[1] === "image" && command[2] === verb));
   return { ...env, runtime, cached, pulls: () => msbCalls("pull").length, pulled: () => msbCalls("pull").map(({ command }) => command.at(-1)) };
 }
@@ -866,4 +867,149 @@ test("a command into a VM a backup froze is not run, and one that ran across a f
   release();
   expect(await running).toEqual({ ok: false, output: "", frozen: true }); // spawned: no `unrun`, its input may have landed
   expect(freezes.inFlight("pet")).toBe(0);
+});
+
+test("a scout's VM (decision P3): created with --pull never, no disk, no guest services, and no setup or on-start exec, its wrappers included; a bot's keeps them", async () => {
+  const env = setup();
+  env.guestDocker();
+  const ca = join(tempDir(), "ca.crt"); writeFileSync(ca, "public CA");
+  await env.runtime.runContainer({ name: "household.work.scout-a", image: "household-scout-x", env: { HTTP_PROXY: "http://proxy" }, labels: { "household.owner": "test-owner" }, mounts: [{ type: "bind", source: ca, target: "/etc/household/ca.crt", readOnly: true }], noGuestServices: true, noEnvironmentPhases: true });
+  const lines = env.calls.map(({ command }) => command);
+  const create = lines.find((command) => command[1] === "create")!;
+  expect(create.slice(create.indexOf("--pull"), create.indexOf("--pull") + 2)).toEqual(["--pull", "never"]);
+  expect(create).not.toContain("--mount-named");
+  expect(lines.some((command) => command[1] === "volume")).toBe(false);
+  expect(lines.some((command) => command.includes(GUEST_SERVICES_INSTALL))).toBe(false);
+  expect(lines.some((command) => command.some((arg) => arg === environmentScript("setup", true) || arg === environmentScript("onStart", true)))).toBe(false);
+  // What it still runs: Household's CA trusted, then its agent.
+  expect(lines.some((command) => command.includes(GUEST_TRUST_SETUP))).toBe(true);
+  expect(lines.some((command) => command.join(" ") === "msb exec --detach --no-stdin --no-tty household.work.scout-a -- /image-entrypoint image-argument")).toBe(true);
+  // A bot's VM made after it, by the same runtime: its services and both phases, as before.
+  env.calls.length = 0;
+  await env.runtime.runContainer({ name: "household.work.sibling", image: "household-agent-x", labels: { "household.owner": "test-owner" }, mounts: [{ type: "disk", source: "household.work.sibling.docker", target: "/var/lib/docker", size: "10G" }] });
+  const bot = env.calls.map(({ command }) => command);
+  expect(bot.some((command) => command.includes(GUEST_SERVICES_INSTALL))).toBe(true);
+  expect(bot.filter((command) => command.some((arg) => arg === environmentScript("setup", true) || arg === environmentScript("onStart", true)))).toHaveLength(2);
+});
+
+const SCOUT_PIN: PinnedImage = { ref: `ghcr.io/underwear/household-scout-x@${D("1")}`, manifest: D("1"), config: D("4"), index: D("5") };
+
+test("a scout's standard image, pinned: pulled by its digest and checked, its source asked once with its folder and its harness image's", async () => {
+  const asked: unknown[][] = [];
+  const env = pulling([{ ok: true }], { served: { digest: SCOUT_PIN.manifest, config: SCOUT_PIN.config }, scout: { context: "/repo/src/scout-image", sources: async (...args) => { asked.push(args); return { kind: "pinned", pin: SCOUT_PIN }; } } });
+  expect(await env.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).toEqual({ kind: "pinned", ref: SCOUT_PIN.ref, id: SCOUT_PIN.config, pin: SCOUT_PIN });
+  expect(await env.runtime.scoutImageSource("household-scout-x", "/repo/adapters/x")).toEqual({ kind: "pinned", pin: SCOUT_PIN });
+  expect(asked).toEqual([["household-scout-x", "/repo/src/scout-image", "/repo/adapters/x"]]);
+  expect(env.pulled()).toEqual([SCOUT_PIN.ref]);
+  expect(env.exports()).toBe(0);
+  // What microsandbox holds of it now: a look within a bound, never a pull.
+  expect(await env.runtime.inspectImage({ kind: "pinned", ref: SCOUT_PIN.ref, id: SCOUT_PIN.config, pin: SCOUT_PIN }, 1000)).toBe("verified");
+  env.cached.delete(SCOUT_PIN.ref);
+  expect(await env.runtime.inspectImage({ kind: "pinned", ref: SCOUT_PIN.ref, id: SCOUT_PIN.config, pin: SCOUT_PIN }, 1000)).toBe("absent");
+  expect(env.pulls()).toBe(1);
+});
+
+test("a scout image's download ends when its waiter leaves: no further try, said as such; a release's that cannot be had is never built", async () => {
+  const scout = { sources: async () => ({ kind: "pinned" as const, pin: SCOUT_PIN }) };
+  // Its waiter leaves while the first try is under way.
+  const left = new AbortController();
+  const env = pulling([{ ok: false, stderr: "slow" }, { ok: false }, { ok: false }], { scout, onPull: () => left.abort() });
+  await expect(env.runtime.prepareScoutImage("household-scout-x", "household-agent-x", undefined, left.signal)).rejects.toBeInstanceOf(Lapsed);
+  expect(env.pulls()).toBe(1);
+  // Each pull ran on the waiter's signal (with the stop's): leaving kills the one under way.
+  expect(env.calls.find(({ command }) => command[1] === "pull")!.options.signal?.aborted).toBe(true);
+  // A release's pin (not buildable) that cannot be downloaded: refused with words, nothing built.
+  let built = 0;
+  env.builder.buildImage = async () => { built++; return "sha256:new"; };
+  const release = pulling([{ ok: false, stderr: "offline" }, { ok: false }, { ok: false }], { scout: { ...scout, context: "/repo/src/scout-image" } });
+  release.builder.buildImage = env.builder.buildImage;
+  await expect(release.runtime.prepareScoutImage("household-scout-x", "household-agent-x", undefined)).rejects.toThrow("could not download the standard scout image household-scout-x");
+  expect(built).toBe(0);
+  const none = pulling([], { scout: { sources: async () => ({ kind: "unavailable", reason: "release v1.0.0 has no standard scout image household-scout-x for arm64" }) } });
+  await expect(none.runtime.prepareScoutImage("household-scout-x", "household-agent-x", undefined)).rejects.toThrow("release v1.0.0 has no standard scout image household-scout-x for arm64");
+  expect(none.pulls()).toBe(0);
+});
+
+test("a checkout builds the scout image from its folder FROM its harness image as resolved: the one built here, or the pinned one by its digest", async () => {
+  const builds: { tag: string; context: string; args?: Readonly<Record<string, string>> }[] = [];
+  const recording = (env: ReturnType<typeof pulling>) => { env.builder.buildImage = async (tag: string, context: string, args?: Readonly<Record<string, string>>) => { builds.push({ tag, context, ...(args ? { args } : {}) }); return "sha256:new"; }; return env; };
+  // The harness image built here: built first, then the scout image on it.
+  const local = recording(pulling([], { source: { kind: "build" }, scout: { context: "/repo/src/scout-image", sources: async () => ({ kind: "build" }) } }));
+  expect(await local.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).toEqual({ kind: "built", ref: "household-scout-x", id: "sha256:new" });
+  expect(builds).toEqual([{ tag: "household-agent-x", context: "/repo/adapters/x" }, { tag: "household-scout-x", context: "/repo/src/scout-image", args: { AGENT_IMAGE: "household-agent-x" } }]);
+  expect(await local.runtime.inspectImage({ kind: "built", ref: "household-scout-x", id: "sha256:new" }, 1000)).toBe("verified");
+  expect(await local.runtime.inspectImage({ kind: "built", ref: "household-scout-x", id: "sha256:other" }, 1000)).toBe("mismatch");
+  // The harness image pinned (a clean release tag): the scout image built on that very digest, the harness never built.
+  builds.length = 0;
+  const pinned = recording(pulling([], { source: { kind: "pinned", pin: PIN, buildable: true }, scout: { context: "/repo/src/scout-image", sources: async () => ({ kind: "build" }) } }));
+  expect((await pinned.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).kind).toBe("built");
+  expect(builds).toEqual([{ tag: "household-scout-x", context: "/repo/src/scout-image", args: { AGENT_IMAGE: PIN.ref } }]);
+  // A clean release-tag checkout's published scout pin that cannot be pulled: refused after its tries, never built here
+  // (its runs' cards name the pin; a build here would only be refused after it).
+  builds.length = 0;
+  const fallback = recording(pulling([], { source: { kind: "build" }, scout: { context: "/repo/src/scout-image", sources: async () => ({ kind: "pinned", pin: SCOUT_PIN, buildable: true }) } }));
+  await expect(fallback.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).rejects.toThrow("could not download the standard scout image household-scout-x");
+  expect(fallback.pulls()).toBe(3);
+  expect(builds).toEqual([]);
+  // No folder for it (none known): nothing to build from, said so.
+  const nowhere = pulling([], { scout: { sources: async () => ({ kind: "build" }) } });
+  await expect(nowhere.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).rejects.toThrow("Household doesn't know where the folder of household-scout-x is");
+});
+
+test("a checkout's scout build runs on its preparation's own signal: its last waiter leaving stops the build and nothing after it, never a bot's build", async () => {
+  const env = pulling([], { source: { kind: "build" }, scout: { context: "/repo/src/scout-image", sources: async () => ({ kind: "build" }) } });
+  const builds: { tag: string; signal?: AbortSignal }[] = [];
+  let finishBot!: () => void;
+  const botHeld = new Promise<void>((resolve) => { finishBot = resolve; });
+  env.builder.buildImage = async (tag: string, _context: string, _args?: Readonly<Record<string, string>>, signal?: AbortSignal) => {
+    builds.push({ tag, ...(signal ? { signal } : {}) });
+    if (tag === "house-agent:bot") { await botHeld; return "sha256:new"; }
+    // A build that finishes all the same as its signal aborts (docker was done): nothing after it starts.
+    if (tag === "household-scout-x") await new Promise<void>((resolve) => signal?.addEventListener("abort", () => setTimeout(resolve, 5), { once: true }));
+    return "sha256:new";
+  };
+  let exported = 0;
+  env.builder.exportImage = async () => { exported++; };
+  // A bot's build under way, and the scout's.
+  const bot = env.runtime.prepareImage("house-agent:bot", "/adapters/bot");
+  const left = new AbortController();
+  const scout = env.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x", left.signal);
+  await waitFor(() => builds.some((each) => each.tag === "household-scout-x"));
+  left.abort();
+  await expect(scout).rejects.toThrow();
+  expect(builds.find((each) => each.tag === "household-scout-x")!.signal!.aborted).toBe(true);
+  expect(builds.find((each) => each.tag === "household-agent-x")!.signal).toBeDefined(); // its parent's build on it too
+  expect(exported).toBe(0); // nothing after the build: no export, no import
+  expect(env.calls.some(({ command }) => command[1] === "load")).toBe(false);
+  // The bot's build is not stopped by it.
+  expect(builds.find((each) => each.tag === "house-agent:bot")!.signal).toBeUndefined();
+  finishBot();
+  expect((await bot).ref).toBe("house-agent:bot");
+});
+
+test("what a VM was made with (no guest services, no phases) goes with it: one made again under the name runs its own", async () => {
+  const env = setup();
+  env.guestDocker();
+  await env.runtime.runContainer({ name: "household.work.scout-r", image: "household-scout-x", labels: { "household.owner": "test-owner" }, noGuestServices: true, noEnvironmentPhases: true });
+  expect(await removeByName(env.runtime, "household.work.scout-r")).toBe("removed");
+  env.calls.length = 0;
+  // Started again under that name without the flags (another VM's launch, through a start, not a create).
+  env.states.set("household.work.scout-r", "Stopped");
+  env.labels.set("household.work.scout-r", { "household.owner": "test-owner" });
+  await env.runtime.startContainer("household.work.scout-r");
+  const lines = env.calls.map(({ command }) => command);
+  expect(lines.some((command) => command.includes(GUEST_SERVICES_INSTALL))).toBe(true);
+  expect(lines.some((command) => command.some((arg) => arg === environmentScript("setup", true)))).toBe(true);
+});
+
+test("an image look that took its whole time is unknown, never gone; a scout's failed download says so in a scout's words", async () => {
+  const env = setup();
+  const slow: MicrosandboxRun = async (command, options) => {
+    if (command[1] === "image") { await Bun.sleep(30); return { ok: false, stdout: "", stderr: "", code: 1 }; }
+    return env.run(command, options);
+  };
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: slow });
+  expect(await runtime.inspectImage({ kind: "built", ref: "household-scout-x", id: "sha256:x" }, 20)).toBe("unknown");
+  const failing = pulling([{ ok: false, stderr: "offline" }, { ok: false, stderr: "offline" }, { ok: false, stderr: "offline" }], { scout: { sources: async () => ({ kind: "pinned", pin: SCOUT_PIN }) } });
+  await expect(failing.runtime.prepareScoutImage("household-scout-x", "household-agent-x", undefined)).rejects.toThrow("could not download the standard scout image household-scout-x (offline): scouts cannot start until it can be downloaded");
 });

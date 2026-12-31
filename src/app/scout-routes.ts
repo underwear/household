@@ -11,7 +11,7 @@ import { tabled, type RouteEntry, type Router } from "./route-table";
 export interface ScoutRoutesDeps {
   config: ConfigStore;
   /** `redact`: what of a run's VM goes out (its log, its screen) with the values that went into it masked. */
-  scouts: Pick<Scouts, "list" | "cancel" | "redact"> & Partial<Pick<Scouts, "ownerSpawn">>;
+  scouts: Pick<Scouts, "list" | "cancel" | "redact"> & Partial<Pick<Scouts, "ownerSpawn" | "live">>;
   /** A run's VM, while it runs: a log inside it (as a pet's), and its agent's terminal screen (agents with one). */
   vm?: {
     log(house: string, run: string, source: PetLogSource, read: { lines?: number; after?: string }): Promise<PetLogView | undefined>;
@@ -29,19 +29,21 @@ export interface ScoutRoutesDeps {
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 /**
  * A run as the owner's views show it. A run from before v0.29 keeps what it had: its scout's name (`blueprint`) and the
- * names of its capabilities, never their scripts.
+ * names of its capabilities, never their scripts. `live`: what the service adds in memory (`Scouts.live`): `stage`
+ * "preparing" while an approved run gets ready (its record still says `waiting_approval`), and why its start failed.
  */
-export const runView = (run: ScoutRun) => {
+export const runView = (run: ScoutRun, live: { stage?: "preparing"; startFailure?: string } = {}) => {
   const legacyNames = run.network ? [] : run.capabilities.flatMap((capability) => (capability && typeof capability === "object" && typeof (capability as { name?: unknown }).name === "string" ? [(capability as { name: string }).name] : []));
   return {
     id: run.id, scout: run.scout, ...(run.blueprint ? { blueprint: run.blueprint } : {}), ...(run.number ? { number: run.number } : {}), ...(run.byOwner ? { byOwner: true } : {}),
     title: `${run.definition.emoji ?? "🧭"} ${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`,
     ...(runNetworkWords(run) ? { network: runNetworkWords(run) } : {}), secrets: run.secretNames ?? [], ...(run.secretHosts ? { secretHosts: run.secretHosts } : {}), values: run.values ?? [], ...(run.image ? { image: run.image } : {}),
     ...(legacyNames.length ? { capabilities: legacyNames } : {}),
-    parent: run.parent, task: run.task, status: run.status, steps: run.steps,
+    parent: run.parent, task: run.task, status: run.status, ...(live.stage ? { stage: live.stage } : {}), steps: run.steps,
     ...(run.startedAt ? { startedAt: new Date(run.startedAt).toISOString() } : {}),
     ...(run.endedAt ? { endedAt: new Date(run.endedAt).toISOString() } : {}),
     ...(run.outcome ? { outcome: run.outcome } : {}), ...(run.reportText ? { report: run.reportText } : {}), ...(run.setupFailure ? { setupFailure: run.setupFailure } : {}),
+    ...(live.startFailure ? { startFailure: live.startFailure } : {}),
   };
 };
 async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
@@ -98,7 +100,7 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
 
       if (area === "scout-runs") {
         if (!name) {
-          if (request.method === "GET") return json(runs().map(runView));
+          if (request.method === "GET") return json(runs().map((run) => runView(run, deps.scouts.live?.(houseName, run.id))));
           // The owner starts one themself: no Run card.
           if (!deps.scouts.ownerSpawn) return json({ error: "Scouts are unavailable" }, 503);
           return json(await deps.scouts.ownerSpawn(houseName, await body(request, ownerStart)), 201);
@@ -106,7 +108,7 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
         const run = runs().find(r => r.id === name);
         if (!run) throw new NotFoundError("Unknown scout run");
         if (!tail && request.method === "GET") {
-          return json({ ...runView(run), createdAt: new Date(run.createdAt).toISOString(), ...(run.runtime ? { runtime: run.runtime } : {}),
+          return json({ ...runView(run, deps.scouts.live?.(houseName, run.id)), createdAt: new Date(run.createdAt).toISOString(), ...(run.runtime ? { runtime: run.runtime } : {}),
             files: run.files, secretRequests: run.secretRequests, networkRequests: run.networkRequests ?? [], tools: run.actions.reduce<Record<string, number>>((counts, action) => ({ ...counts, [action.tool]: (counts[action.tool] ?? 0) + 1 }), {}) });
         }
         if (!tail && request.method === "DELETE") { await deps.scouts.cancel({ house: houseName, pet: "owner" }, name); return json({ ok: true }); }

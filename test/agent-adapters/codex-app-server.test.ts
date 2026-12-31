@@ -427,3 +427,36 @@ test("a stop for a bot held meanwhile sends Codex nothing: the guard is asked ri
   const runtime = async (_argv: string[], _stdin?: string, guard?: () => boolean) => { readying = true; return guard && !guard() ? { ok: false, output: "", fenced: true as const } : { ok: true, output: "{}" }; };
   expect(await codexAppServer.interrupt!(runtime, () => !readying)).toEqual({ status: "fenced" });
 });
+
+test("the commands Codex runs get what Household declares for them (secrets' placeholders, tool paths) through Codex's own setting; nothing else, never Household's or Codex's own", async () => {
+  const root = await mkdtemp(join(tmpdir(), "household-codex-env-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const fake = join(root, "fake.mjs"), observed = join(root, "seen.json");
+  // A recording Codex: what it was started with (its arguments and its environment), then just enough of the protocol.
+  await writeFile(fake, `import {createInterface} from 'node:readline';import {writeFileSync} from 'node:fs';
+writeFileSync(${JSON.stringify(observed)},JSON.stringify({env:process.env,args:process.argv.slice(2)}));
+const out=p=>process.stdout.write(JSON.stringify(p)+'\\n');
+createInterface({input:process.stdin}).on('line',line=>{const p=JSON.parse(line);const reply=result=>out({id:p.id,result});
+if(p.method==='initialize')reply({});
+if(p.method==='account/login/start')reply({type:'apiKey'});
+if(p.method==='account/read')reply({account:{type:'apiKey'}});
+if(p.method==='thread/start')reply({model:p.params.model,thread:{id:'t',modelProvider:'openai'}});
+});`);
+  const env = { PATH: process.env.PATH!, HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY, HOUSEHOLD_MCP_URL: "http://unused/mcp", HOUSEHOLD_PET_TOKEN: "pet-token",
+    GITHUB_TOKEN: "household-secret-github-token", RUSTUP_HOME: "/opt/household/rustup", PLAYWRIGHT_BROWSERS_PATH: "/opt/household/playwright", UNDECLARED_TOKEN: "household-secret-other",
+    HTTPS_PROXY: "http://household:tok@h:1", HTTP_PROXY: "http://household:tok@h:1",
+    // As core declares it (`COMMAND_ENV`); a name of Household's or Codex's own, or no name at all, is never carried.
+    HOUSEHOLD_COMMAND_ENV: "GITHUB_TOKEN,RUSTUP_HOME,PLAYWRIGHT_BROWSERS_PATH,HOUSEHOLD_PET_TOKEN,CODEX_HOME,bad name,MISSING" };
+  const bridge = await runBridge({ command: [process.execPath, fake], socket: join(root, "sock"), home: root, env, post: async () => ({}) });
+  cleanups.push(() => bridge.stop());
+  const seen = await Bun.file(observed).json() as { env: Record<string, string>; args: string[] };
+  const at = seen.args.findIndex((arg) => arg.startsWith("shell_environment_policy.set="));
+  expect(seen.args[at - 1]).toBe("-c");
+  const set = seen.args[at];
+  expect(set).toBe('shell_environment_policy.set={GITHUB_TOKEN="household-secret-github-token",RUSTUP_HOME="/opt/household/rustup",PLAYWRIGHT_BROWSERS_PATH="/opt/household/playwright"}');
+  expect(seen.args.filter((arg) => arg.includes("shell_environment_policy"))).toHaveLength(1);
+  for (const absent of ["UNDECLARED_TOKEN", "household-secret-other", "pet-token", "HOUSEHOLD_PET_TOKEN"]) expect(set).not.toContain(absent);
+  // The bridge's child itself still gets only its fixed list.
+  for (const name of ["GITHUB_TOKEN", "UNDECLARED_TOKEN", "HOUSEHOLD_PET_TOKEN", "HOUSEHOLD_CODEX_TOKEN"]) expect(seen.env[name]).toBeUndefined();
+  expect(seen.env.HTTP_PROXY).toBe(env.HTTP_PROXY);
+});

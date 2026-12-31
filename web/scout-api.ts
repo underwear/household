@@ -24,6 +24,10 @@ export interface ScoutRunView {
   parent: string;
   task: string;
   status: string;
+  /** "preparing": approved, getting ready (its image, its VM), while its status still reads `waiting_approval`. */
+  stage?: "preparing";
+  /** Why its start failed (this run of Household only). */
+  startFailure?: string;
   steps?: number;
   startedAt?: string;
   endedAt?: string;

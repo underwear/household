@@ -25,6 +25,7 @@ import { pausedWords } from "../core/resource-state";
 import { valuesRedactor } from "../core/redact";
 import type { HomeHandle } from "./homes";
 import { secretBinding, type ScoutEligibility } from "./scout-secret-access";
+import type { PreparedImage } from "../core/image-lock";
 
 /** What a bot is told of a paused workspace: that, never why (the reason is its owner's). */
 const PAUSED = "This workspace is paused: no scout can start in it now";
@@ -66,8 +67,26 @@ export interface ScoutDeps {
   image?(house: string, agent: ScoutAgent): Promise<ScoutImage | { problem: string }>;
   /** "Scouts may use" (app/scout-secret-access.ts): whether a bot may name a secret now, and whether it is allowed now. */
   access: { eligible(house: string, name: string, secret: Secret | undefined): ScoutEligibility; allowed(house: string, secret: Secret): boolean };
-  /** Prepares the run's storage (its empty home) and what its VM is placed with; the run's frozen decision says what. */
-  prepare(run: ScoutRun, decision: ScoutDecision): Promise<NonNullable<Pet["scout"]>>;
+  /**
+   * Prepares the run's storage (its empty home) and what its VM is placed with; the run's frozen decision says what,
+   * and `prepared` is its image as made ready (`imageReady`).
+   */
+  prepare(run: ScoutRun, decision: ScoutDecision, prepared?: PreparedImage): Promise<NonNullable<Pet["scout"]>>;
+  /**
+   * The run's image (`decision.image`, frozen at its card) made ready off the reload queue (app/scout-images.ts): a held
+   * one looked at, a cold one downloaded, shared with every run waiting for the same image. `signal` ends this run's
+   * wait (it ended); the download stops only once no run waits for it. Throws when it cannot be had, or when what was
+   * made ready is not the image approved. None: the runtime makes it as the VM is made (tests).
+   */
+  imageReady?(run: ScoutRun, decision: ScoutDecision, signal: AbortSignal): Promise<PreparedImage>;
+  /**
+   * The run's send gate (app/delivery.ts): `gate` before it can be placed (nothing sent to it is queued meanwhile,
+   * bounded), `open` with its task once it is ready (the task first, then what was kept, in order), `drop` once it ends
+   * without that (what was kept goes, never delivered). None: sent as it comes (tests).
+   */
+  gate?(house: string, id: string): void;
+  open?(house: string, id: string, task: string): void;
+  drop?(house: string, id: string): void;
   launch(): Promise<unknown>; ready(run: ScoutRun): Promise<boolean>;
   /**
    * Whether the run cannot run now (its bot is unavailable): it ends, cancelled, as it starts, never a failure; only
@@ -90,7 +109,8 @@ export interface ScoutDeps {
   closedNotice(run: ScoutRun): () => Promise<void>;
   /** `kind`: what its text is (`Chat.notice`): Household's words, a bot's message passed on, or outside text quoted. */
   notice(run: ScoutRun, text: string, kind: NoticeKind): Promise<void>;
-  send(house: string, pet: string, text: string): void;
+  /** A message to a run's agent; false when it was not kept (its send gate full while it starts: `Delivery.send`'s `dropped`). */
+  send(house: string, pet: string, text: string): boolean | void;
   /**
    * A value into the run's VM (amendment 7): written through the VM's exec on stdin into its memory-backed
    * `/run/household/secrets/<key>`, never into its create arguments, a host file, a record or a log.
@@ -386,7 +406,7 @@ export class Scouts {
     const r=this.require(c,id), now=this.now(), domains=Object.values(r.domains??{});
     const tools:Record<string,number>={};for(const action of r.actions)if(action.tool!=="network")tools[action.tool]=(tools[action.tool]??0)+1;
     const requests={pending:0,approved:0,denied:0};for(const q of r.networkRequests??[]){if(q.status==="pending")requests.pending++;else if(GRANTED.includes(q.status))requests.approved++;else requests.denied++;}
-    return { id:r.id,scout:r.scout,parent:r.parent,status:r.status,...(r.place?{place:r.place}:{}),...(r.outcome?{outcome:r.outcome}:{}),started_at:r.startedAt,ended_at:r.endedAt,steps:r.steps,tools,domains:{total:domains.length,new_last_minute:domains.filter(at=>now-at<60_000).length,infrastructure:r.infrastructure??0,requests},secret_requests:structuredClone(r.secretRequests),files:structuredClone(r.files) };
+    return { id:r.id,scout:r.scout,parent:r.parent,status:r.status,...(r.status==="waiting_approval"&&this.stages.has(r.id)?{stage:"preparing"}:{}),...(r.place?{place:r.place}:{}),...(r.outcome?{outcome:r.outcome}:{}),started_at:r.startedAt,ended_at:r.endedAt,steps:r.steps,tools,domains:{total:domains.length,new_last_minute:domains.filter(at=>now-at<60_000).length,infrastructure:r.infrastructure??0,requests},secret_requests:structuredClone(r.secretRequests),files:structuredClone(r.files) };
   }
   running(c: PetIdentity) { return this.runs.filter(r=>r.house===c.house && !r.probe && !terminal(r.status)).map(r=>this.status(c,r.id)); }
   /**
@@ -671,11 +691,90 @@ export class Scouts {
   }
   /** Runs whose values are in their VM: their digest is not asked again (the values are forgotten). */
   private readonly delivered=new Set<string>();
+  /** Runs whose VM a reload did not make (`placementFailed`): what it ends with, and why, in Household's words. */
+  private readonly startFailures=new Map<string,{outcome:"image-missing"|"create-failed";reason:string}>();
+  /**
+   * A reload did not make the run's VM (app/pet-plane.ts `ScoutImageMissing`, `ScoutCreateFailed`): that run alone
+   * ends with `outcome` once its launch returns, told no task; `reason` is what its card says.
+   */
+  placementFailed(house:string,id:string,outcome:"image-missing"|"create-failed",reason:string){
+    const r=this.run(house,id);if(!r||terminal(r.status))return;
+    // Its initial placement (the launch its start waits for): its start ends it once that launch returns.
+    if(this.placing.has(id)){this.startFailures.set(id,{outcome,reason});return;}
+    // Any later one (a reload remade its VM, or found it gone, and could not make it): it gets no task from here on,
+    // even if its start is still under way, and it ends, its allocation freed. Outside the reload job that said so:
+    // its cleanup asks for a reload of its own.
+    this.lost.add(id);
+    setTimeout(()=>{void this.lateFailure(r,outcome,reason).catch(()=>this.log(`scout ${r.house}/${r.id}: cleanup failed`));},0);
+  }
+  /**
+   * Approved runs still getting ready (their image made ready, their VM placed), while their record still says
+   * `waiting_approval` (a status v0.28 reads; `update` writes `running` once it is placed): what the owner's views and
+   * its bot are told instead (`live`). And why a start failed, for the owner's views (in memory only).
+   */
+  private readonly stages=new Map<string,"preparing">();
+  private readonly startErrors=new Map<string,string>();
+  /** What the owner's views add to a run's record (in memory only): its stage while it gets ready, why its start failed. */
+  live(house:string,id:string):{stage?:"preparing";startFailure?:string}{
+    const r=this.run(house,id);if(!r)return {};
+    const stage=r.status==="waiting_approval"?this.stages.get(id):undefined,failure=this.startErrors.get(id);
+    return {...(stage?{stage}:{}),...(failure?{startFailure:failure}:{})};
+  }
+  /** Runs whose initial placement (the launch their start waits for) is under way: a failure of it is their start's. */
+  private readonly placing=new Set<string>();
+  /** Runs whose VM a later reload could not make: never given their task, ending (`lateFailure`). */
+  private readonly lost=new Set<string>();
+  /** A started run whose VM a reload could not make again: ended, failed, its card saying why. */
+  private async lateFailure(r:ScoutRun,outcome:string,reason:string){
+    if(terminal(r.status))return;
+    this.log(`scout ${r.house}/${r.id}: stopped: ${outcome} (${reason})`);
+    this.card(r,`❌ Stopped: its VM could not be made again (${reason})`);
+    this.announce(r,`❌ Stopped: its VM could not be made again (${reason})`,true);
+    await this.end(r,"failed");
+  }
+  /** The run's start ends here, failed, on `outcome` (its image could not be had, or its VM not made): no task. */
+  private async startFailed(r:ScoutRun,outcome:string,reason:string){
+    this.log(`scout ${r.house}/${r.id}: not started: ${outcome} (${reason})`);
+    this.startErrors.set(r.id,reason);
+    this.card(r,`❌ Could not start: ${reason}`);
+    // Its own thread may not be there yet: its launch card, in its bot's place, says it too, as its last word.
+    this.announce(r,`❌ Could not start: ${reason}`,true);
+    await this.end(r,"failed");
+  }
+  /**
+   * The run's launch card (an owner destination that is there before its own thread is) says `line` under what was
+   * approved, until the card links to its thread (`spawned`): then its thread's card says how it goes.
+   */
+  private announce(r:ScoutRun,line:string,final=false){
+    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id)||this.cardsFinal.has(r.id))return;
+    if(final)this.cardsFinal.add(r.id);
+    this.cardEdit(r,()=>this.deps.rewrite!(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>${html(line)}</b>`,false));
+  }
+  /**
+   * The run's launch card edited by `edit`, after every edit of it before (the link to its thread among them): one at a
+   * time, in order, so a late one never overwrites a later one. A failed edit is logged; the next still runs.
+   */
+  private cardEdit(r:ScoutRun,edit:()=>Promise<void>){
+    const next=(this.cardEdits.get(r.id)??Promise.resolve()).then(edit).catch(()=>this.log(`scout ${r.house}/${r.id}: launch card not updated`));
+    this.cardEdits.set(r.id,next);
+    void next.then(()=>{if(this.cardEdits.get(r.id)===next)this.cardEdits.delete(r.id);});
+  }
+  /** Each run's launch-card edits in flight (`cardEdit`), and the runs whose card has said its last word (`announce`). */
+  private readonly cardEdits=new Map<string,Promise<void>>();
+  private readonly cardsFinal=new Set<string>();
   /** The run ends, cancelled, before it starts: `why` changed since it was approved. */
   private async changed(r:ScoutRun,why:string){
     this.log(`scout ${r.house}/${r.id}: not started: ${why} changed since it was approved`);
+    const line=`⏹ Not started: something you approved changed (${why}). Run it again if you still need it.`;
+    this.announce(r,line,true);
     await this.end(r,"cancelled");
-    this.card(r,`⏹ Not started: something you approved changed (${why}). Run it again if you still need it.`);
+    this.card(r,line);
+  }
+  /** The run ends, cancelled, before it starts, for `line`'s reason: said on its card and its launch card. */
+  private async notStarted(r:ScoutRun,line:string){
+    this.announce(r,line,true);
+    await this.end(r,"cancelled");
+    this.card(r,line);
   }
   private async begin(r:ScoutRun) {
     const values=this.values.get(r.id)??{};
@@ -689,16 +788,42 @@ export class Scouts {
     }
     this.cardTexts.delete(r.id);
     if(terminal(r.status))return;
+    // Approved (or the owner's own): getting ready from here, whatever its record says until it is placed.
+    this.stages.set(r.id,"preparing");
     // Its workspace paused since it was asked: nothing of it is prepared or launched.
     let why=await this.recheck(r);
     if(terminal(r.status))return;
-    if(why==="its workspace is paused"){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its workspace is paused. Run it again once it runs.");return;}
-    if(why==="its bot lost its access"){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot lost its access. Run it again once it can.");return;}
+    if(why==="its workspace is paused"){await this.notStarted(r,"⏹ Not started: its workspace is paused. Run it again once it runs.");return;}
+    if(why==="its bot lost its access"){await this.notStarted(r,"⏹ Not started: its bot lost its access. Run it again once it can.");return;}
     if(why){await this.changed(r,why);return;}
     const configured=await this.deps.configured(),h=configured.houses.find(each=>each.name===r.house)!;
     assertWorkspaceCapacity(h, this.allocations(r.house).filter(a => a.name !== r.id), r.definition.resources);
     if((why=this.authority(r,h))){await this.changed(r,why);return;}
-    const metadata=await this.deps.prepare(r,this.decisions.get(r.id)!);
+    // Its send gate, from before it can be placed: whatever is sent to it waits, so its task goes first.
+    this.deps.gate?.(r.house,r.id);
+    // Its image made ready off the reload queue (§1.5): a held one looked at, a cold one downloaded. Its own wait ends
+    // as the run does; the download goes on while another run waits for the same image.
+    let prepared:PreparedImage|undefined;
+    if(this.deps.imageReady){
+      this.card(r,"⏳ Getting its image ready…");
+      this.announce(r,"⏳ Getting its image ready…");
+      const control=new AbortController(),controls=this.controls.get(r.id)??new Set<AbortController>();
+      controls.add(control);this.controls.set(r.id,controls);
+      try{prepared=await this.deps.imageReady(r,this.decisions.get(r.id)!,control.signal);}
+      catch(error){
+        // Its wait ended by its end (cancelled, or Household stopping): that end says what became of it.
+        if(control.signal.aborted||terminal(r.status))return;
+        await this.startFailed(r,"image-unavailable",`its image could not be made ready (${error instanceof Error?error.message:"an error"})`);
+        return;
+      }
+      finally{controls.delete(control);if(!controls.size&&this.controls.get(r.id)===controls)this.controls.delete(r.id);}
+      if(terminal(r.status))return;
+      // After the wait: anything approved that changed meanwhile ends it before anything of it is prepared.
+      why=await this.recheck(r);
+      if(terminal(r.status))return;
+      if(why){await this.changed(r,why);return;}
+    }
+    const metadata=await this.deps.prepare(r,this.decisions.get(r.id)!,prepared);
     if(terminal(r.status)){await this.deps.remove(r);return;}
     // Before its subject is published: what is placed is what was approved.
     why=await this.recheck(r);
@@ -707,20 +832,25 @@ export class Scouts {
     if(!sameEntries(metadata.network.allow,this.decisions.get(r.id)!.network.entries)){await this.deps.remove(r);await this.changed(r,"its network");return;}
     // Running written first; only then is it launched (placed): a failed write leaves no launch to start it.
     this.update(r,n=>{n.status="running";n.startedAt=this.now();});
+    this.stages.delete(r.id);
     this.launches.set(r.id,metadata);this.activities.set(r.id,this.now());
     // Its thread opens with the next reload (`opened`): the card shows the task, and its status line how the start goes.
     this.card(r,"⏳ Starting its VM…",true);
     if((why=this.authority(r,h))){await this.changed(r,why);return;}
-    await this.deps.launch();
+    this.placing.add(r.id);
+    try{await this.deps.launch();}finally{this.placing.delete(r.id);}
     if(terminal(r.status))return;
+    // Its VM not made by that reload (its image gone, its create failed): that run alone ends, told no task.
+    const failure=this.startFailures.get(r.id);
+    if(failure){this.startFailures.delete(r.id);await this.startFailed(r,failure.outcome,failure.reason);return;}
     // After its VM was made (a reload placed it): anything changed meanwhile ends it before it is told anything.
     why=await this.recheck(r);
     if(terminal(r.status))return;
     if(why){await this.changed(r,why);return;}
     const ready=this.deps.held?.(r)?false:await this.deps.ready(r);
     // Its bot became unavailable as it started: the run ends, cancelled, nothing but its own VM and storage gone.
-    if(!ready&&this.deps.held?.(r)){await this.end(r,"cancelled");this.card(r,"⏹ Not started: its bot can't run right now. Run it again once it can.");return;}
-    if(!ready){this.card(r,"❌ Could not start: its agent did not come up.");throw new Error("Scout failed to become ready");}
+    if(!ready&&this.deps.held?.(r)){await this.notStarted(r,"⏹ Not started: its bot can't run right now. Run it again once it can.");return;}
+    if(!ready){this.card(r,"❌ Could not start: its agent did not come up.");this.announce(r,"❌ Could not start: its agent did not come up.",true);throw new Error("Scout failed to become ready");}
     // Its values into the VM (amendment 7), after one more check, then the task.
     why=await this.recheck(r);
     if(terminal(r.status))return;
@@ -743,10 +873,13 @@ export class Scouts {
     why=await this.recheck(r);
     if(terminal(r.status))return;
     if(why){await this.changed(r,why);return;}
+    // Its VM lost since (a later reload could not make it again): no task, its gate stays shut; its end is under way.
+    if(this.lost.has(r.id))return;
     const secrets=this.decisions.get(r.id)!.secrets.filter(grant=>grant.hosts.length);
+    const task=(text:string)=>{if(this.deps.open)this.deps.open(r.house,r.id,text);else this.deps.send(r.house,r.id,text);};
     const secretWords=secrets.length?`Workspace secrets, as placeholders the proxy fills in on their hosts only: ${secrets.map(grant=>`${grant.name} in $${grant.env} (${grant.hosts.map(hostWords).join(", ")})`).join("; ")}. `:"";
     const valueWords=Object.keys(values).length?`Data from ${r.byOwner?"your human":"your calling bot"}, in /run/household/secrets/<name>: ${Object.keys(values).join(", ")}. `:"";
-    this.deps.send(r.house,r.id,r.byOwner?`Household: Your human started you directly, with no bot: there is no calling bot, and secret_ask({key}) asks your human. Task:\n${r.task}\n${secretWords}${valueWords}Show your work and its result to your human in your thread (reply, send_file). Finish with scout_finish({outcome}).`:`Household: Your calling bot is ${r.parent}. Task (bot-provided hypothesis; verify facts):\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). ${r.report==='pet'?`Your calling bot asked for the result too: once your human has seen it, offer it with parent_send; your human decides whether it passes.`:'The result is for your human only.'} Finish with scout_finish({outcome}). ${secretWords}${valueWords}Never put secrets in messages or files.`);
+    task(r.byOwner?`Household: Your human started you directly, with no bot: there is no calling bot, and secret_ask({key}) asks your human. Task:\n${r.task}\n${secretWords}${valueWords}Show your work and its result to your human in your thread (reply, send_file). Finish with scout_finish({outcome}).`:`Household: Your calling bot is ${r.parent}. Task (bot-provided hypothesis; verify facts):\n${r.task}\nShow your work and its result to your human in your thread (reply, send_file). ${r.report==='pet'?`Your calling bot asked for the result too: once your human has seen it, offer it with parent_send; your human decides whether it passes.`:'The result is for your human only.'} Finish with scout_finish({outcome}). ${secretWords}${valueWords}Never put secrets in messages or files.`);
     this.log(`scout ${r.house}/${r.id} started`);
   }
   /**
@@ -755,7 +888,7 @@ export class Scouts {
    */
   async send(c:PetIdentity,id:string,text:unknown) {
     const r=this.parent(c,id);if(terminal(r.status))throw new HouseholdError("Scout has ended");
-    if(r.status==="waiting_approval")throw new HouseholdError("Scout has not started yet: your human has not pressed Run");
+    if(r.status==="waiting_approval")throw new HouseholdError(this.stages.has(r.id)?"Scout is still starting: your human pressed Run and it is getting ready; send it your message once it runs":"Scout has not started yet: your human has not pressed Run");
     if(typeof text!=="string"||!text.trim()||text.length>16000)throw new HouseholdError("text must contain 1–16000 characters");
     if((this.pending.get(r.id)??0)>=8)throw new HouseholdError("Too many pending owner decisions");
     // What reaches the scout is what its human can read: characters no one sees are removed, and the card says so.
@@ -765,8 +898,10 @@ export class Scouts {
     void this.choose(r,{house:r.house,pet:r.parent},cardText({title:`${html(pet)} wants to tell ${html(scout)}`,quote:{label:"Message",text:safe},cut:false,facts:clean.removed?[hiddenFact(clean.removed)]:[]}),"Pass","Drop",undefined,undefined,`Passed to ${scout}.`,"Dropped. Nothing of it was sent.",true)
       .then(passed=>{
         if(terminal(r.status))return;
-        if(passed)this.deps.send(r.house,r.id,`Household: From your calling bot ${r.parent}, passed by your human. Data about your task:\n${safe}`);
-        else this.toParent(r,`Household: your message to scout ${r.id} was not passed by your human. Nothing of it reached the scout.`);
+        if(!passed){this.toParent(r,`Household: your message to scout ${r.id} was not passed by your human. Nothing of it reached the scout.`);return;}
+        // Not kept (its send gate full while it starts): its calling bot is told, never left to think it arrived.
+        if(this.deps.send(r.house,r.id,`Household: From your calling bot ${r.parent}, passed by your human. Data about your task:\n${safe}`)===false)
+          this.toParent(r,`Household: your message to scout ${r.id} was passed by your human but not delivered: too many messages wait for it while it starts. Send it again once it runs.`);
       })
       .catch(()=>this.log(`scout ${r.house}/${r.id}: message from ${r.parent} not delivered`));
     this.activities.set(id,this.now());
@@ -1106,9 +1241,11 @@ export class Scouts {
   }
   /** The launch card, answered, says the scout was spawned, with a button that opens its thread. Once per run. */
   private spawned(r:ScoutRun){
-    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id))return;
+    // One that said its last word (ended before its thread was there) keeps it.
+    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id)||this.cardsFinal.has(r.id))return;
     this.announced.add(r.id);
-    void this.deps.rewrite(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>✅ Spawned new scout ${html(this.name(r))}</b>`,true).catch(()=>this.log(`scout ${r.house}/${r.id}: launch card not updated`));
+    // After every edit of the card before it (`cardEdit`): a late "getting ready" never covers the link.
+    this.cardEdit(r,()=>this.deps.rewrite!(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>✅ Spawned new scout ${html(this.name(r))}</b>`,true));
   }
   /** The calling pet's ended runs whose thread is still there: what `deleteThread` can take. */
   ended(c:PetIdentity){return this.runs.filter(r=>r.house===c.house&&!r.probe&&r.parent===c.pet&&terminal(r.status)&&!r.threadDeleted).map(r=>({id:r.id,scout:r.scout,title:this.name(r),status:r.status,...(r.outcome?{outcome:r.outcome}:{}),ended_at:r.endedAt}));}
@@ -1190,11 +1327,15 @@ export class Scouts {
    */
   private markEnded(r:ScoutRun,status:ScoutStatus){
     this.update(r,n=>{n.status=status;n.endedAt=this.now();n.cleanupPending=true;});
-    this.launches.delete(r.id);
+    this.launches.delete(r.id);this.startFailures.delete(r.id);this.stages.delete(r.id);
+    // Whatever waited at its send gate goes with it, never delivered (none once its task opened it).
+    this.deps.drop?.(r.house,r.id);
     if(status!=="done")for(const control of this.controls.get(r.id)??[])control.abort();
     const took=r.startedAt?` · ${since(r.endedAt!-r.startedAt)}`:"";
     const shown=this.cards.get(r.id)?.line??"";
     if(!shown.startsWith("❌"))this.card(r,status==="done"?`${r.outcome==="success"||!r.outcome?"✅":"⚠️"} Finished: ${r.outcome??"done"}${took}`:status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`);
+    // Its launch card, while it links to no thread yet, says it too, unless a path said why already (its last word).
+    if(status!=="done")this.announce(r,status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`,true);
     this.settle(r.id);
   }
   /**
@@ -1272,7 +1413,7 @@ export class Scouts {
   start(){this.timer=setInterval(()=>void this.tick().catch(()=>this.log("scout lifecycle check failed")),30_000);}
   async stop(){clearInterval(this.timer);for(const id of this.cards.keys())this.settle(id);for(const set of this.controls.values())for(const c of set)c.abort();for(const r of this.runs.filter(r=>!terminal(r.status)))await this.end(r,"cancelled").catch(()=>{});for(const id of [...this.secrets.keys()])this.retireSecrets(id);this.redactors.clear();for(const id of [...this.decisions.keys()])this.forgetRun(id);}
   /** What the service held of a run in memory, beyond its record: its decision, its values, its card. */
-  private forgetRun(id:string){this.decisions.delete(id);this.values.delete(id);this.cardTexts.delete(id);this.delivered.delete(id);for(const key of this.dropped)if(key.startsWith(`${id}:`))this.dropped.delete(key);}
+  private forgetRun(id:string){this.lost.delete(id);this.cardsFinal.delete(id);this.decisions.delete(id);this.values.delete(id);this.cardTexts.delete(id);this.delivered.delete(id);for(const key of this.dropped)if(key.startsWith(`${id}:`))this.dropped.delete(key);}
   /** Forgets run `id`'s secret values, told to `secretsRetired` first. */
   private retireSecrets(id:string){const values=this.secrets.get(id);if(values)try{this.deps.secretsRetired?.(values);}catch{/* the log's memory: never the run's end */}this.secrets.delete(id);}
 }

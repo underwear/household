@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { Duplex } from "node:stream";
 import net from "node:net";
 import type { Caller, SubjectRule } from "../../src/core/egress";
-import { parseAllowEntry, type Reach } from "../../src/core/network-policy";
+import { parseAllowEntry, type AllowEntry, type Reach } from "../../src/core/network-policy";
 import { startProxy, type ConnectLogEntry } from "../../src/infra/proxy-server";
 import { utilitySubject } from "../../src/app/credential-sources";
 import { waitFor } from "../helpers";
@@ -333,12 +334,291 @@ test("the identity seam is asked once per CONNECT, with its source and its heade
   expect(asked[0]!.header("proxy-authorization")).toBe("Bearer house-token");
 });
 
-test("plain HTTP (non-CONNECT) is denied", async () => {
+test("plain HTTP to any port but 80, and an origin-form request, are denied: only CONNECT or an absolute http:// request to port 80", async () => {
   useRules([String(echoPort)]);
-  const response = await request(`GET http://127.0.0.1:${echoPort}/ HTTP/1.1\r\nHost: x\r\n\r\n`);
+  const response = await request(`GET http://127.0.0.1:${echoPort}/secret-path HTTP/1.1\r\nHost: x\r\n\r\n`);
   expect(response).toStartWith("HTTP/1.1 403 Forbidden\r\n");
-  expect(response).toContain("Household: only CONNECT host:port is accepted");
-  expect(logs).toMatchObject([{ verdict: "DENY", method: "GET" }]);
+  expect(response).toContain("Household: only CONNECT host:port, or a plain http:// request to port 80, is accepted");
+  expect(logs).toMatchObject([{ verdict: "DENY", method: "GET", target: `127.0.0.1:${echoPort}` }]);
+  expect(JSON.stringify(logs)).not.toContain("secret-path"); // a path is never logged
+  for (const head of ["GET / HTTP/1.1\r\nHost: x\r\n\r\n", "GET https://127.0.0.1/ HTTP/1.1\r\n\r\n", "GET http://user:pw@127.0.0.1/ HTTP/1.1\r\n\r\n", "GET http://127.0.0.1/ HTTP/2\r\n\r\n"]) {
+    expect(await request(head)).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+  }
+});
+
+describe("plain HTTP on port 80 (amendment 8)", () => {
+  let plain: net.Server;
+  let plainProxyPort: number;
+  let origin: net.Server;
+  /** Each request as the origin server got it, whole. */
+  const got: string[] = [];
+  const plainLogs: ConnectLogEntry[] = [];
+  let plainRules: SubjectRule[] = [];
+  const plainOpened: string[] = [];
+  /** Whether the host cuts each connection it is told of (as for a revoked capability): nothing is opened then. */
+  let cut = false;
+  const allow = (entries: AllowEntry[], intercept: { host: string; port: number }[] = []) => {
+    plainRules = [{ subject: work, policy: { kind: "allowlist", allow: entries }, intercept }];
+    plainLogs.length = 0;
+    got.length = 0;
+  };
+  const send = (head: string, body = ""): Promise<string> => new Promise((resolve, reject) => {
+    const socket = net.connect(plainProxyPort, "127.0.0.1");
+    let received = "";
+    socket.on("data", (chunk) => { received += chunk.toString(); });
+    socket.on("close", () => resolve(received));
+    socket.on("error", reject);
+    socket.write(head + body);
+  });
+
+  beforeAll(async () => {
+    // An origin server: answers once it has the head and the body its Content-Length says, then closes.
+    origin = net.createServer({ allowHalfOpen: true }, (socket) => {
+      let data = "";
+      socket.on("data", (chunk) => {
+        data += chunk.toString("latin1");
+        const end = data.indexOf("\r\n\r\n");
+        if (end === -1) return;
+        const length = Number(/\r\ncontent-length: *(\d+)/i.exec(data.slice(0, end))?.[1] ?? 0);
+        if (data.length - end - 4 < length) return;
+        got.push(data);
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+      });
+    });
+    await new Promise<void>((resolve) => origin.listen(0, "127.0.0.1", resolve));
+    plain = await startProxy({
+      host: "127.0.0.1",
+      port: 0,
+      rules: () => plainRules,
+      identify: (caller) => (caller.header("proxy-authorization") === "Basic aG91c2Vob2xkOnRva2Vu" ? { house: "work", pet: "sibling" } : undefined),
+      identified: (socket, who, target) => { plainOpened.push(`${who.pet}:${target.host}:${target.port}`); if (cut) socket.destroy(); },
+      log: (entry) => plainLogs.push(entry),
+      timeouts: { headMs: 300, lingerMs: 150, connectMs: 300 },
+      resolve: async (host) => {
+        if (!dns[host]) throw new Error(`ENOTFOUND ${host}`);
+        return dns[host];
+      },
+      ownAddresses: () => [],
+      plainMaxBody: 64,
+      plainPort: port(origin),
+    });
+    plainProxyPort = port(plain);
+  });
+  afterAll(() => {
+    plain.close();
+    origin.close();
+  });
+  const AUTH = "Proxy-Authorization: Basic aG91c2Vob2xkOnRva2Vu\r\n";
+
+  test("an allowed absolute-form request goes on in origin form, under the same decision, its answer passed back; logged without its path", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    const response = await send(`GET http://127.0.0.1/news/today?city=andorra HTTP/1.1\r\nHost: wrong.example\r\n${AUTH}Accept: */*\r\n\r\n`);
+    expect(response).toStartWith("HTTP/1.1 200 OK\r\n");
+    expect(response).toEndWith("hello");
+    expect(got).toHaveLength(1);
+    const [line, ...headers] = got[0]!.split("\r\n\r\n")[0]!.split("\r\n");
+    expect(line).toBe("GET /news/today?city=andorra HTTP/1.1");
+    expect(headers).toEqual(["Host: 127.0.0.1", "Accept: */*", "Connection: close"]);
+    expect(plainLogs).toEqual([expect.objectContaining({ kind: "connect", verdict: "ALLOW", method: "GET", target: "127.0.0.1:80", plain: true, subject: work, pet: "sibling" })]);
+    expect(JSON.stringify(plainLogs)).not.toContain("andorra");
+    expect(plainOpened.at(-1)).toBe("sibling:127.0.0.1:80"); // bound to its capability, as a tunnel is
+    // An explicit :80 is the same request; any other port is refused before anything is judged.
+    expect(await send(`GET http://127.0.0.1:80/ HTTP/1.1\r\n${AUTH}\r\n`)).toStartWith("HTTP/1.1 200 OK");
+  });
+
+  test("a host the policy does not allow is refused, and so is one that resolves to a private address", async () => {
+    allow([{ host: "127.0.0.1", port: 443 }, { host: "*.example.net", port: 80, reach: "public" }]);
+    const denied = await send(`GET http://127.0.0.1/ HTTP/1.1\r\n${AUTH}\r\n`);
+    expect(denied).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+    expect(denied).toContain(NOT_ALLOWED);
+    expect(plainLogs).toMatchObject([{ verdict: "DENY", method: "GET", target: "127.0.0.1:80", policy: true }]);
+    plainLogs.length = 0;
+    const rebound = await send(`GET http://rebind.example.net/ HTTP/1.1\r\n${AUTH}\r\n`);
+    expect(rebound).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+    expect(plainLogs).toMatchObject([{ verdict: "DENY", target: "rebind.example.net:80" }]);
+    expect(got).toEqual([]);
+    // No credentials: asked for them, as for CONNECT.
+    expect(await send("GET http://127.0.0.1/ HTTP/1.1\r\n\r\n")).toStartWith("HTTP/1.1 407 Proxy Authentication Required\r\n");
+  });
+
+  test("Proxy-Authorization, the token header and the hop-by-hop headers are stripped; nothing is substituted, even on a host whose secret is filled in over HTTPS", async () => {
+    // The host is one the gateway intercepts over HTTPS (a secret's): over plain HTTP its placeholder stays as it is.
+    allow([{ host: "127.0.0.1", port: 80 }], [{ host: "127.0.0.1", port: 80 }]);
+    const head = `POST http://127.0.0.1/form HTTP/1.1\r\n${AUTH}X-Household-Token: token-of-the-bot\r\nConnection: keep-alive, X-Drop-Me\r\nX-Drop-Me: 1\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nTE: trailers\r\nUpgrade: websocket\r\nAuthorization: Bearer household-secret-github\r\nContent-Length: 11\r\n\r\n`;
+    const response = await send(head, "token=house");
+    expect(response).toStartWith("HTTP/1.1 200 OK\r\n");
+    const sent = got[0]!;
+    const headers = sent.split("\r\n\r\n")[0]!.split("\r\n").slice(1);
+    expect(headers).toEqual(["Host: 127.0.0.1", "Authorization: Bearer household-secret-github", "Content-Length: 11", "Connection: close"]);
+    expect(sent.split("\r\n\r\n")[1]).toBe("token=house");
+    expect(sent).not.toMatch(/proxy-authorization|x-household-token|keep-alive|x-drop-me|upgrade|\bte:/i);
+  });
+
+  test("a body over the bound, or of unknown length, is refused before anything is sent; one within it goes whole and nothing after it", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    const big = await send(`POST http://127.0.0.1/ HTTP/1.1\r\n${AUTH}Content-Length: 65\r\n\r\n`, "x".repeat(65));
+    expect(big).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+    expect(big).toContain("Content-Length within the limit");
+    const chunked = await send(`POST http://127.0.0.1/ HTTP/1.1\r\n${AUTH}Transfer-Encoding: chunked\r\n\r\n`, "5\r\nhello\r\n0\r\n\r\n");
+    expect(chunked).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+    expect(got).toEqual([]);
+    // A second request pipelined right after the body: refused, nothing sent.
+    const pipelined = await send(`POST http://127.0.0.1/ HTTP/1.1\r\n${AUTH}Content-Length: 4\r\n\r\n`, "abcdGET http://127.0.0.1/again HTTP/1.1\r\n\r\n");
+    expect(pipelined).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+    expect(got).toEqual([]);
+    // Within it: its body exactly; what the caller sends after it, later, is read and dropped, never sent.
+    const later = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(plainProxyPort, "127.0.0.1");
+      let received = "";
+      socket.on("data", (chunk) => { received += chunk.toString(); });
+      socket.on("close", () => resolve(received));
+      socket.on("error", reject);
+      socket.write(`POST http://127.0.0.1/ HTTP/1.1\r\n${AUTH}Content-Length: 4\r\n\r\nab`);
+      setTimeout(() => socket.write("cdGET http://127.0.0.1/again HTTP/1.1\r\n\r\n"), 30);
+    });
+    expect(later).toStartWith("HTTP/1.1 200 OK");
+    expect(got).toHaveLength(1);
+    expect(got[0]!.split("\r\n\r\n")[1]).toBe("abcd");
+  });
+
+  test("duplicate Content-Length lines, a bare LF in a header, a folded header line: refused, nothing sent", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    const smuggled = "GET /second HTTP/1.1\r\nHost: other-vhost.example\r\n\r\n";
+    const heads = [
+      `POST http://127.0.0.1/ HTTP/1.1\r\n${AUTH}Content-Length: 0\r\nContent-Length: ${smuggled.length}\r\n\r\n${smuggled}`,
+      `POST http://127.0.0.1/ HTTP/1.1\r\n${AUTH}Content-Length: 4\r\nContent-Length: 4\r\n\r\nabcd`,
+      `GET http://127.0.0.1/ HTTP/1.1\r\n${AUTH}X-A: 1\nHost: other-vhost.example\nTransfer-Encoding: chunked\r\n\r\n`,
+      `GET http://127.0.0.1/ HTTP/1.1\r\n${AUTH}X-A: 1\r\n Host: other-vhost.example\r\n\r\n`,
+    ];
+    for (const head of heads) expect(await send(head)).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+    expect(got).toEqual([]);
+  });
+
+  test("a request with userinfo in its URL is refused, and its log line names the host alone", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    expect(await send(`GET http://admin:hunter2@127.0.0.1/ HTTP/1.1\r\n${AUTH}\r\n`)).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+    expect(plainLogs).toMatchObject([{ verdict: "DENY", target: "127.0.0.1" }]);
+    expect(JSON.stringify(plainLogs)).not.toContain("hunter2");
+    expect(JSON.stringify(plainLogs)).not.toContain("admin");
+    expect(got).toEqual([]);
+  });
+
+  test("once the request is whole its upstream side is ended, and after the answer both legs are let go, a caller that never closes too", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    // An origin that answers only once the request's side has ended (its FIN), and says when its connection closed.
+    const closed: string[] = [];
+    const strict = net.createServer({ allowHalfOpen: true }, (socket) => {
+      socket.on("data", () => {});
+      socket.on("end", () => { closed.push("origin saw the end of the request"); socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); });
+      socket.on("close", () => closed.push("origin closed"));
+    });
+    await new Promise<void>((resolve) => strict.listen(0, "127.0.0.1", resolve));
+    const proxy2 = await startProxy({ host: "127.0.0.1", port: 0, rules: () => plainRules, identify: () => ({ house: "work", pet: "sibling" }), log: () => {}, timeouts: { headMs: 300, lingerMs: 100, connectMs: 300 }, resolve: async () => [], ownAddresses: () => [], plainPort: port(strict) });
+    try {
+      // A caller that keeps its side open (it never sends its FIN): it gets the whole answer and its end, and the proxy
+      // lets its connection go all the same.
+      const socket = net.connect({ port: port(proxy2), host: "127.0.0.1", allowHalfOpen: true });
+      let received = "", ended = false;
+      socket.on("data", (chunk) => { received += chunk.toString(); });
+      socket.on("end", () => { ended = true; });
+      socket.write("GET http://127.0.0.1/ HTTP/1.1\r\nAccept: */*\r\n\r\n");
+      await waitFor(() => ended);
+      expect(received).toStartWith("HTTP/1.1 200 OK");
+      expect(received).toEndWith("ok");
+      await waitFor(() => closed.includes("origin closed"));
+      expect(closed[0]).toBe("origin saw the end of the request");
+      const connections = () => new Promise<number>((resolve) => proxy2.getConnections((_error, count) => resolve(count)));
+      let open = await connections();
+      for (let tries = 0; open > 0 && tries < 50; tries++) { await Bun.sleep(20); open = await connections(); }
+      expect(open).toBe(0);
+      socket.destroy();
+    } finally {
+      proxy2.close();
+      strict.close();
+    }
+  });
+
+  /** Two in-memory half-open ends of one connection: what one writes the other reads; one's end is the other's EOF. */
+  const halfOpenPair = (): [Duplex, Duplex] => {
+    let a!: Duplex, b!: Duplex;
+    const end = (peer: () => Duplex) => new Duplex({ allowHalfOpen: true, read() {}, write(chunk, _encoding, done) { peer().push(chunk); done(); }, final(done) { peer().push(null); done(); } });
+    a = end(() => b); b = end(() => a);
+    return [a, b];
+  };
+  /**
+   * One plain request through the proxy with both legs in memory (half-open, as TCP is): `caller` gets the proxy's side
+   * of the caller's connection, `origin` the origin's side of the upstream once it is made. Resolves with both ends.
+   */
+  const throughMemory = async (origin: (end: Duplex, head: string) => void) => {
+    const [caller, proxySide] = halfOpenPair();
+    let upstream: Duplex | undefined;
+    const connect = spyOn(net, "connect").mockImplementation((() => {
+      const [originEnd, proxyUp] = halfOpenPair();
+      upstream = proxyUp;
+      Object.assign(proxyUp, { setTimeout: () => proxyUp });
+      let head = "";
+      originEnd.on("data", (chunk: Buffer) => { const first = !head.includes("\r\n\r\n"); head += chunk.toString(); if (first && head.includes("\r\n\r\n")) origin(originEnd, head); });
+      queueMicrotask(() => proxyUp.emit("connect"));
+      return proxyUp;
+    }) as never);
+    plain.emit("connection", proxySide);
+    return { caller, proxySide, upstream: () => upstream!, restore: () => connect.mockRestore() };
+  };
+  const read = (end: Duplex) => { let got = ""; end.on("data", (chunk: Buffer) => { got += chunk.toString(); }); return () => got; };
+
+  test("a final answer before the body (a 417 to Expect: 100-continue): passed on, and both half-open legs are finished and let go", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    const legs = await throughMemory((origin) => { origin.end("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); });
+    try {
+      const got = read(legs.caller);
+      let callerEnded = false;
+      legs.caller.on("end", () => { callerEnded = true; legs.caller.end(); }); // the caller sends no body, and ends its side
+      legs.caller.write(`POST http://127.0.0.1/upload HTTP/1.1\r\n${AUTH}Expect: 100-continue\r\nContent-Length: 4\r\n\r\n`);
+      await waitFor(() => callerEnded);
+      expect(got()).toStartWith("HTTP/1.1 417 Expectation Failed\r\n");
+      await waitFor(() => legs.proxySide.destroyed && legs.upstream().destroyed, 2000);
+      expect(legs.upstream().writableEnded).toBe(true); // the request's side was finished, not left open
+      expect(legs.proxySide.writableEnded).toBe(true);
+    } finally { legs.restore(); }
+  });
+
+  test("an upload cut short by the caller: the origin is told (its request's side ends), its answer still reaches the caller, both legs let go", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    let body = "";
+    const legs = await throughMemory((origin, head) => {
+      body = head.slice(head.indexOf("\r\n\r\n") + 4);
+      origin.on("data", (chunk: Buffer) => { body += chunk.toString(); });
+      origin.on("end", () => origin.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"));
+    });
+    try {
+      const got = read(legs.caller);
+      let callerEnded = false;
+      legs.caller.on("end", () => { callerEnded = true; });
+      legs.caller.write(`POST http://127.0.0.1/upload HTTP/1.1\r\n${AUTH}Content-Length: 4\r\n\r\nab`);
+      await Bun.sleep(20);
+      legs.caller.end(); // two of its four bytes, then its end
+      await waitFor(() => callerEnded);
+      expect(got()).toStartWith("HTTP/1.1 400 Bad Request\r\n");
+      expect(got()).toEndWith("bad");
+      expect(body).toBe("ab");
+      await waitFor(() => legs.proxySide.destroyed && legs.upstream().destroyed, 2000);
+    } finally { legs.restore(); }
+  });
+
+  test("CONNECT to port 80 is still a tunnel, judged as before", async () => {
+    allow([{ host: "127.0.0.1", port: 80 }]);
+    // Allowed and about to be opened as a tunnel (the host told of it, as for any tunnel), never taken for a plain
+    // request; the host cuts it there, so nothing is connected to this machine's port 80.
+    cut = true;
+    try {
+      const tunnel = await send(`CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n${AUTH}\r\n`);
+      expect(tunnel).not.toContain("only CONNECT");
+      expect(plainOpened.at(-1)).toBe("sibling:127.0.0.1:80");
+      await waitFor(() => plainLogs.length > 0);
+      expect(plainLogs).toMatchObject([{ verdict: "DENY", method: "CONNECT", target: "127.0.0.1:80", reason: "the caller's capability was revoked" }]);
+      expect(plainLogs[0]).not.toHaveProperty("plain");
+    } finally { cut = false; }
+  });
 });
 
 test("a half-closed client still gets the upstream's reply", async () => {

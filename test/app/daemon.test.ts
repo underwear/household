@@ -4454,9 +4454,15 @@ test("a scout's subject is published as approved: its hosts and its harness's pr
     await waitFor(() => rule() !== undefined);
     expect(rule()!.policy.allow.map((entry) => `${entry.host}:${entry.port}`)).toEqual(["meter.example.com:443", "api.anthropic.com:443"]);
     expect(rule()!.policy.allow.every((entry) => entry.reach === "public")).toBe(true);
-    // No install step, no install hosts: what runs before its agent is the /work link alone.
+    // No install step, no install hosts, nothing run before its agent (its image holds its tools and its /work link),
+    // no guest services and no Docker disk: its harness's standard scout image as made ready, off the reload queue.
     const spec = runtime.specs.find((each) => each.labels?.["household.pet"]?.startsWith("scout-"))!;
-    expect(spec.environmentSetup).toBe('set -e\nln -sfn "$HOME/work" /work 2>/dev/null || sudo -n ln -sfn "$HOME/work" /work\n');
+    expect(spec.image).toBe("household-scout-claude-code-tmux");
+    expect(spec.environmentSetup).toBeUndefined();
+    expect(spec.environmentOnStart).toBeUndefined();
+    expect(spec.noEnvironmentPhases).toBe(true);
+    expect(spec.noGuestServices).toBe(true);
+    expect(spec.mounts?.some((mount) => mount.type === "disk")).toBe(false);
     expect(spec.afterSetup).toBeUndefined();
   } finally {
     await daemon.stop();
