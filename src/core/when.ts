@@ -5,7 +5,8 @@
 
 /** A moment as given: milliseconds, or an ISO string. */
 export type Moment = number | string;
-const millis = (at: Moment) => (typeof at === "number" ? at : Date.parse(at));
+/** Its milliseconds when a Date can hold them (±8.64e15, a finite number past them included: NaN then), else NaN. */
+const millis = (at: Moment) => new Date(typeof at === "number" ? at : Date.parse(at)).getTime();
 
 const parts = (at: number, options: Intl.DateTimeFormatOptions, timeZone?: string) => {
   const found: Partial<Record<Intl.DateTimeFormatPartTypes, string>> = {};

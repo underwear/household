@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { dirname, join } from "node:path";
 import { householdFixture } from "../app/household-fixture";
+import { dayWords } from "../../src/core/when";
 
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
 // The CLI writes days in its machine's time zone; `bun test` runs this file in UTC whatever TZ the machine has, so a
@@ -23,7 +24,7 @@ test("house ls shows when each key and secret was added and replaced: the API's 
     expect((await f.api("PATCH", "/api/keys/fake", { value: "sk-ant-api03-fixture-key-replaced" }))?.status).toBe(200);
     const keys = (await f.api("GET", "/api/keys"))!.body as { name: string; createdAt: number | null; updatedAt: number | null }[];
     const secrets = (await f.api("GET", "/api/houses/work/secrets"))!.body as { name: string; createdAt: number | null; updatedAt: number | null }[];
-    const day = (at: number | null) => new Date(at!).toLocaleDateString("en-CA", { timeZone: zone });
+    const day = (at: number | null) => dayWords(at!, zone); // in English, «3 Dec 2026» (QA m6)
     const key = keys.find((each) => each.name === "fake")!, secret = secrets.find((each) => each.name === "github")!;
     // The key was there before Household first looked: when it was added is not known, when it was replaced is.
     expect([key.createdAt, typeof key.updatedAt]).toEqual([null, "number"]);

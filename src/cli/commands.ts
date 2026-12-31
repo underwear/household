@@ -1,5 +1,5 @@
 import { normalizeCommand } from "./terminology";
-import { momentWords } from "../core/when";
+import { dayWords, momentWords } from "../core/when";
 import { readFileSync } from "node:fs";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { formatLogLine, formatLogTime, LOG_KINDS, readLog, type LogFilter, type LogKind, type LogPage } from "../app/household-log";
@@ -187,8 +187,8 @@ export function laterLine(plugins: readonly { id?: string; label: string }[], re
   return `${named} ${one ? "is" : "are"} off: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} next on (${pending})`;
 }
 
-/** A date as the CLI writes it: the day, in this machine's time zone (2026-12-03). */
-const cliDay = (at: number) => new Date(at).toLocaleDateString("en-CA");
+/** A date as the CLI writes it: the day, in English, in this machine's time zone («3 Dec 2026», `dayWords`). */
+const cliDay = (at: number) => dayWords(at);
 
 /**
  * When each key and secret was added and last replaced, in words, from the API the admin reads (only the running

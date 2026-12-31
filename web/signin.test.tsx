@@ -213,6 +213,8 @@ test("a sign-in's token end and its last day: always with the date, in English, 
   expect(line({ expiresAt: 0 })).not.toContain("token");
   // Its last day in English whatever the browser's language: «sign in again by 25 Jan 2027».
   expect(line({ expiresAt: 0, endsAt: new Date(2027, 0, 25, 12, 0).getTime() })).toContain("sign in again by 25 Jan 2027");
+  // A finite expiry past what a Date holds (GPT 6): the line still renders, with the fallback.
+  expect(line({ expiresAt: 8_640_000_000_000_001 })).toContain("token until an unknown time");
   // A key's or a secret's dates the same way: «added 28 Dec 2026», never the browser's «28 дек. 2026 г.».
   expect(credentialDates(new Date(2026, 11, 28, 12, 0).getTime(), null)).toBe("added 28 Dec 2026");
 });

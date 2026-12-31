@@ -14,3 +14,13 @@ test("QA m6: dates in English with the date always there, a time always with its
   expect(momentWords("not a date")).toBe("an unknown time");
   expect(dayWords(Number.NaN)).toBe("an unknown time");
 });
+
+test("QA m6 (GPT 6): a finite moment past what a Date holds gives the fallback, never a RangeError; the bounds themselves are dates", () => {
+  const MAX = 8_640_000_000_000_000;
+  expect(dayWords(MAX, "UTC")).toBe("13 Sep 275760");
+  expect(dayWords(-MAX, "UTC")).toMatch(/^20 Apr \d+$/); // a date (its era aside), not the fallback
+  for (const past of [MAX + 1, -MAX - 1, Number.MAX_VALUE]) {
+    expect(dayWords(past)).toBe("an unknown time");
+    expect(momentWords(past)).toBe("an unknown time");
+  }
+});
