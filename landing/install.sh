@@ -155,7 +155,9 @@ elif [ -n "$unsure" ]; then
 fi
 if [ -n "$previous" ] && [ "$was" != "$tag" ]; then
   note "If Household is running, it keeps the release it started from. Restart it to use $tag:"
-  say "  Ctrl-C where it runs and \`$house_cmd start\` again, or restart its service."
+  say "  \`$house_cmd service restart\` if it runs as a login service; otherwise stop it (\`$house_cmd stop\` if setup started"
+  say "  it in the background, Ctrl-C where it runs in a terminal), then \`$house_cmd start\`. One of a release without"
+  say "  \`house stop\` isn't stopped by it: Ctrl-C where it runs, or SIGTERM to its process (the same graceful stop)."
 fi
 
 # `house onboard` opens the browser's setup in a release that has `--cli` for the terminal's; an older one asks in the

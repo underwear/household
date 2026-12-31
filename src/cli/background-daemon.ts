@@ -1,4 +1,5 @@
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { callControl } from "../infra/control-socket";
@@ -94,22 +95,67 @@ export async function ensureDaemon({ up, start, log, say, quiet = false, timeout
 /** Where a Household started in the background by `house onboard` writes what it says. */
 export const daemonLog = (stateDir: string) => join(stateDir, "daemon.log");
 
-/** What `startDetached` spawns with: Bun's own (`Bun.spawn`), or a test's. */
-export type Spawner = (command: string[], options: { stdin: "ignore"; stdout: number; stderr: number; env: Record<string, string | undefined>; detached: true }) => { unref(): void };
+/**
+ * What `startDetached` spawns with: Bun's own (`Bun.spawn`), or a test's. Its stdio: no stdin, the log twice, and the
+ * mark of Household's own background start as descriptor 3 (`BACKGROUND_MARK`).
+ */
+export type Spawner = (command: string[], options: { stdio: ["ignore", number, number, number]; env: Record<string, string | undefined>; detached: true }) => { unref(): void };
+
+/**
+ * The mark of Household's own background start: the one line `startDetached` hands the `house start` it spawns, and
+ * only it, as descriptor 3, a file of its own already unlinked (written, opened to be read, removed before the spawn).
+ * It is bound to that one spawn: no environment value (which every child inherits, whatever deletes it), no file by
+ * name. `house start` reads it once and closes it (`takeBackgroundMark`), so nothing it starts has it.
+ */
+export const BACKGROUND_MARK = "household-background-start\n";
+
+/**
+ * Whether descriptor `fd` (3) is Household's background mark: a regular file (never a pipe, a socket or a terminal,
+ * which could block or be someone else's: a service's socket activation passes one there) holding exactly its line.
+ * Read once from its start, bounded, then closed when it is a file, so nothing this process starts inherits it.
+ */
+export function takeBackgroundMark(fd = 3): boolean {
+  let file: boolean;
+  try { file = fstatSync(fd).isFile(); } catch { return false; }
+  if (!file) return false;
+  try {
+    const bytes = Buffer.alloc(BACKGROUND_MARK.length + 1);
+    const read = readSync(fd, bytes, 0, bytes.length, 0);
+    return bytes.subarray(0, read).toString("utf8") === BACKGROUND_MARK;
+  } catch { return false; } finally {
+    try { closeSync(fd); } catch { /* closed already */ }
+  }
+}
+
+/** How `house start` was started: a terminal (whatever else), Household's own background start (its mark), or else. */
+export function launchOf(terminal: boolean, marked: boolean): "background" | "terminal" | "other" {
+  return terminal ? "terminal" : marked ? "background" : "other";
+}
 
 /**
  * `house start` as this command was run (the compiled `house` as `[execPath, "start"]`, or in a checkout
  * `[bun, <main.ts, absolute>, "start"]`), detached from this terminal, its output appended to its log in the state folder
- * (made first, 0700, as `house start` makes it, on a first run; the log 0600): Household runs on after `house onboard` ends.
+ * (made first, 0700, as `house start` makes it, on a first run; the log 0600): Household runs on after `house onboard`
+ * ends. It is handed the background mark as descriptor 3 (`BACKGROUND_MARK`).
  */
 export function startDetached({ execPath, argv, env, stateDir, spawn = (command, options) => Bun.spawn(command, options) }: { execPath: string; argv: readonly string[]; env: Record<string, string | undefined>; stateDir: string; spawn?: Spawner }): void {
   const script = argv[1];
   const command = script && /\.[cm]?[jt]s$/.test(script) ? [execPath, resolve(script), "start"] : [execPath, "start"];
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const out = openSync(daemonLog(stateDir), "a", 0o600);
+  // The mark: a file of its own (exclusive, 0600) written, opened to be read, and removed before the spawn, so only the
+  // descriptor handed to this one child is left of it.
+  const markFile = join(stateDir, `.background-mark-${randomBytes(8).toString("hex")}`);
+  let mark: number | undefined;
   try {
-    spawn(command, { stdin: "ignore", stdout: out, stderr: out, env, detached: true }).unref();
+    const writing = openSync(markFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    try { writeSync(writing, BACKGROUND_MARK); } finally { closeSync(writing); }
+    mark = openSync(markFile, constants.O_RDONLY);
+    rmSync(markFile, { force: true });
+    spawn(command, { stdio: ["ignore", out, out, mark], env, detached: true }).unref();
   } finally {
+    rmSync(markFile, { force: true });
+    if (mark !== undefined) closeSync(mark);
     closeSync(out);
   }
 }

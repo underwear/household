@@ -104,7 +104,7 @@ export async function update(options: UpdateOptions = {}, env: Record<string, st
     for (const old of readdirSync(releases)) if (old !== tag && join("releases", old) !== previous) rmSync(join(releases, old), { recursive: true, force: true });
     log(`✓ Household ${tag} installed (${previous.replace("releases/", "")} kept, to go back to)`);
     if (!(await options.restartService?.(join(releases, tag, "bin", "house")))) {
-      log("Restart Household to run it: `house service restart` if it runs as a login service (https://agents-household.dev/docs/operating/#run-it-in-the-background), or Ctrl-C and `house start`. It migrates and backs up on start.");
+      log("Restart Household to run it: `house service restart` if it runs as a login service (https://agents-household.dev/docs/operating/#run-it-in-the-background), or stop it (`house stop` for one Household started in the background, Ctrl-C in its terminal; one of a release without `house stop`: Ctrl-C, or SIGTERM to its process) and `house start`. It migrates and backs up on start.");
     }
     return { tag, changed: true };
   } finally {

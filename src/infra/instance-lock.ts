@@ -102,7 +102,7 @@ export function lockHolder(stateDir: string, { boot = bootTime, pidState: stateO
 }
 
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
-const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
+export const heldBy = (state: { holder: string; pid: number }) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
   : state.holder === "signin" ? `\`house key rm\` is removing a key's sign-in (pid ${state.pid}): wait for it to finish (Household can start once it has)`
   : state.holder === "cli" ? `a \`house\` command is changing the config (pid ${state.pid}): wait for it to finish (Household can start once it has)`
   : `\`house ${state.holder}\` is running (pid ${state.pid}): wait for it to finish${state.holder === "export" ? " (Household can start once it has)" : ""}`);

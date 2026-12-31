@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { homedir, tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
@@ -48,7 +49,7 @@ import { accountOf, machineLoginService } from "../app/login-service";
 import { installedHouse } from "../infra/release";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
-import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
+import { daemonLog, launchOf, takeBackgroundMark, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -57,7 +58,9 @@ import { editOrRoute, type EditPlan } from "../app/config-writes";
 import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "./stores";
 import type { WriteGate } from "../infra/config-store";
 import { restoreMarkerProblem } from "../app/migrate-restore";
-import { holdInstanceLock } from "../infra/instance-lock";
+import { holdInstanceLock, lockHolder, pidState } from "../infra/instance-lock";
+import { askLaunch, askToStop, probeSocket, serviceCheck, STOP_USAGE, stopHousehold, type StopCommandDeps } from "./stop";
+import { checkedInstalledServices, checkedSystemServices } from "../infra/service-units";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
@@ -83,6 +86,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  step by step in the terminal instead (a sign-in, a workspace, a channel, a bot), and at
                                  its end offers to run Household when you log in (house service install; --yes: not asked)
   house start                    run the daemon in the foreground (stops on Ctrl-C or SIGTERM)
+${STOP_USAGE}
   house status                   daemon state, network subjects, bots, kept VMs and deletions
   house dashboard [--no-open]    sign in to the web UI: prints a one-time link (60 s) and opens it in the browser
   house reload                   check the config, then apply it to the running daemon
@@ -325,7 +329,8 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
     daemonUp: async () => (await callControl(paths.socket, "/status")) !== undefined,
     ensureDaemon: ensure,
     notifyDaemon: () => notifyDaemon(paths),
-    startDaemon: () => runDaemon(paths),
+    // The end of `house onboard --cli` in its terminal (it runs only in one): Ctrl-C stops it.
+    startDaemon: () => runDaemon(paths, undefined, { launch: "terminal" }),
     // Run when the owner logs in, offered at the end (`house service install`'s own path); never with --yes.
     ...(loginService ? { loginService } : {}),
   });
@@ -347,6 +352,29 @@ function serviceCommands(paths: Paths): ServiceCommandDeps {
     state: () => Promise.race([daemonState(paths.socket).catch(() => undefined), Bun.sleep(5_000).then(() => undefined)]),
     asking: { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), ask: (question) => consoleTerminal().ask(question) },
     say, note, sayJson,
+    exitCode: (code) => { process.exitCode = code; },
+  };
+}
+
+/** What `house stop` runs with: this state folder's lock and control socket, this machine's login service (read only). */
+function stopCommands(paths: Paths): StopCommandDeps {
+  const service = serviceCommands(paths);
+  return {
+    paths: { configFile: resolve(paths.configFile), stateDir: resolve(paths.stateDir) },
+    holder: () => lockHolder(paths.stateDir),
+    alive: (pid) => pidState(pid) === "alive",
+    probe: () => probeSocket(paths.socket),
+    launch: () => askLaunch(paths.socket),
+    // The login service's own discovery, as `house service status` reads it: its status, the user's and the system's
+    // service folders. Read only.
+    services: () => serviceCheck(resolve(paths.stateDir), {
+      home: async () => (await accountOf(process.platform, process.getuid?.() ?? 0))?.home,
+      status: async () => (await service.local()).status(),
+      installed: (home) => checkedInstalledServices(home, process.platform),
+      system: () => checkedSystemServices(process.platform),
+    }),
+    ask: (request) => askToStop(paths.socket, request),
+    say,
     exitCode: (code) => { process.exitCode = code; },
   };
 }
@@ -427,7 +455,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
   // backup lock that is committing (cut off midway) stays, for `--abandon` or a rerun.
   await withBackupLocks(paths.stateDir, "import", async (lock) => {
     if ((await callControl(paths.socket, "/status")) !== undefined) {
-      throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then import");
+      throw new HouseholdError("the daemon is running: stop it first (Ctrl-C where it runs, or house stop for one Household started in the background), then import");
     }
     // Nothing else goes in the state dir before the import has checked everything (a refusal leaves it as it was).
     await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: say, lock }, file, { force, signal }), { outside: true });
@@ -437,7 +465,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
 /** `house import --abandon`: puts back what a restore cut off midway moved aside (the daemon stopped). */
 async function abandon(paths: Paths, yes: boolean): Promise<void> {
   if ((await callControl(paths.socket, "/status")) !== undefined) {
-    throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then abandon");
+    throw new HouseholdError("the daemon is running: stop it first (Ctrl-C where it runs, or house stop for one Household started in the background), then abandon");
   }
   // The daemon's lock first (no start while it puts things back), then the backup lock, which `abandonImport` takes.
   const instance = await holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
@@ -598,7 +626,12 @@ async function main(argv: string[]): Promise<void> {
   const [givenCommand, ...givenArgs] = positionals;
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
-  if (command === "start" && args.length === 0) return runDaemon(paths);
+  if (command === "start" && args.length === 0) {
+    // The mark read (and its descriptor closed) whatever else: a terminal start is one in a terminal.
+    const marked = takeBackgroundMark();
+    return runDaemon(paths, undefined, { launch: launchOf(Boolean(process.stdout.isTTY || process.stdin.isTTY), marked) });
+  }
+  if (command === "stop" && args.length === 0) return stopHousehold(stopCommands(paths));
   if (command === "onboard" && args.length === 0) {
     // In the browser: Household started when it is not, then its setup opened with a one-time sign-in link.
     if (!values.cli) {
