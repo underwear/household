@@ -335,6 +335,12 @@ export interface DaemonDeps {
    * takes over. None: refused.
    */
   stopSelf?: () => void;
+  /**
+   * How this daemon was started (`runDaemon`'s `launch`): `background`, only by Household's own background start
+   * (`startDetached`: onboarding, a failed service install's recovery); `terminal`, in a terminal; `other`, anything
+   * else (a service, a script). `house stop` stops only a `background` one (`/stop` with `reason: "house-stop"`).
+   */
+  launch?: DaemonLaunch;
   plugins?: {
     bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number; leaseCap?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
@@ -451,6 +457,23 @@ export function stopRefusal(body: unknown, own: { pid: number; started?: string;
     return `this Household runs with config ${own.configFile} and state ${own.stateDir}, not the ones asked for (${asked.configFile}, ${asked.stateDir}): nothing was stopped`;
   }
   return undefined;
+}
+
+/** How a daemon was started (`DaemonDeps.launch`). */
+export type DaemonLaunch = "background" | "terminal" | "other";
+
+/** `/launch`: this daemon's pid, its lock's start, and how it was started. */
+export interface LaunchReport { pid: number; started?: string; launch: DaemonLaunch }
+
+/** The reason `house stop` gives on `/stop`: refused by a daemon Household didn't start in the background itself. */
+export const HOUSE_STOP_REASON = "house-stop";
+
+/** Why `house stop` (`/stop` with its reason) doesn't stop a daemon started as `launch`; none for a background one. */
+export function houseStopRefusal(body: unknown, launch: DaemonLaunch): string | undefined {
+  if ((body as { reason?: unknown } | null | undefined)?.reason !== HOUSE_STOP_REASON || launch === "background") return undefined;
+  return launch === "terminal"
+    ? "this Household runs in a terminal: house stop stops only a Household that Household started in the background; stop it with Ctrl-C where it runs. Nothing was stopped"
+    : "this Household wasn't started in the background by Household (a service, a script): house stop doesn't stop it; stop it the way it was started. Nothing was stopped";
 }
 
 export interface SendRequest {
@@ -3945,11 +3968,18 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       if (!deps.stopSelf) throw new HouseholdError("this Household can't be stopped from here");
       // Only the Household the owner confirmed: its pid, its lock's start, its config and state folders. Another one
       // (a daemon started since, under the same socket; one run with other folders) refuses before anything stops.
-      const refusal = stopRefusal(body, { pid: process.pid, started: lockHolder(deps.paths.stateDir)?.started, configFile: resolve(deps.paths.configFile), stateDir: resolve(deps.paths.stateDir) });
+      const refusal = stopRefusal(body, { pid: process.pid, started: lockHolder(deps.paths.stateDir)?.started, configFile: resolve(deps.paths.configFile), stateDir: resolve(deps.paths.stateDir) })
+        // `house stop`'s own check, whatever its CLI checked: only a daemon Household started in the background itself.
+        ?? houseStopRefusal(body, deps.launch ?? "other");
       if (refusal) return Response.json({ error: refusal }, { status: 409 });
       const stop = deps.stopSelf;
       setImmediate(stop);
       return { stopping: true };
+    },
+    /** How this daemon was started, with its pid and its lock's start (`house stop` asks before it stops one). */
+    "/launch": async (): Promise<LaunchReport> => {
+      const started = lockHolder(deps.paths.stateDir)?.started;
+      return { pid: process.pid, ...(started === undefined ? {} : { started }), launch: deps.launch ?? "other" };
     },
     /** A one-time sign-in link for the web UI (`house dashboard`). */
     "/dashboard": async (): Promise<DashboardLink> => {
@@ -4459,7 +4489,7 @@ export interface DaemonServices {
   petTokens: NonNullable<DaemonDeps["petTokens"]>;
 }
 
-export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths), options: { quickStopMs?: number; stopBoundMs?: number } = {}): Promise<void> {
+export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths), options: { quickStopMs?: number; stopBoundMs?: number; launch?: DaemonLaunch } = {}): Promise<void> {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   // One daemon per state dir, decided before anything of it is read or written: a second start fails here, before the
   // database opens (its migration and the backup before it, every service's constructor), and changes nothing. So does
@@ -4630,6 +4660,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       loginService: { status: async () => (await (loginService ??= machineLoginService({ platform: process.platform, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), fallbackHome: homedir() }))).status() },
       // `house stop`, and `house service install`'s stop of a Household running outside the service: as a signal does.
       stopSelf: () => onSignal("asked to stop over the control socket (house stop or house service install)"),
+      launch: options.launch ?? "other",
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {

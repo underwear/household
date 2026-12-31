@@ -392,27 +392,23 @@ Decisions (refuse rather than track):
   effective config and state folders (`StopIdentity`); the daemon compares them with its own (`stopRefusal`) and
   answers 409 before anything stops when they differ (another daemon started since under the same socket, one run with
   other folders).
-- **`house stop`** (`cli/stop.ts`) is the same `/stop`, with the identity of the lock's holder (its pid, its lock's
-  start, the CLI's folders; the daemon refuses a start it can't check), then a wait until the lock no longer names that
-  pid and start and the process has exited (`STOP_GONE_MS`: the hard stop's 120 s and a margin); past it, what still
-  runs is said, exit 1. A lost answer is asked once more (a refusal then is said at once); still unclear, the stop is
-  unconfirmed until the exit is seen. A `kill` command is suggested only for a pid the daemon itself confirmed. With
-  no lock, "not running" needs proof (`probeSocket`, bounded and aborted: no socket or a refused connection); an error
-  status or a hang is exit 1. It asks only when sure nothing supervises that Household (`LoginService.supervising`,
-  reads only): its own job running it, or loaded (systemd: running) for this state folder while one outside it holds the
-  lock; any service file of `house start` for this state folder, the user's or the system's (a system LaunchDaemon is
-  in no `launchctl list` of the user's), any whose command isn't read, and any it can't read unless its manager has a
-  command for it under the file's name that never names `house` (`Supervisor.commandOf`: a VPN's root-only plist);
-  then `Supervisor.supervision`, the process's own supervisor, itself or a wrapper above it (launchd: a user job at the
-  pid or a parent, up to pid 1, from `launchctl list` and `ps`, refused when its command names `house`, unknown when
-  it doesn't, skipped when it is an app Launch Services opened, `application.*`; systemd: the innermost unit of its
-  cgroup, refused when its command runs `house start` or it is the main process, unknown when it says neither, clear
-  only in no service but the user manager). Anything
-  unclear refuses, but launchd's exact "Could not find domain for user gui: <uid>" (no gui session: no login agent can
-  run). It never changes a service. Nothing running, or a command holding the lock, is exit 0. A daemon from before
-  `/stop` (the control socket's 404) is told apart and not stopped. It is the owner's CLI alone: `/stop` is a control
-  route, never an `/api` one, so the admin and bots' tools can't reach it, and the admin doesn't offer it (stopping
-  Household ends the admin, which couldn't start it again).
+- **`house stop`** (`cli/stop.ts`) stops only a daemon Household started in the background itself, and doesn't
+  guess who supervises a process. `startDetached` (onboarding, a failed install's recovery) alone sets the mark
+  (`HOUSEHOLD_BACKGROUND_START` in the spawned `house start`'s environment); the daemon takes it out of its environment
+  and keeps how it was started (`DaemonDeps.launch`: `background`, `terminal`, `other`), said with its pid and lock's
+  start by the control route `/launch`. The CLI asks `/stop` (with the lock's pid and start, the folders and `reason:
+  "house-stop"`) only when `/launch` says `background` for the very pid and start the lock names and the login
+  service's own discovery, unchanged (`status()` and the service folders' scans), finds no service for this state
+  folder: its own file (loaded or not) or job, a service file of `house start` for these folders, the user's or the
+  system's, or one whose command isn't read. Anything else is refused with how to stop it (Ctrl-C, `house service
+  remove`, the way it was started). The daemon refuses `reason: "house-stop"` itself unless it was started in the
+  background (`houseStopRefusal`), and a start it can't check (`stopRefusal`). A lost answer is asked again only
+  after all of that is read afresh. Then it waits until the lock no longer names that pid and start and the process
+  has exited (`STOP_GONE_MS`: the hard stop's 120 s and a margin); past it, what still runs is said, exit 1, never a
+  command to signal a pid. With no lock, "not running" needs proof (`probeSocket`, bounded and aborted). Files it
+  can't read (`unchecked`, a VPN's root-only plist) don't block it: the mark already says how it was started. A
+  daemon from before `/launch` is told apart and not stopped. It is the owner's CLI alone: `/stop` and `/launch` are
+  control routes, never `/api` ones, and the admin doesn't offer it (stopping Household ends the admin).
 - **Uncertain is no answer.** `Supervisor.state` tells a confirmed absence (launchd's "could not find service") from a
   query that failed or timed out (`unknown`); `supervisorOf` says `unknown` when it can't tell. Every change refuses on
   an unknown state. A stop re-reads the job's pid after each SIGTERM and stops a process KeepAlive started meanwhile
@@ -452,8 +448,8 @@ Decisions (refuse rather than track):
 Tests: `test/core/login-service.test.ts` (templates, round trips, the marker, the shared rules),
 `test/app/login-service.test.ts` (every decision over a fake supervisor, the reviews' probes),
 `test/infra/service-supervisor.test.ts` (the real commands against stub `launchctl` and `systemctl`, the owned write),
-`test/infra/service-units.test.ts`, `test/cli/service.test.ts`, `test/cli/stop.test.ts` (`house stop` against a real
-daemon process, and the service cases over a fake supervisor), `test/app/login-service-routes.test.ts` (the status
+`test/infra/service-units.test.ts`, `test/cli/service.test.ts`, `test/cli/stop.test.ts` (`house stop` against real daemon
+processes started in the background or not, and the services found), `test/app/login-service-routes.test.ts` (the status
 over a real control socket and behind the sign-in), `web/login-service.test.tsx`. Nothing runs a real supervisor or
 touches a real home.
 

@@ -102,13 +102,29 @@ export type Spawner = (command: string[], options: { stdin: "ignore"; stdout: nu
  * `[bun, <main.ts, absolute>, "start"]`), detached from this terminal, its output appended to its log in the state folder
  * (made first, 0700, as `house start` makes it, on a first run; the log 0600): Household runs on after `house onboard` ends.
  */
+/**
+ * The mark of Household's own background start, in the environment of the `house start` it spawns (`startDetached`
+ * alone sets it): the daemon takes it (`backgroundLaunch`) as `launch: "background"`, which `house stop` requires.
+ */
+export const BACKGROUND_MARK = "HOUSEHOLD_BACKGROUND_START";
+
+/**
+ * How `house start` was started, from its environment and its terminal: Household's own background start (its mark,
+ * taken out of `env` so nothing it starts inherits it), a terminal, or anything else.
+ */
+export function backgroundLaunch(env: Record<string, string | undefined>, terminal: boolean): "background" | "terminal" | "other" {
+  const marked = env[BACKGROUND_MARK] === "1";
+  delete env[BACKGROUND_MARK];
+  return marked ? "background" : terminal ? "terminal" : "other";
+}
+
 export function startDetached({ execPath, argv, env, stateDir, spawn = (command, options) => Bun.spawn(command, options) }: { execPath: string; argv: readonly string[]; env: Record<string, string | undefined>; stateDir: string; spawn?: Spawner }): void {
   const script = argv[1];
   const command = script && /\.[cm]?[jt]s$/.test(script) ? [execPath, resolve(script), "start"] : [execPath, "start"];
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const out = openSync(daemonLog(stateDir), "a", 0o600);
   try {
-    spawn(command, { stdin: "ignore", stdout: out, stderr: out, env, detached: true }).unref();
+    spawn(command, { stdin: "ignore", stdout: out, stderr: out, env: { ...env, [BACKGROUND_MARK]: "1" }, detached: true }).unref();
   } finally {
     closeSync(out);
   }

@@ -646,7 +646,7 @@ test("house import refuses while the daemon runs", async () => {
     const env = { ...process.env, HOUSEHOLD_CONFIG_DIR: join(paths.configFile, ".."), HOUSEHOLD_STATE_DIR: paths.stateDir };
     const proc = Bun.spawn(["bun", cli, "import", file], { env, stdout: "pipe", stderr: "pipe" });
     expect(await proc.exited).toBe(1);
-    expect((await new Response(proc.stderr).text()).trim()).toBe("the daemon is running: stop it first (house stop), then import");
+    expect((await new Response(proc.stderr).text()).trim()).toBe("the daemon is running: stop it first (Ctrl-C where it runs, or house stop for one Household started in the background), then import");
   } finally {
     await control.stop();
   }

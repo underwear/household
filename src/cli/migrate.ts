@@ -132,7 +132,7 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     return true;
   }
   if (verb === "restore" && values.abandon && !name) {
-    if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: stop it first (house stop), then abandon");
+    if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: stop it first (Ctrl-C where it runs, or house stop for one Household started in the background), then abandon");
     const lock = await migrationLock(paths, { restore: true });
     let pre: string;
     try { ({ pre } = abandonMigrationRestore({ paths })); } finally { lock.release(); }
@@ -140,7 +140,7 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     return true;
   }
   if (verb === "restore" && name && rest.length === 0 && !values.abandon) {
-    if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: stop it first (house stop), then restore");
+    if (await daemonRunning(paths)) throw new HouseholdError("the daemon is running: stop it first (Ctrl-C where it runs, or house stop for one Household started in the background), then restore");
     const lock = await migrationLock(paths, { restore: true });
     let done: ReturnType<typeof restoreMigrationBackup>;
     try { done = restoreMigrationBackup({ paths }, name, { databaseOnly: values["database-only"] === true }); } finally { lock.release(); }

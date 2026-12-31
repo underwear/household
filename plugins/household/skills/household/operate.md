@@ -32,8 +32,8 @@
 
 `house update` installs the newest release (`house update <tag>` a given one) and keeps the one before; the daemon
 uses it once restarted, which `house update` does through the login service when it runs as one (`house service
-restart` by hand); otherwise `house stop` (it waits until Household has exited), then `house start`. Then
-`house doctor` and `house status` clean. Release notes: https://github.com/underwear/household/releases.
+restart` by hand); otherwise stop it (`house stop` for one setup started in the background, Ctrl-C in its
+terminal), then `house start`. Then `house doctor` and `house status` clean. Release notes: https://github.com/underwear/household/releases.
 
 `house migrate` shows what the new release will migrate. On start the daemon backs up the config and the database
 (`house migrate backups`) and migrates them; bots move to the new release's images by themselves. Going back is

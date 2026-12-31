@@ -1,6 +1,6 @@
 import { chmodSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { basename, dirname } from "node:path";
+import { dirname } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { SERVICE_LABEL, SYSTEMD_UNIT, type ServiceManager } from "../core/login-service";
 import { SERVICE_STOP_TIMEOUT_S } from "../core/stop-bounds";
@@ -34,11 +34,6 @@ export interface SupervisorState {
    * Nothing destructive is done on such a state.
    */
   unknown?: string;
-  /**
-   * launchd: the user's gui domain doesn't exist (no one logged in at the screen: SSH, `sudo -u`), so no login agent of
-   * this user runs. Said beside `unknown` (still no answer for a change), for what only asks whether one supervises.
-   */
-  noDomain?: true;
 }
 
 /** The service that runs a process as its own (its main process, or one that runs `house start`), and in which scope. */
@@ -70,19 +65,6 @@ export interface Supervisor {
   reread(): Promise<void>;
   /** The service of this manager that runs `pid` as its own, when one does; `unknown` when its manager didn't answer clearly. */
   supervisorOf(pid: number): Promise<Supervising | "unknown" | undefined>;
-  /**
-   * The stricter question `house stop` asks: the service of this manager that would start `pid` again if it exited,
-   * itself or through a wrapper process above it; `none` only on evidence that none does (launchd: no job of the user's
-   * among the process and its parents up to launchd; systemd: the process in no service but the user manager); anything
-   * that can't be read is `unknown`, with why (`lasting`: asking again won't tell more).
-   */
-  supervision(pid: number): Promise<Supervising | "none" | { unknown: string; lasting?: true }>;
-  /**
-   * The command its manager has for the service of a file Household can't read (a root-only system plist), by the
-   * file's name as its label or unit (launchd: `print system/<label>`, or the user's gui domain; systemd: `show`): its
-   * program and arguments, as one text; none when its manager doesn't have it under that name or doesn't answer.
-   */
-  commandOf(file: string): Promise<string | undefined>;
   /** systemd: whether the user's services run while they are logged out (lingering); none where it doesn't apply or can't be told. */
   linger(): Promise<boolean | undefined>;
 }
@@ -93,9 +75,6 @@ const STOP_COMMAND_MS = (SERVICE_STOP_TIMEOUT_S + 30) * 1000;
 
 /** launchd's words for a job it doesn't have (print, bootout): a confirmed absence, unlike a query that fails. */
 const NOT_FOUND = /could not find service|no such process|\b113\b/i;
-/** A unit's `ExecStart` (systemctl show) that runs `house start`, itself or through a wrapper (`/bin/sh -c house start`). */
-const RUNS_HOUSE = /(?:^|[\s/;="'])house['"]?\s+start\b/;
-
 /** launchd's words for a bootstrap of a service it has loaded already. */
 const ALREADY_LOADED = /already loaded|service is already|bootstrap failed: 17|bootstrap failed: 37/i;
 
@@ -103,16 +82,12 @@ export interface LaunchdDeps {
   uid: number;
   /** The launchctl to run (a test's stub). */
   launchctl?: string;
-  /** The ps to run (a test's stub): the process table, for a job's wrapper above a process. */
-  ps?: string;
   run?: Run;
   wait?: (ms: number) => Promise<void>;
 }
 
-export function launchdSupervisor({ uid, launchctl = "/bin/launchctl", ps = "/bin/ps", run = runCommand, wait = (ms) => Bun.sleep(ms) }: LaunchdDeps): Supervisor {
+export function launchdSupervisor({ uid, launchctl = "/bin/launchctl", run = runCommand, wait = (ms) => Bun.sleep(ms) }: LaunchdDeps): Supervisor {
   const domain = `gui/${uid}`;
-  /** launchctl's exact words for a gui domain that doesn't exist (exit 112): nobody of this uid at the screen. */
-  const noDomain = new RegExp(`^Could not find domain for user gui: ${uid}$`, "m");
   const target = `${domain}/${SERVICE_LABEL}`;
   const failed = (what: string, result: { stderr: string; stdout: string }) => new HouseholdError(`launchctl ${what} failed: ${(result.stderr || result.stdout).trim() || "no reason given"}`);
   /** What `launchctl print` says: loaded (and its pid), confirmed absent, or unclear. */
@@ -123,31 +98,7 @@ export function launchdSupervisor({ uid, launchctl = "/bin/launchctl", ps = "/bi
       return { loaded: true, ...(pid > 0 ? { pid } : {}) };
     }
     if (NOT_FOUND.test(`${printed.stderr}\n${printed.stdout}`)) return { loaded: false };
-    const unknown = `launchctl print ${target}: ${(printed.stderr || printed.stdout).trim() || "no answer"}`;
-    if (noDomain.test(`${printed.stderr}\n${printed.stdout}`)) return { loaded: false, unknown, noDomain: true };
-    return { loaded: false, unknown };
-  };
-  /** The user's jobs by the pid they run (`launchctl list`); none when it fails. */
-  const jobs = async (): Promise<Map<number, string> | undefined> => {
-    const listed = await run([launchctl, "list"], { timeoutMs: 10_000 });
-    if (!listed.ok) return undefined;
-    const byPid = new Map<number, string>();
-    for (const line of listed.stdout.split("\n")) {
-      const [first, , label] = line.trim().split(/\s+/);
-      if (first && /^\d+$/.test(first) && label) byPid.set(Number(first), label);
-    }
-    return byPid;
-  };
-  /** The program and arguments launchd has for the job at `target` (`print`), as one text; none when it can't say. */
-  const commandAt = async (target: string): Promise<string | undefined> => {
-    const printed = await run([launchctl, "print", target], { timeoutMs: 10_000 });
-    if (!printed.ok) return undefined;
-    const lines = printed.stdout.split("\n");
-    const program = /^\s*program = (.+)$/m.exec(printed.stdout)?.[1]?.trim();
-    const start = lines.findIndex((line) => /^\s*arguments = \{\s*$/.test(line));
-    const end = start < 0 ? -1 : lines.findIndex((line, at) => at > start && /^\s*\}\s*$/.test(line));
-    const args = start < 0 || end < 0 ? [] : lines.slice(start + 1, end).map((line) => line.trim());
-    return program || args.length ? [program, ...args].filter(Boolean).join(" ") : undefined;
+    return { loaded: false, unknown: `launchctl print ${target}: ${(printed.stderr || printed.stdout).trim() || "no answer"}` };
   };
   return {
     manager: "launchd",
@@ -183,45 +134,13 @@ export function launchdSupervisor({ uid, launchctl = "/bin/launchctl", ps = "/bi
     },
     reread: async () => {},
     async supervisorOf(pid) {
-      const byPid = await jobs();
-      if (!byPid) return "unknown";
-      const label = byPid.get(pid);
-      return label ? { name: label, scope: "user" } : undefined;
-    },
-    async supervision(pid) {
-      const byPid = await jobs();
-      if (!byPid) return { unknown: "launchctl list didn't answer" };
-      const table = await run([ps, "-axo", "pid=,ppid="], { timeoutMs: 10_000 });
-      if (!table.ok) return { unknown: `ps didn't answer: ${(table.stderr || table.stdout).trim() || "no reason given"}` };
-      const parent = new Map<number, number>();
-      for (const line of table.stdout.split("\n")) {
-        const [child, up] = line.trim().split(/\s+/).map(Number);
-        if (child && up !== undefined && Number.isInteger(up)) parent.set(child, up);
+      const listed = await run([launchctl, "list"], { timeoutMs: 10_000 });
+      if (!listed.ok) return "unknown";
+      for (const line of listed.stdout.split("\n")) {
+        const [first, , label] = line.trim().split(/\s+/);
+        if (first === String(pid) && label) return { name: label, scope: "user" };
       }
-      // The process, then each parent up to launchd (pid 1): a job of the user's among them whose command runs `house`
-      // starts it again (a wrapper shell's pid is what launchctl lists for `sh -c "house start"`). An app Launch Services
-      // opened (`application.*`: a terminal, an editor) restarts nothing; any other job whose command doesn't say can't be
-      // told.
-      const seen = new Set<number>();
-      for (let at = pid; at > 1; at = parent.get(at)!) {
-        if (seen.has(at)) return { unknown: `the parents of pid ${pid} loop` };
-        seen.add(at);
-        const label = byPid.get(at);
-        if (label === SERVICE_LABEL) return { name: label, scope: "user" };
-        if (label && !label.startsWith("application.")) {
-          const command = (await commandAt(`${domain}/${label}`)) ?? (await commandAt(`user/${uid}/${label}`));
-          if (command === undefined) return { unknown: `the command of the launchd job ${label} above Household (pid ${pid}) can't be read` };
-          if (/house/i.test(command)) return { name: label, scope: "user" };
-          return { unknown: `Household (pid ${pid}) runs under the launchd job ${label}, whose command doesn't say whether it starts Household again`, lasting: true };
-        }
-        if (!parent.has(at)) return { unknown: `pid ${at} isn't in the process table (gone meanwhile)` };
-      }
-      return "none";
-    },
-    async commandOf(file) {
-      if (!file.endsWith(".plist")) return undefined;
-      const scope = file.startsWith("/Library/LaunchDaemons/") || file.startsWith("/System/") ? "system" : domain;
-      return commandAt(`${scope}/${basename(file, ".plist")}`);
+      return undefined;
     },
     linger: async () => undefined,
   };
@@ -287,35 +206,8 @@ export function systemdSupervisor({ user, systemctl = "systemctl", loginctl = "l
       const values = shown(answer.stdout);
       // Its own process, or a unit that runs `house start` (with a wrapper between): it supervises Household. A
       // process merely inside a unit (a terminal of code-server.service) is not supervised by it.
-      const own = Number(values.get("MainPID")) === pid || RUNS_HOUSE.test(values.get("ExecStart") ?? "");
+      const own = Number(values.get("MainPID")) === pid || /house\S*\s*;\s*argv\[\]=\S*house start\b|\/house start\b/.test(values.get("ExecStart") ?? "");
       return own ? { name, scope } : undefined;
-    },
-    async supervision(pid) {
-      const text = cgroup(pid);
-      if (text === undefined) return { unknown: `the cgroup of pid ${pid} can't be read` };
-      const line = text.split("\n").find((each) => each.startsWith("0::")) ?? text.split("\n").find((each) => each.includes(".service"));
-      if (!line) return { unknown: `the cgroup of pid ${pid} says no path` };
-      const parts = line.slice(line.indexOf(":", line.indexOf(":") + 1) + 1).trim().split("/");
-      const userManager = parts.find((part) => /^user@\d+\.service$/.test(part));
-      // In no service but the user manager itself (a login session's scope, an app's scope): nothing restarts it.
-      const name = parts.filter((part) => part.endsWith(".service") && part !== userManager).at(-1);
-      if (!name) return "none";
-      const scope = userManager ? "user" : "system";
-      const answer = await run([systemctl, `--${scope}`, "show", name, "--property=MainPID,ExecStart"], { timeoutMs: 10_000 });
-      if (!answer.ok) return { unknown: `systemctl --${scope} show ${name}: ${(answer.stderr || answer.stdout).trim() || "no answer"}` };
-      const values = shown(answer.stdout);
-      if (Number(values.get("MainPID")) === pid || RUNS_HOUSE.test(values.get("ExecStart") ?? "")) return { name, scope };
-      // Inside a service that doesn't run `house start` as far as can be read (a script, a terminal of code-server):
-      // whether it would start Household again can't be told.
-      return { unknown: `Household (pid ${pid}) runs inside ${name}, whose command doesn't say whether it starts Household again`, lasting: true };
-    },
-    async commandOf(file) {
-      if (!file.endsWith(".service")) return undefined;
-      const scope = file.startsWith("/etc/") || file.startsWith("/lib/") || file.startsWith("/usr/") ? "system" : "user";
-      const answer = await run([systemctl, `--${scope}`, "show", basename(file), "--property=LoadState,ExecStart"], { timeoutMs: 10_000 });
-      if (!answer.ok) return undefined;
-      const values = shown(answer.stdout);
-      return values.get("LoadState") === "loaded" && values.get("ExecStart") ? values.get("ExecStart") : undefined;
     },
     async linger() {
       const answer = await run([loginctl, "show-user", user, "--property=Linger", "--value"], { timeoutMs: 10_000 });

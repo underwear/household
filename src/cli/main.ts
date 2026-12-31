@@ -49,7 +49,7 @@ import { accountOf, machineLoginService } from "../app/login-service";
 import { installedHouse } from "../infra/release";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
-import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
+import { backgroundLaunch, daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -59,7 +59,8 @@ import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "
 import type { WriteGate } from "../infra/config-store";
 import { restoreMarkerProblem } from "../app/migrate-restore";
 import { holdInstanceLock, lockHolder, pidState } from "../infra/instance-lock";
-import { askToStop, probeSocket, STOP_USAGE, stopHousehold, type StopCommandDeps } from "./stop";
+import { askLaunch, askToStop, probeSocket, serviceCheck, STOP_USAGE, stopHousehold, type StopCommandDeps } from "./stop";
+import { checkedInstalledServices, checkedSystemServices } from "../infra/service-units";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
@@ -362,8 +363,16 @@ function stopCommands(paths: Paths): StopCommandDeps {
     holder: () => lockHolder(paths.stateDir),
     alive: (pid) => pidState(pid) === "alive",
     probe: () => probeSocket(paths.socket),
-    supervising: async (pid) => (await service.local()).supervising(pid),
-    ask: (identity) => askToStop(paths.socket, identity),
+    launch: () => askLaunch(paths.socket),
+    // The login service's own discovery, as `house service status` reads it: its status, the user's and the system's
+    // service folders. Read only.
+    services: () => serviceCheck(resolve(paths.stateDir), {
+      home: async () => (await accountOf(process.platform, process.getuid?.() ?? 0))?.home,
+      status: async () => (await service.local()).status(),
+      installed: (home) => checkedInstalledServices(home, process.platform),
+      system: () => checkedSystemServices(process.platform),
+    }),
+    ask: (request) => askToStop(paths.socket, request),
     say,
     exitCode: (code) => { process.exitCode = code; },
   };
@@ -445,7 +454,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
   // backup lock that is committing (cut off midway) stays, for `--abandon` or a rerun.
   await withBackupLocks(paths.stateDir, "import", async (lock) => {
     if ((await callControl(paths.socket, "/status")) !== undefined) {
-      throw new HouseholdError("the daemon is running: stop it first (house stop), then import");
+      throw new HouseholdError("the daemon is running: stop it first (Ctrl-C where it runs, or house stop for one Household started in the background), then import");
     }
     // Nothing else goes in the state dir before the import has checked everything (a refusal leaves it as it was).
     await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: say, lock }, file, { force, signal }), { outside: true });
@@ -455,7 +464,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
 /** `house import --abandon`: puts back what a restore cut off midway moved aside (the daemon stopped). */
 async function abandon(paths: Paths, yes: boolean): Promise<void> {
   if ((await callControl(paths.socket, "/status")) !== undefined) {
-    throw new HouseholdError("the daemon is running: stop it first (house stop), then abandon");
+    throw new HouseholdError("the daemon is running: stop it first (Ctrl-C where it runs, or house stop for one Household started in the background), then abandon");
   }
   // The daemon's lock first (no start while it puts things back), then the backup lock, which `abandonImport` takes.
   const instance = await holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
@@ -616,7 +625,7 @@ async function main(argv: string[]): Promise<void> {
   const [givenCommand, ...givenArgs] = positionals;
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
-  if (command === "start" && args.length === 0) return runDaemon(paths);
+  if (command === "start" && args.length === 0) return runDaemon(paths, undefined, { launch: backgroundLaunch(process.env, Boolean(process.stdout.isTTY || process.stdin.isTTY)) });
   if (command === "stop" && args.length === 0) return stopHousehold(stopCommands(paths));
   if (command === "onboard" && args.length === 0) {
     // In the browser: Household started when it is not, then its setup opened with a one-time sign-in link.

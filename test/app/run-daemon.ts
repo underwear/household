@@ -8,6 +8,7 @@ import { runDaemon } from "../../src/app/daemon";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { FakeRuntime } from "./fake-runtime";
+import { backgroundLaunch } from "../../src/cli/background-daemon";
 import { testServices } from "./test-services";
 
 const runtime = new FakeRuntime();
@@ -68,7 +69,7 @@ runDaemon(paths, () => {
     network.stop = async () => { await stop(); const until = Date.now() + blockStop; while (Date.now() < until) { /* blocked */ } };
   }
   return { ...services, network };
-}, { ...(process.env.QUICK_STOP_MS ? { quickStopMs: Number(process.env.QUICK_STOP_MS) } : {}), ...(process.env.STOP_BOUND_MS ? { stopBoundMs: Number(process.env.STOP_BOUND_MS) } : {}) }).catch((error: unknown) => {
+}, { launch: backgroundLaunch(process.env, false), ...(process.env.QUICK_STOP_MS ? { quickStopMs: Number(process.env.QUICK_STOP_MS) } : {}), ...(process.env.STOP_BOUND_MS ? { stopBoundMs: Number(process.env.STOP_BOUND_MS) } : {}) }).catch((error: unknown) => {
   process.stderr.write(`${String((error as Error)?.stack ?? error)}\n`);
   process.exit(1);
 });

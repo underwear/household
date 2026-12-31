@@ -1,35 +1,52 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createLoginService, type LoginServiceDeps, type StopIdentity } from "../../src/app/login-service";
-import { serviceUnit, type ServiceSettings } from "../../src/core/login-service";
+import { houseStopRefusal, HOUSE_STOP_REASON } from "../../src/app/daemon";
+import type { ServiceView } from "../../src/core/login-service";
 import { HouseholdError } from "../../src/core/errors";
 import { serveControl, UnknownOutcome } from "../../src/infra/control-socket";
 import { instanceLockFile, lockHolder, pidState } from "../../src/infra/instance-lock";
 import { resolvePaths } from "../../src/infra/paths";
-import { launchdSupervisor, systemdSupervisor, type ServiceFiles, type Supervising, type Supervisor, type SupervisorState } from "../../src/infra/service-supervisor";
 import type { ServiceStop } from "../../src/infra/service-units";
-import { daemonState } from "../../src/cli/background-daemon";
-import { askToStop, probeSocket, stopHousehold, type StopAnswer, type StopCommandDeps } from "../../src/cli/stop";
+import { BACKGROUND_MARK, backgroundLaunch, daemonState, startDetached } from "../../src/cli/background-daemon";
+import { askLaunch, askToStop, probeSocket, serviceCheck, serviceRefusal, stopHousehold, type HouseStopRequest, type LaunchAnswer, type ServiceCheck, type StopAnswer, type StopCommandDeps } from "../../src/cli/stop";
 import { tempDir } from "../helpers";
 
 /*
  * `house stop` over a real daemon process (`house start` over a fake VM runtime, scratch folders, any free ports), its
- * real lock and control socket; over the real launchd and systemd adapters with stub launchctl, systemctl and ps (their
- * output faked, nothing of the machine's run); and over fakes for what a real one can't show here: a daemon from before
- * `/stop`, one that never answers, a lock whose pid is another's now.
+ * real lock and control socket, started by Household's own background start (`startDetached`) or not; and over fakes
+ * for what a real one can't show here: the login service's discovery finding a service, a daemon from before `house
+ * stop`, an answer lost or not the stop's, a lock whose pid is another's now. Nothing runs launchctl or systemctl.
  */
 
 const RUN_DAEMON = join(import.meta.dir, "..", "app", "run-daemon.ts");
+const CONFIG = "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n";
 
-/** `house start` (over a fake VM runtime) as a process of its own, in scratch folders, on any free ports. */
+/** `house start` (over a fake VM runtime) as a process of its own, in scratch folders, on any free ports: not marked. */
 function daemonProcess(more: Record<string, string> = {}) {
   const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
   const paths = resolvePaths(dirs);
-  writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n");
+  writeFileSync(paths.configFile, CONFIG);
   const proc = Bun.spawn(["bun", RUN_DAEMON], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...more }, stdout: "pipe", stderr: "pipe" });
   const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
   return { paths, proc, output };
+}
+
+/** The same, started the way onboarding starts Household (`startDetached`, which marks it); its pid from its lock once up. */
+async function backgroundDaemon(more: Record<string, string> = {}) {
+  const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+  const paths = resolvePaths(dirs);
+  writeFileSync(paths.configFile, CONFIG);
+  startDetached({ execPath: process.execPath, argv: [process.execPath, RUN_DAEMON], env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...more }, stateDir: paths.stateDir });
+  const deadline = Date.now() + 10_000;
+  while ((await daemonState(paths.socket).catch(() => undefined)) !== "running") {
+    if (Date.now() > deadline) throw new Error(`the daemon did not start: ${existsSync(join(paths.stateDir, "daemon.log")) ? readFileSync(join(paths.stateDir, "daemon.log"), "utf8") : ""}`);
+    await Bun.sleep(20);
+  }
+  const pid = lockHolder(paths.stateDir)!.pid;
+  /** Its exact pid only, if a check failed and it still runs. */
+  const kill = () => { if (pidState(pid) === "alive" && lockHolder(paths.stateDir)?.pid === pid) process.kill(pid, "SIGTERM"); };
+  return { paths, pid, kill };
 }
 
 async function running(socket: string, proc: Bun.Subprocess): Promise<void> {
@@ -40,7 +57,11 @@ async function running(socket: string, proc: Bun.Subprocess): Promise<void> {
   }
 }
 
-/** `house stop`'s deps over the real lock and control socket of `paths`; nothing supervises it unless `supervising` says. */
+const VIEW: ServiceView = { kind: "missing", installed: false, outdated: false, problems: [], loaded: false, elsewhere: [], missing: [], manager: "launchd", file: "/Users/a/Library/LaunchAgents/dev.agents-household.house.plist" };
+/** The discovery finding nothing for this state folder. */
+const NO_SERVICE: ServiceCheck = { view: VIEW, user: [], system: [], unclear: [], thisState: (dir) => dir === undefined };
+
+/** `house stop`'s deps over the real lock and control socket of `paths`; the discovery finds nothing unless `services` says. */
 function realDeps(paths: ReturnType<typeof resolvePaths>, extra: Partial<StopCommandDeps> = {}) {
   const said: string[] = [];
   const codes: number[] = [];
@@ -49,66 +70,101 @@ function realDeps(paths: ReturnType<typeof resolvePaths>, extra: Partial<StopCom
     holder: () => lockHolder(paths.stateDir),
     alive: (pid) => pidState(pid) === "alive",
     probe: () => probeSocket(paths.socket),
-    supervising: async () => undefined,
-    ask: (identity) => askToStop(paths.socket, identity),
+    launch: () => askLaunch(paths.socket),
+    services: async () => NO_SERVICE,
+    ask: (request) => askToStop(paths.socket, request),
     say: (text) => said.push(text),
     exitCode: (code) => codes.push(code),
     ...extra,
   };
   return { deps, said, codes };
 }
+const words = (promise: Promise<unknown>) => promise.then(() => "done", (error: Error) => error.message);
+const stopping = (pid: number) => `Household (pid ${pid}) is stopping: work under way is saved first (a sign-in renewal may take up to two minutes)…`;
 
-test("a real daemon: house stop asks it over its control socket, it runs its graceful stop (as a signal does), exits 0 and lets go of its lock; then nothing is running", async () => {
-  const daemon = daemonProcess();
+test("a daemon Household started in the background itself (startDetached, as onboarding does): /launch says so with its lock's pid and start; house stop stops it gracefully, waits until it has exited and let go of its lock; then nothing is running", async () => {
+  const daemon = await backgroundDaemon();
   try {
-    await running(daemon.paths.socket, daemon.proc);
-    const pid = daemon.proc.pid;
-    expect(lockHolder(daemon.paths.stateDir)).toMatchObject({ pid, holder: "daemon" });
+    const holder = lockHolder(daemon.paths.stateDir)!;
+    expect(await askLaunch(daemon.paths.socket)).toEqual({ pid: daemon.pid, started: holder.started, launch: "background" });
     const { deps, said, codes } = realDeps(daemon.paths);
     await stopHousehold(deps);
-    expect(said).toEqual([`Household (pid ${pid}) is stopping: work under way is saved first (a sign-in renewal may take up to two minutes)…`, `✓ Household stopped (pid ${pid})`]);
+    expect(said).toEqual([stopping(daemon.pid), `✓ Household stopped (pid ${daemon.pid})`]);
     expect(codes).toEqual([]);
-    // Really gone when it says so: the process exited cleanly, the lock and the socket are gone.
-    expect(await daemon.proc.exited).toBe(0);
+    expect(pidState(daemon.pid)).not.toBe("alive");
     expect(existsSync(instanceLockFile(daemon.paths.stateDir))).toBe(false);
     expect(existsSync(daemon.paths.socket)).toBe(false);
-    // The graceful stop, as SIGTERM's: its stop line and the end of its stop.
+    // The graceful stop, as SIGTERM's: its stop line and the end of its stop, in the log it was started with.
     const log = readFileSync(daemon.paths.eventLog, "utf8");
     expect(log).toContain("asked to stop over the control socket (house stop or house service install): stopping");
     expect(log).toContain("stopping: the rest of the stop took");
     expect(log).toContain("\"message\":\"stopped\"");
-    // Again: nothing is running, exit 0.
     const again = realDeps(daemon.paths);
     await stopHousehold(again.deps);
     expect(again.said).toEqual(["Household is not running: nothing to stop"]);
     expect(again.codes).toEqual([]);
   } finally {
-    daemon.proc.kill(); // exact PID: only this test daemon, if a check above failed
+    daemon.kill();
   }
 }, 30_000);
 
-test("a real daemon that doesn't exit in time: said with what is still running (its process, its lock), exit 1; it stops on its own after", async () => {
-  // Its stop ends with a 3 s pause nothing interrupts (the gateway's stop): its lock is held until it is over.
-  const daemon = daemonProcess({ BLOCK_STOP_MS: "3000" });
+test("a daemon started any other way (not marked): house stop refuses before asking; sent the stop with house stop's reason anyway, the daemon refuses itself; it runs on", async () => {
+  const daemon = daemonProcess();
   try {
     await running(daemon.paths.socket, daemon.proc);
     const pid = daemon.proc.pid;
-    const { deps, said, codes } = realDeps(daemon.paths, { limitMs: 500 });
-    await stopHousehold(deps);
-    expect(said[0]).toBe(`Household (pid ${pid}) is stopping: work under way is saved first (a sign-in renewal may take up to two minutes)…`);
-    expect(said.at(-1)).toMatch(new RegExp(`^! Household \\(pid ${pid}\\) is still running \\d+ s after it was asked to stop: its lock still names it and its process is there\\. .*\`house logs --problems\` says what it was doing; \`kill -9 ${pid}\` ends it at once`));
-    expect(codes).toEqual([1]);
-    expect(await daemon.proc.exited).toBe(0);
-    expect(existsSync(instanceLockFile(daemon.paths.stateDir))).toBe(false);
+    const holder = lockHolder(daemon.paths.stateDir)!;
+    expect(await askLaunch(daemon.paths.socket)).toEqual({ pid, started: holder.started, launch: "other" });
+    const asked: HouseStopRequest[] = [];
+    const { deps } = realDeps(daemon.paths, { ask: async (request) => { asked.push(request); return "asked"; } });
+    expect(await words(stopHousehold(deps))).toBe(`Household (pid ${pid}) wasn't started in the background by Household (a service, a script, some other way): nothing was stopped. Stop it the way it was started`);
+    expect(asked).toEqual([]);
+    // An older or another CLI sending it anyway: the daemon's own check.
+    const request = { pid, started: holder.started, configFile: resolve(daemon.paths.configFile), stateDir: resolve(daemon.paths.stateDir), reason: HOUSE_STOP_REASON } as const;
+    expect(await words(askToStop(daemon.paths.socket, request))).toBe("daemon: this Household wasn't started in the background by Household (a service, a script): house stop doesn't stop it; stop it the way it was started. Nothing was stopped");
+    await Bun.sleep(200);
+    expect(await daemonState(daemon.paths.socket)).toBe("running");
+    expect(daemon.proc.exitCode).toBeNull();
   } finally {
-    daemon.proc.kill();
+    daemon.proc.kill(); // exact PID: only this test daemon
   }
 }, 30_000);
 
+test("a real background daemon that doesn't exit in time: said with what is still running, exit 1, and no command to signal its pid; it stops on its own after", async () => {
+  // Its stop ends with a 3 s pause nothing interrupts (the gateway's stop): its lock is held until it is over.
+  const daemon = await backgroundDaemon({ BLOCK_STOP_MS: "3000" });
+  try {
+    const { deps, said, codes } = realDeps(daemon.paths, { limitMs: 500 });
+    await stopHousehold(deps);
+    expect(said[0]).toBe(stopping(daemon.pid));
+    expect(said.at(-1)).toMatch(new RegExp(`^! Household \\(pid ${daemon.pid}\\) is still running \\d+ s after it was asked to stop: its lock still names it\\. That is past its own two-minute stop bound, so something holds it up: \`house logs --problems\` says what it was doing$`));
+    expect(codes).toEqual([1]);
+    const deadline = Date.now() + 10_000;
+    while (existsSync(instanceLockFile(daemon.paths.stateDir)) && Date.now() < deadline) await Bun.sleep(50);
+    expect(existsSync(instanceLockFile(daemon.paths.stateDir))).toBe(false);
+  } finally {
+    daemon.kill();
+  }
+}, 30_000);
+
+test("the mark: only Household's own background start sets it, the daemon takes it out of its environment; otherwise a terminal or anything else; the daemon's own check by how it was started", () => {
+  const env: Record<string, string | undefined> = { [BACKGROUND_MARK]: "1", OTHER: "x" };
+  expect(backgroundLaunch(env, true)).toBe("background");
+  expect(env).toEqual({ OTHER: "x" }); // nothing it starts inherits the mark
+  expect(backgroundLaunch({}, true)).toBe("terminal");
+  expect(backgroundLaunch({ [BACKGROUND_MARK]: "yes" }, false)).toBe("other");
+  const reason = { reason: HOUSE_STOP_REASON };
+  expect(houseStopRefusal(reason, "background")).toBeUndefined();
+  expect(houseStopRefusal(reason, "terminal")).toBe("this Household runs in a terminal: house stop stops only a Household that Household started in the background; stop it with Ctrl-C where it runs. Nothing was stopped");
+  expect(houseStopRefusal(reason, "other")).toBe("this Household wasn't started in the background by Household (a service, a script): house stop doesn't stop it; stop it the way it was started. Nothing was stopped");
+  // `house service install`'s stop (no reason) is the daemon's as before, however it was started.
+  expect(houseStopRefusal({ pid: 1 }, "other")).toBeUndefined();
+});
+
 test("nothing running: said, exit 0, nothing asked; a command holding the state folder is no Household (its holder's words); something answering without the lock, or an unclear socket, is not taken for nothing", async () => {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-  const asked: StopIdentity[] = [];
-  const none = realDeps(paths, { ask: async (identity) => { asked.push(identity); return "asked"; } });
+  const asked: HouseStopRequest[] = [];
+  const none = realDeps(paths, { ask: async (request) => { asked.push(request); return "asked"; } });
   await stopHousehold(none.deps);
   expect(none.said).toEqual(["Household is not running: nothing to stop"]);
   expect(none.codes).toEqual([]);
@@ -171,97 +227,183 @@ test("GPT B3: the real CLI: no lock and a control socket that answers 500, or ne
   } finally { await server.stop(true); }
 }, 30_000);
 
-/** A lock, processes and a `/stop` that each test sets; the clock moves only when it waits. */
+/** A lock, processes, `/launch`, the discovery and `/stop`, each a test's; the clock moves only when it waits. */
 function fakeWorld(options: {
-  ask?: (identity: StopIdentity, count: number) => Promise<StopAnswer>;
+  ask?: (request: HouseStopRequest, count: number) => Promise<StopAnswer>;
+  launch?: () => Promise<LaunchAnswer>;
+  services?: () => Promise<ServiceCheck>;
   stops?: boolean;
+  /** It stops only from this ask on (a first request lost on its way). */
+  stopsAt?: number;
   lingers?: boolean;
   restartedAs?: number;
   /** After the ask, the lock names this pid and start (the same pid, reused by another daemon). */
   replacedBy?: { pid: number; started: string };
-  supervising?: StopCommandDeps["supervising"];
+  /** What happens during the wait before a retry. */
+  meanwhile?: (world: { setHolder(holder: { pid: number; holder: string; started: string } | undefined): void }) => void;
 } = {}) {
   const started = "2026-12-30T10:00:00.000Z";
   let holder: { pid: number; holder: string; started: string } | undefined = { pid: 77, holder: "daemon", started };
   const living = new Set([77]);
   const said: string[] = [];
   const codes: number[] = [];
-  const asked: StopIdentity[] = [];
+  const asked: HouseStopRequest[] = [];
+  let launches = 0, checks = 0;
   let clock = 0;
   const deps: StopCommandDeps = {
     paths: { configFile: "/c/household.yaml", stateDir: "/s" },
     holder: () => holder, alive: (pid) => living.has(pid), probe: async () => "answers",
-    supervising: options.supervising ?? (async () => undefined),
-    ask: async (identity) => {
-      asked.push(identity);
+    launch: async () => { launches++; return options.launch ? options.launch() : { pid: 77, started, launch: "background" }; },
+    services: async () => { checks++; return options.services ? options.services() : NO_SERVICE; },
+    ask: async (request) => {
+      asked.push(request);
       // It stops (unless told not to) whatever its answer says: an answer cut off may follow a stop begun.
-      if (options.stops !== false) {
-        // `lingers`: its lock let go, its process not yet exited.
+      if (options.stops !== false && asked.length >= (options.stopsAt ?? 1)) {
         if (!options.lingers) living.delete(77);
         holder = undefined;
         if (options.restartedAs) { living.add(options.restartedAs); holder = { pid: options.restartedAs, holder: "daemon", started: "later" }; }
         if (options.replacedBy) { living.add(options.replacedBy.pid); holder = { ...options.replacedBy, holder: "daemon" }; }
       }
-      return options.ask ? options.ask(identity, asked.length) : "asked";
+      return options.ask ? options.ask(request, asked.length) : "asked";
     },
     say: (text) => said.push(text), exitCode: (code) => codes.push(code),
-    wait: async (ms) => { clock += ms; }, now: () => clock,
+    wait: async (ms) => { if (ms === 2_000) options.meanwhile?.({ setHolder: (next) => { holder = next; } }); clock += ms; }, now: () => clock,
   };
-  return { deps, said, codes, asked, started };
+  return { deps, said, codes, asked, started, counts: () => ({ launches, checks }) };
 }
-const words = (promise: Promise<unknown>) => promise.then(() => "done", (error: Error) => error.message);
-const STOPPING = "Household (pid 77) is stopping: work under way is saved first (a sign-in renewal may take up to two minutes)…";
+const STOPPING = stopping(77);
 
-test("the stop is asked for the very Household that holds the lock: its pid, its lock's start and this command's folders; a refusal (another Household) is its words, and nothing is waited for", async () => {
+test("the stop is asked for the very Household that holds the lock, with house stop's reason: its pid, its lock's start, this command's folders; a refusal is its words, and nothing is waited for", async () => {
   const w = fakeWorld();
   await stopHousehold(w.deps);
-  expect(w.asked).toEqual([{ pid: 77, started: w.started, configFile: "/c/household.yaml", stateDir: "/s" }]);
-  expect(w.said.at(-1)).toBe("✓ Household stopped (pid 77)");
+  expect(w.asked).toEqual([{ pid: 77, started: w.started, configFile: "/c/household.yaml", stateDir: "/s", reason: "house-stop" }]);
+  expect(w.said).toEqual([STOPPING, "✓ Household stopped (pid 77)"]);
   const refused = fakeWorld({ stops: false, ask: async () => { throw new HouseholdError("daemon: a different Household is running (pid 88) than the one confirmed (pid 77): nothing was stopped"); } });
   expect(await words(stopHousehold(refused.deps))).toBe("daemon: a different Household is running (pid 88) than the one confirmed (pid 77): nothing was stopped");
   expect(refused.said).toEqual([]);
 });
 
-test("GPT B2: no socket answering, or a release before the stop request: not stopped, and no command to signal a pid that may be another's", async () => {
-  const absent = fakeWorld({ stops: false, ask: async () => "absent" });
-  expect(await words(stopHousehold(absent.deps))).toBe("this state folder's lock names pid 77, but nothing answers on its control socket, so nothing was asked to stop: Household may still be starting (try again in a moment), or the lock is left from a process gone since, its pid now another's. `house status` says whether one runs");
-  const old = fakeWorld({ stops: false, ask: async () => "unsupported" });
-  const oldWords = await words(stopHousehold(old.deps));
-  expect(oldWords).toBe("this Household is from a release before the control socket's stop request: nothing was stopped. Stop it where it runs (Ctrl-C), or send its process SIGTERM, the same graceful stop (the lock names pid 77: check that it is `house start` before you signal it)");
-  for (const said of [await words(stopHousehold(fakeWorld({ stops: false, ask: async () => "absent" }).deps)), oldWords]) expect(said).not.toContain("`kill");
+test("refused before anything is asked: a Household in a terminal (Ctrl-C there), one started some other way, one whose /launch is another's than the lock's, one from before house stop, nothing answering", async () => {
+  const cases: [LaunchAnswer, string][] = [
+    [{ pid: 77, started: "2026-12-30T10:00:00.000Z", launch: "terminal" }, "Household (pid 77) runs in a terminal: nothing was stopped. Stop it with Ctrl-C where it runs"],
+    [{ pid: 77, started: "2026-12-30T10:00:00.000Z", launch: "other" }, "Household (pid 77) wasn't started in the background by Household (a service, a script, some other way): nothing was stopped. Stop it the way it was started"],
+    [{ pid: 78, started: "2026-12-30T10:00:00.000Z", launch: "background" }, "the Household answering on the control socket (pid 78) isn't the one holding this state folder's lock (pid 77): nothing was stopped. `house status` says what runs"],
+    [{ pid: 77, started: "2026-12-30T11:00:00.000Z", launch: "background" }, "the Household answering on the control socket (pid 77) isn't the one holding this state folder's lock (pid 77): nothing was stopped. `house status` says what runs"],
+    [{ pid: 77, launch: "background" }, "the Household answering on the control socket (pid 77) isn't the one holding this state folder's lock (pid 77): nothing was stopped. `house status` says what runs"],
+    ["unsupported", "this Household is from a release before house stop, which doesn't say how it was started: nothing was stopped. Stop it the way it was started: Ctrl-C where it runs in a terminal, or, for one setup started in the background, SIGTERM to its process (the same graceful stop)"],
+    ["absent", "this state folder's lock names pid 77, but nothing answers on its control socket, so nothing was asked to stop: Household may still be starting (try again in a moment), or the lock is left from a process gone since. `house status` says whether one runs"],
+  ];
+  for (const [launch, refusal] of cases) {
+    const w = fakeWorld({ stops: false, launch: async () => launch });
+    const said = await words(stopHousehold(w.deps));
+    expect(said).toBe(refusal);
+    expect(said).not.toContain("kill");
+    expect(w.asked).toEqual([]);
+  }
 });
 
-test("GPT B2, Opus m1: a lost answer is asked again once: a refusal then is said at once (no 150 s wait); a Household that took it is confirmed; still unclear, the stop is unconfirmed until its exit is seen, with no kill advice", async () => {
+test("a service the login service's discovery finds for this state folder refuses before anything is asked, saying how to stop it; one for other folders doesn't; the discovery that can't tell refuses", async () => {
+  const found = (file: string, more: Partial<ServiceStop> = {}): ServiceStop => ({ file, manager: "launchd", program: "/Users/a/.household/bin/house", set: true, timeoutS: 150, restartsAlways: true, ...more });
+  const check = (more: Partial<Extract<ServiceCheck, { view: ServiceView }>>, view: Partial<ServiceView> = {}): ServiceCheck => ({ ...NO_SERVICE, ...more, view: { ...VIEW, ...view } } as ServiceCheck);
+  const cases: [ServiceCheck, string | undefined][] = [
+    [NO_SERVICE, undefined],
+    [check({}, { household: { pid: 77, runs: "service" } }), "Household (pid 77) runs under its login service: nothing was stopped. `house service remove` stops it and keeps it from starting again; `house service restart` restarts it"],
+    [check({}, { kind: "ours", installed: true, loaded: true }), "Household's login service is set up (/Users/a/Library/LaunchAgents/dev.agents-household.house.plist), and may start Household again once this one (pid 77) stops: nothing was stopped. `house service remove` stops Household and turns the service off"],
+    [check({}, { kind: "ours", installed: true, loaded: false }), "Household's login service is set up (/Users/a/Library/LaunchAgents/dev.agents-household.house.plist), and may start Household again once this one (pid 77) stops: nothing was stopped. `house service remove` stops Household and turns the service off"],
+    [check({}, { kind: "foreign", handMade: true }), "a service set up by hand is at /Users/a/Library/LaunchAgents/dev.agents-household.house.plist, and may start Household again: nothing was stopped. Stop Household the way it was started"],
+    [check({}, { kind: "unreadable" }), "a service set up by hand is at /Users/a/Library/LaunchAgents/dev.agents-household.house.plist, and may start Household again: nothing was stopped. Stop Household the way it was started"],
+    // Another program's file at its place (it runs no `house`) is no service of Household's.
+    [check({}, { kind: "foreign" }), undefined],
+    [check({}, { strangerJob: true }), "a job is loaded under Household's name without Household's file at /Users/a/Library/LaunchAgents/dev.agents-household.house.plist, so what it starts can't be told: nothing was stopped. Stop Household the way it was started"],
+    [check({}, { uncertain: "launchctl timed out" }), "whether a service runs Household (pid 77) can't be told (its manager didn't answer clearly: launchctl timed out): nothing was stopped. Try again in a moment; `house service status` says what runs"],
+    [check({ system: [found("/Library/LaunchDaemons/local.household.plist")] }), "the system service /Library/LaunchDaemons/local.household.plist runs Household for this state folder, and may start it again: nothing was stopped. Stop Household the way it was started"],
+    [check({ user: [found("/Users/a/Library/LaunchAgents/local.mine.plist")] }), "the service /Users/a/Library/LaunchAgents/local.mine.plist runs Household for this state folder, and may start it again: nothing was stopped. Stop Household the way it was started"],
+    [check({ system: [found("/Library/LaunchDaemons/other.plist", { stateDir: "/srv/other" })] }), undefined],
+    [check({ unclear: ["/Users/a/Library/LaunchAgents/runner.plist"] }), "/Users/a/Library/LaunchAgents/runner.plist runs `house` some way Household doesn't read, so whether it starts this Household can't be told: nothing was stopped. Stop Household the way it was started"],
+    [{ unknown: "Household can't tell your home folder from the user database, so it can't look for a service of this Household" }, "Household can't tell your home folder from the user database, so it can't look for a service of this Household: nothing was stopped"],
+  ];
+  for (const [found, refusal] of cases) {
+    expect(serviceRefusal(77, found)).toBe(refusal as string);
+    const w = fakeWorld({ services: async () => found });
+    if (refusal === undefined) {
+      await stopHousehold(w.deps);
+      expect(w.said.at(-1)).toBe("✓ Household stopped (pid 77)");
+    } else {
+      expect(await words(stopHousehold(w.deps))).toBe(refusal);
+      expect(w.asked).toEqual([]);
+    }
+  }
+});
+
+test("serviceCheck: the login service's status and scans, for this state folder (the default one when a service names none); no home known can't be told", async () => {
+  const stateDir = join(tempDir(), "state");
+  const deps = (home: string | undefined) => ({
+    home: async () => home, status: async () => VIEW,
+    installed: async () => ({ found: [], unclear: ["/u/x.plist"] }), system: async () => ({ found: [], unclear: [] }),
+  });
+  expect(await serviceCheck(stateDir, deps(undefined))).toEqual({ unknown: "Household can't tell your home folder from the user database, so it can't look for a service of this Household" });
+  const check = await serviceCheck(stateDir, deps("/Users/a"));
+  if ("unknown" in check) throw new Error("unexpected");
+  expect([check.unclear, check.thisState(stateDir), check.thisState(undefined), check.thisState("/elsewhere")]).toEqual([["/u/x.plist"], true, false, false]);
+  const home = tempDir();
+  const byDefault = await serviceCheck(join(home, ".local", "state", "household"), deps(home));
+  if ("unknown" in byDefault) throw new Error("unexpected");
+  expect(byDefault.thisState(undefined)).toBe(true);
+});
+
+test("GPT R6: a lost answer is asked again only once the holder, its mark and the discovery are checked afresh: a service found meanwhile, or another holder, is said (it may be stopping) and not asked again; a socket gone means it is stopping; still clear, asked again", async () => {
   const lost = new UnknownOutcome("no answer within 10 s");
+  let found: ServiceCheck = NO_SERVICE;
+  const service = fakeWorld({ stops: false, ask: async () => { throw lost; }, services: async () => found, meanwhile: () => { found = { ...NO_SERVICE, view: { ...VIEW, kind: "ours", installed: true, loaded: true } }; } });
+  expect(await words(stopHousehold(service.deps))).toBe("the first stop request may have reached Household (pid 77), so it may be stopping; it wasn't asked again: Household's login service is set up (/Users/a/Library/LaunchAgents/dev.agents-household.house.plist), and may start Household again once this one (pid 77) stops: nothing was stopped. `house service remove` stops Household and turns the service off");
+  expect(service.asked).toHaveLength(1);
+  expect(service.counts()).toEqual({ launches: 2, checks: 2 });
+
+  const replaced = fakeWorld({ stops: false, ask: async () => { throw lost; }, meanwhile: ({ setHolder }) => setHolder({ pid: 91, holder: "daemon", started: "later" }) });
+  expect(await words(stopHousehold(replaced.deps))).toBe("the first stop request may have reached Household (pid 77), so it may be stopping; it wasn't asked again: the Household holding this state folder's lock changed meanwhile (pid 91 now): nothing more was asked. `house status` says what runs");
+  expect(replaced.asked).toHaveLength(1);
+
+  let up = true;
+  const closing = fakeWorld({ ask: async () => { throw lost; }, launch: async () => (up ? { pid: 77, started: "2026-12-30T10:00:00.000Z", launch: "background" } : "absent"), meanwhile: () => { up = false; } });
+  await stopHousehold(closing.deps);
+  expect(closing.asked).toHaveLength(1);
+  expect(closing.said).toEqual(["Household (pid 77) didn't answer clearly: the stop is unconfirmed until it is seen to exit", STOPPING, "✓ Household stopped (pid 77)"]);
+
+  const took = fakeWorld({ stopsAt: 2, ask: async (_, count) => { if (count === 1) throw lost; return "asked"; } });
+  await stopHousehold(took.deps);
+  expect(took.asked).toHaveLength(2);
+  expect(took.counts()).toEqual({ launches: 2, checks: 2 });
+  expect(took.said.at(-1)).toBe("✓ Household stopped (pid 77)");
+
   const refusal = new HouseholdError("daemon: a different Household is running (pid 88) than the one confirmed (pid 77): nothing was stopped");
   const refused = fakeWorld({ stops: false, ask: async (_, count) => { throw count === 1 ? lost : refusal; } });
-  expect(await words(stopHousehold(refused.deps))).toBe(refusal.message);
-  expect(refused.said).toEqual([]);
+  expect(await words(stopHousehold(refused.deps))).toBe(`the first stop request may have reached Household (pid 77), so it may be stopping: ${refusal.message}`);
+});
 
-  const took = fakeWorld({ ask: async (_, count) => { if (count === 1) throw lost; return "asked"; } });
-  await stopHousehold(took.deps);
-  expect(took.said).toEqual([STOPPING, "✓ Household stopped (pid 77)"]);
-  expect(took.asked).toHaveLength(2);
+test("GPT R7: an answer to /stop that isn't the stop's (stopping: true) is no confirmation: unconfirmed, and at the bound no kill advice; nor after a real one", async () => {
+  const dir = tempDir();
+  const socket = join(dir, "household.sock");
+  const request = { pid: 77, started: "s", configFile: "/c", stateDir: "/s", reason: HOUSE_STOP_REASON } as const;
+  const liar = await serveControl(socket, { "/stop": async () => ({ stopping: false }) });
+  try { expect(await words(askToStop(socket, request))).toBe(new UnknownOutcome("its answer is not the stop's").message); } finally { await liar.stop(); }
+  const honest = await serveControl(socket, { "/stop": async () => ({ stopping: true }) });
+  try { expect(await askToStop(socket, request)).toBe("asked"); } finally { await honest.stop(); }
 
-  const unclear = fakeWorld({ ask: async () => { throw lost; } });
-  await stopHousehold(unclear.deps);
-  expect(unclear.said).toEqual(["Household (pid 77) didn't answer clearly: the stop is unconfirmed until it is seen to exit", STOPPING, "✓ Household stopped (pid 77)"]);
-  expect(unclear.codes).toEqual([]);
-
-  const silent = fakeWorld({ stops: false, ask: async () => { throw lost; } });
-  await stopHousehold(silent.deps);
-  expect(silent.said.at(-1)).toBe("! Household (pid 77) is still running 150 s after it was asked to stop: its lock still names it. Whether that process is still Household can't be told from here: `house status` says whether one answers");
-  expect(silent.said.join("\n")).not.toContain("kill");
-  expect(silent.codes).toEqual([1]);
+  const unconfirmed = fakeWorld({ stops: false, ask: async () => { throw new UnknownOutcome("its answer is not the stop's"); } });
+  await stopHousehold(unconfirmed.deps);
+  expect(unconfirmed.said.at(-1)).toBe("! Household (pid 77) is still running 150 s after it was asked to stop: its lock still names it. Whether that process is still Household can't be told from here: `house status` says whether one answers");
+  expect(unconfirmed.said.join("\n")).not.toContain("kill");
+  const stuck = fakeWorld({ stops: false });
+  await stopHousehold(stuck.deps);
+  expect(stuck.said.at(-1)).toBe("! Household (pid 77) is still running 150 s after it was asked to stop: its lock still names it. That is past its own two-minute stop bound, so something holds it up: `house logs --problems` says what it was doing");
+  expect(stuck.said.join("\n")).not.toContain("kill");
 });
 
 test("a stop that doesn't come in time is said once its bound is over, with progress meanwhile; a lock let go with the pid still there is no exit; another Household after it, by pid or by start, is said, exit 1", async () => {
   const stuck = fakeWorld({ stops: false });
   await stopHousehold(stuck.deps);
   expect(stuck.said.filter((line) => line.startsWith("Household is stopping ("))).toHaveLength(9); // every 15 s of 150 s
-  expect(stuck.said.at(-1)).toBe("! Household (pid 77) is still running 150 s after it was asked to stop: its lock still names it and its process is there. That is past its own two-minute stop bound, so something holds it up: `house logs --problems` says what it was doing; `kill -9 77` ends it at once, without the rest of its stop");
   expect(stuck.codes).toEqual([1]);
-  // Its lock let go is not gone yet: the process must have exited too. Its pid may be another's by then: no kill advice.
   const lingering = fakeWorld({ lingers: true });
   await stopHousehold(lingering.deps);
   expect(lingering.said.at(-1)).toBe("! Household (pid 77) is still running 150 s after it was asked to stop: it let go of its lock, but a process with its pid is still there. That is past its own two-minute stop bound, so something holds it up: `house logs --problems` says what it was doing");
@@ -270,184 +412,19 @@ test("a stop that doesn't come in time is said once its bound is over, with prog
   await stopHousehold(replaced.deps);
   expect(replaced.said.at(-1)).toBe("! Household (pid 77) stopped, but another Household runs now (pid 91): `house status` says what runs");
   expect(replaced.codes).toEqual([1]);
-  // GPT B2: the same pid with another start is another Household: the one asked has exited, and no kill -9 is advised for the new one.
+  // The same pid with another start is another Household: the one asked has exited.
   const reused = fakeWorld({ replacedBy: { pid: 77, started: "2026-12-30T10:05:00.000Z" } });
   await stopHousehold(reused.deps);
   expect(reused.said).toEqual([STOPPING, "! Household (pid 77) stopped, but another Household runs now (pid 77): `house status` says what runs"]);
   expect(reused.codes).toEqual([1]);
 });
 
-test("the old daemon's control socket: a route it doesn't have is a release before the stop request; no socket at all is absent", async () => {
+test("an older daemon's control socket: no /launch is a release before house stop; an answer to /launch that isn't one is unclear; no socket is absent", async () => {
   const dir = tempDir();
   const socket = join(dir, "household.sock");
-  const identity = { pid: 1, started: "s", configFile: "/c", stateDir: "/s" };
-  expect(await askToStop(socket, identity)).toBe("absent");
-  const old = await serveControl(socket, { "/status": async () => ({ state: "running" }) });
-  try {
-    expect(await askToStop(socket, identity)).toBe("unsupported");
-  } finally { await old.stop(); }
-  const refusing = await serveControl(socket, { "/stop": async () => Response.json({ error: "a different Household is running" }, { status: 409 }) });
-  try {
-    expect(await words(askToStop(socket, identity))).toBe("daemon: a different Household is running");
-  } finally { await refusing.stop(); }
-});
-
-const HOME = "/Users/a";
-const HOUSE = `${HOME}/.household/bin/house`;
-const PATHS = { configFile: `${HOME}/.config/household/household.yaml`, stateDir: `${HOME}/.local/state/household` };
-const PLIST = serviceUnit({ manager: "launchd", home: HOME, house: HOUSE }).text;
-/** A service file of `house start` as the scan finds it (`services()`), for these folders unless `stateDir` says. */
-const found = (file: string, more: Partial<ServiceSettings> = {}): ServiceStop => ({ file, manager: "launchd", program: HOUSE, set: true, timeoutS: 150, restartsAlways: true, ...more });
-
-/** The real login service over `supervisor` and these files (nothing runs launchctl or systemctl): its `supervising`. */
-function serviceOver(supervisor: Supervisor, options: { file?: string; services?: Awaited<ReturnType<LoginServiceDeps["services"]>>; platform?: string } = {}) {
-  const asked: string[] = [];
-  const files: ServiceFiles = {
-    read: () => options.file, present: () => options.file !== undefined,
-    write: () => { asked.push("write"); }, remove: () => { asked.push("rm"); return false; }, stage: () => ({ commit: () => { asked.push("write"); }, discard: () => {} }),
-  };
-  const service = createLoginService({
-    platform: options.platform ?? "darwin", home: HOME, paths: PATHS, house: HOUSE,
-    supervisor, files, services: async () => options.services ?? { user: [], system: [], unchecked: [], unclear: [] },
-    holder: () => ({ pid: 77, holder: "daemon", started: "" }), alive: () => true, onPath: () => true,
-  });
-  return { service, asked };
-}
-
-/** A fake supervisor: its state, and who supervises a pid (`supervision`, `none` by default). */
-function fakeSupervisor(state: SupervisorState, owner?: Supervising | "unknown", supervision: Awaited<ReturnType<Supervisor["supervision"]>> = "none", commands: Record<string, string> = {}) {
-  const asked: string[] = [];
-  const supervisor: Supervisor = {
-    manager: "launchd", unusable: async () => undefined, state: async () => ({ ...state }), supervisorOf: async () => owner, supervision: async () => supervision, linger: async () => undefined,
-    commandOf: async (file) => commands[file],
-    load: async () => { asked.push("load"); }, stop: async () => { asked.push("stop"); }, restart: async () => { asked.push("restart"); },
-    unload: async () => { asked.push("unload"); }, reread: async () => { asked.push("reread"); },
-  };
-  return { supervisor, asked };
-}
-
-/** `house stop` over `service`: what it refuses with, or the last line it said; and that nothing was asked or changed. */
-async function stopOver(service: ReturnType<typeof serviceOver>, supervisorAsked: string[] = []) {
-  const w = fakeWorld({ supervising: (pid) => service.service.supervising(pid) });
-  const refusal = await stopHousehold(w.deps).then(() => undefined, (error: Error) => error.message);
-  expect([...service.asked, ...supervisorAsked]).toEqual([]); // no supervisor command, no file changed
-  if (refusal !== undefined) expect(w.asked).toEqual([]); // refused before anything is asked
-  return refusal ?? w.said.at(-1);
-}
-
-test("under its login service: refused, naming house service remove; a service set up by hand, another service, or one that can't be told: refused too; nothing is asked to stop, no supervisor command runs", async () => {
-  const cases: [SupervisorState, string | undefined, Supervising | "unknown" | undefined, Awaited<ReturnType<Supervisor["supervision"]>>, string][] = [
-    [{ loaded: true, pid: 77 }, PLIST, undefined, "none", "Household (pid 77) runs under its login service, which starts it again whenever it exits: nothing was stopped. `house service remove` stops it and keeps it from starting again (`house service install` turns it back on); `house service restart` restarts it"],
-    [{ loaded: true, pid: 77 }, PLIST.replace(/<!--[^\n]*\n/, ""), undefined, "none", "Household (pid 77) runs under a login service set up by hand, which starts it again when it exits: nothing was stopped. Stop it the way that service was set up"],
-    [{ loaded: false }, undefined, undefined, { name: "my.own.household", scope: "user" }, "Household (pid 77) runs under the launchd service my.own.household, which starts it again when it exits: nothing was stopped. Stop it the way that service was set up"],
-    [{ loaded: false, unknown: "launchctl timed out" }, undefined, undefined, "none", "whether a service runs Household (pid 77) can't be told (launchctl timed out), and one would start it again: nothing was stopped. Try again in a moment; `house service status` says what runs"],
-    [{ loaded: false }, undefined, undefined, { unknown: "ps didn't answer: no reason given" }, "whether a service runs Household (pid 77) can't be told (ps didn't answer: no reason given), and one would start it again: nothing was stopped. Try again in a moment; `house service status` says what runs"],
-  ];
-  for (const [state, file, owner, supervision, refusal] of cases) {
-    const { supervisor, asked } = fakeSupervisor(state, owner, supervision);
-    expect(await stopOver(serviceOver(supervisor, { file }), asked)).toBe(refusal);
-  }
-});
-
-test("Opus B-M1: Household's own service loaded for this state folder while a Household outside it holds the lock (the service failing on the lock, no pid or another): refused, naming the service; one loaded for other folders, or not loaded, isn't this one's", async () => {
-  const outside = "Household's login service is loaded for this Household and starts it again as soon as the one running now (pid 77, outside the service) stops: nothing was stopped. `house service remove` turns the service off; then `house stop` stops this one. `house service install` runs it under the service instead";
-  for (const state of [{ loaded: true }, { loaded: true, pid: 901 }]) {
-    const { supervisor, asked } = fakeSupervisor(state);
-    expect(await stopOver(serviceOver(supervisor, { file: PLIST }), asked)).toBe(outside);
-  }
-  // A loaded job under its name whose file can't tell which Household it runs: can't be told.
-  const stranger = fakeSupervisor({ loaded: true });
-  expect(await stopOver(serviceOver(stranger.supervisor), stranger.asked)).toBe("whether a service runs Household (pid 77) can't be told (a job is loaded under Household's name (dev.agents-household.house) without a file at /Users/a/Library/LaunchAgents/dev.agents-household.house.plist, so which Household it starts can't be told), and one would start it again: nothing was stopped. `house service status` says what runs");
-  // Its file for other folders (another Household's): not this one's supervisor.
-  const elsewhere = fakeSupervisor({ loaded: true, pid: 901 });
-  const otherFolders = serviceUnit({ manager: "launchd", home: HOME, house: HOUSE, stateDir: "/srv/other-state" }).text;
-  expect(await stopOver(serviceOver(elsewhere.supervisor, { file: otherFolders }), elsewhere.asked)).toBe("✓ Household stopped (pid 77)");
-  // Its file for this one, not loaded (stopped by hand): nothing starts it.
-  const unloaded = fakeSupervisor({ loaded: false });
-  expect(await stopOver(serviceOver(unloaded.supervisor, { file: PLIST }), unloaded.asked)).toBe("✓ Household stopped (pid 77)");
-});
-
-test("Opus B-M2: a service file of house start for this state folder elsewhere (a system LaunchDaemon, another of the user's): refused, naming it; one for other folders isn't; one that can't be read or read how it runs house can't be told", async () => {
-  const none = fakeSupervisor({ loaded: false });
-  const services = (more: Partial<Awaited<ReturnType<LoginServiceDeps["services"]>>>) => ({ user: [], system: [], unchecked: [], unclear: [], ...more });
-  expect(await stopOver(serviceOver(none.supervisor, { services: services({ system: [found("/Library/LaunchDaemons/local.household.plist")] }) }), none.asked))
-    .toBe("Household (pid 77) runs under the system service /Library/LaunchDaemons/local.household.plist, which starts it again when it exits: nothing was stopped. Stop it the way that service was set up");
-  expect(await stopOver(serviceOver(none.supervisor, { services: services({ user: [found(`${HOME}/Library/LaunchAgents/local.mine.plist`)] }) }), none.asked))
-    .toBe(`Household (pid 77) runs under the service ${HOME}/Library/LaunchAgents/local.mine.plist, which starts it again when it exits: nothing was stopped. Stop it the way that service was set up`);
-  expect(await stopOver(serviceOver(none.supervisor, { services: services({ system: [found("/Library/LaunchDaemons/other.plist", { stateDir: "/srv/other-state" })] }) }), none.asked)).toBe("✓ Household stopped (pid 77)");
-  const unreadable = "whether a service runs Household (pid 77) can't be told (/Library/LaunchDaemons/com.vendor.plist can't be read here, so whether it runs this Household can't be told), and one would start it again: nothing was stopped. `house service status` says what runs";
-  expect(await stopOver(serviceOver(none.supervisor, { services: services({ unchecked: ["/Library/LaunchDaemons/com.vendor.plist"] }) }), none.asked)).toBe(unreadable);
-  // A root-only file its manager has under its name (a VPN's daemon, say): told by that command; one naming house is not.
-  const vendor = (command: string) => fakeSupervisor({ loaded: false }, undefined, "none", { "/Library/LaunchDaemons/com.vendor.plist": command });
-  const vpn = vendor("/usr/local/bin/vpnd /usr/local/bin/vpnd");
-  expect(await stopOver(serviceOver(vpn.supervisor, { services: services({ unchecked: ["/Library/LaunchDaemons/com.vendor.plist"] }) }), vpn.asked)).toBe("✓ Household stopped (pid 77)");
-  const ours = vendor(`/bin/sh -c exec ${HOUSE} start`);
-  expect(await stopOver(serviceOver(ours.supervisor, { services: services({ unchecked: ["/Library/LaunchDaemons/com.vendor.plist"] }) }), ours.asked)).toBe(unreadable);
-  expect(await stopOver(serviceOver(none.supervisor, { services: services({ unclear: [`${HOME}/Library/LaunchAgents/runner.plist`] }) }), none.asked))
-    .toBe(`whether a service runs Household (pid 77) can't be told (${HOME}/Library/LaunchAgents/runner.plist runs \`house\` some way Household doesn't read, so whether it runs this Household can't be told), and one would start it again: nothing was stopped. \`house service status\` says what runs`);
-});
-
-/** A stub command at `<dir>/<name>` running `body` (sh): the adapters' real commands over faked output. */
-function stub(dir: string, name: string, body: string): string {
-  const file = join(dir, name);
-  writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  return file;
-}
-const NOT_LOADED = `print) echo 'Could not find service "dev.agents-household.house" in domain for user gui: 501' >&2; exit 113;;`;
-
-test("GPT B1, through the real launchd adapter (stub launchctl and ps): a job of the user's above the Household as a wrapper refuses; a process only under launchd is clear; launchctl list or ps failing can't be told", async () => {
-  const dir = tempDir();
-  // Its own job not loaded; local.wrapper runs `sh -c "house start"`.
-  const launchctl = (list: string) => stub(dir, `launchctl-${Math.random().toString(36).slice(2)}`, `[ "$2" = gui/501/local.wrapper ] && { printf '\\targuments = {\\n\\t\\t/bin/sh\\n\\t\\t-c\\n\\t\\thouse start\\n\\t}\\n'; exit 0; }\ncase "$1" in\n ${NOT_LOADED}\n list) ${list}; exit 0;;\nesac\nexit 1`);
-  const ps = (table: string) => stub(dir, `ps-${Math.random().toString(36).slice(2)}`, `printf '${table}'`);
-  const over = (list: string, table: string) => serviceOver(launchdSupervisor({ uid: 501, launchctl: launchctl(list), ps: ps(table) }));
-  const wrapped = "printf 'PID\\tStatus\\tLabel\\n30\\t0\\tlocal.wrapper\\n-\\t0\\tcom.other\\n'";
-  // 77's parent is 30, the wrapper shell launchd runs as local.wrapper.
-  expect(await stopOver(over(wrapped, "    1     0\\n   30     1\\n   77    30\\n"))).toBe("Household (pid 77) runs under the launchd service local.wrapper, which starts it again when it exits: nothing was stopped. Stop it the way that service was set up");
-  // Household's own label as the wrapper (a pid the service runs that isn't 77): its own service.
-  expect(await stopOver(over("printf 'PID\\tStatus\\tLabel\\n30\\t0\\tdev.agents-household.house\\n'", "    1     0\\n   30     1\\n   77    30\\n"))).toStartWith("Household (pid 77) runs under a login service set up by hand");
-  // Reparented to launchd, no job of the user's above it (onboarding's background start): stopped.
-  expect(await stopOver(over(wrapped, "    1     0\\n   30     1\\n   77     1\\n"))).toBe("✓ Household stopped (pid 77)");
-  // In a terminal window: only the terminal app's job above it, which restarts nothing.
-  expect(await stopOver(over("printf 'PID\\tStatus\\tLabel\\n40\\t0\\tapplication.com.apple.Terminal.1.2\\n'", "    1     0\\n   40     1\\n   41    40\\n   77    41\\n"))).toBe("✓ Household stopped (pid 77)");
-  expect(await stopOver(over("exit 1", "   77     1\\n"))).toBe("whether a service runs Household (pid 77) can't be told (launchctl list didn't answer), and one would start it again: nothing was stopped. Try again in a moment; `house service status` says what runs");
-  const psFails = serviceOver(launchdSupervisor({ uid: 501, launchctl: launchctl(wrapped), ps: stub(dir, "ps-fails", "echo 'ps: no' >&2; exit 1") }));
-  expect(await stopOver(psFails)).toBe("whether a service runs Household (pid 77) can't be told (ps didn't answer: ps: no), and one would start it again: nothing was stopped. Try again in a moment; `house service status` says what runs");
-  expect(await stopOver(over(wrapped, "    1     0\\n"))).toStartWith("whether a service runs Household (pid 77) can't be told (pid 77 isn't in the process table (gone meanwhile))");
-});
-
-test("Opus B-M3, through the real launchd adapter: no gui domain (SSH, sudo -u: launchctl's exact words, exit 112) is no login agent, so clear; a system daemon of this state folder still refuses; any other print failure can't be told", async () => {
-  const dir = tempDir();
-  const noDomain = stub(dir, "launchctl", `case "$1" in\n print) echo 'Bad request.'; echo 'Could not find domain for user gui: 501'; exit 112;;\n list) printf 'PID\\tStatus\\tLabel\\n';;\nesac`);
-  const ps = stub(dir, "ps", "printf '    1     0\\n   77     1\\n'");
-  const supervisor = launchdSupervisor({ uid: 501, launchctl: noDomain, ps });
-  expect(await supervisor.state()).toEqual({ loaded: false, noDomain: true, unknown: "launchctl print gui/501/dev.agents-household.house: Bad request.\nCould not find domain for user gui: 501" });
-  expect(await stopOver(serviceOver(supervisor))).toBe("✓ Household stopped (pid 77)");
-  expect(await stopOver(serviceOver(supervisor, { services: { user: [], system: [found("/Library/LaunchDaemons/local.household.plist")], unchecked: [], unclear: [] } })))
-    .toStartWith("Household (pid 77) runs under the system service /Library/LaunchDaemons/local.household.plist");
-  // Another uid's domain in the words, or another failure: no confirmed absence.
-  const otherUid = stub(dir, "launchctl-other", `case "$1" in\n print) echo 'Could not find domain for user gui: 502'; exit 112;;\n list) printf 'PID\\tStatus\\tLabel\\n';;\nesac`);
-  expect(await stopOver(serviceOver(launchdSupervisor({ uid: 501, launchctl: otherUid, ps })))).toStartWith("whether a service runs Household (pid 77) can't be told (launchctl print gui/501/dev.agents-household.house: Could not find domain for user gui: 502)");
-});
-
-test("GPT B1, through the real systemd adapter (stub systemctl, faked cgroups): a wrapper shell running house start as the unit's main process refuses; a cgroup that can't be read, or a unit whose command doesn't say, can't be told; a login session is clear", async () => {
-  const dir = tempDir();
-  const systemctl = stub(dir, "systemctl", [
-    'case "$4" in',
-    // Its own unit's state: not there.
-    '  --property=LoadState*) printf "LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\nMainPID=0\\n"; exit 0 ;;',
-    "esac",
-    'case "$3" in',
-    '  household.service) printf "MainPID=30\\nExecStart={ path=/bin/sh ; argv[]=/bin/sh -c house start; exit 0 ; }\\n" ;;',
-    '  code-server.service) printf "MainPID=12\\nExecStart={ path=/usr/bin/code-server ; argv[]=/usr/bin/code-server ; }\\n" ;;',
-    "esac",
-  ].join("\n"));
-  const over = (cgroup: string | undefined) => serviceOver(systemdSupervisor({ user: "a", systemctl, cgroup: () => cgroup }), { platform: "linux" });
-  const user = "0::/user.slice/user-501.slice/user@501.service/app.slice";
-  // The unit named as Household's own, its file not at its place: one set up by hand.
-  expect(await stopOver(over(`${user}/household.service\n`))).toBe("Household (pid 77) runs under a login service set up by hand, which starts it again when it exits: nothing was stopped. Stop it the way that service was set up");
-  expect(await stopOver(over(undefined))).toBe("whether a service runs Household (pid 77) can't be told (the cgroup of pid 77 can't be read), and one would start it again: nothing was stopped. Try again in a moment; `house service status` says what runs");
-  expect(await stopOver(over(`${user}/code-server.service\n`))).toBe("whether a service runs Household (pid 77) can't be told (Household (pid 77) runs inside code-server.service, whose command doesn't say whether it starts Household again), and one would start it again: nothing was stopped. `house service status` says what runs");
-  expect(await stopOver(over("0::/user.slice/user-501.slice/session-3.scope\n"))).toBe("✓ Household stopped (pid 77)");
-  expect(await stopOver(over(`0::/user.slice/user-501.slice/user@501.service/app.slice/tmux-spawn-1.scope\n`))).toBe("✓ Household stopped (pid 77)");
+  expect(await askLaunch(socket)).toBe("absent");
+  const old = await serveControl(socket, { "/status": async () => ({ state: "running" }), "/stop": async () => ({ stopping: true }) });
+  try { expect(await askLaunch(socket)).toBe("unsupported"); } finally { await old.stop(); }
+  const odd = await serveControl(socket, { "/launch": async () => ({ pid: "77", launch: "background" }) });
+  try { expect(await words(askLaunch(socket))).toBe(new UnknownOutcome("its answer to /launch is not one Household gives").message); } finally { await odd.stop(); }
 });

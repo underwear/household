@@ -107,7 +107,8 @@ test("startDetached on a first run: the state folder made (0700) before its log 
   expect(statSync(stateDir).mode & 0o777).toBe(0o700);
   expect(statSync(join(stateDir, "daemon.log")).mode & 0o777).toBe(0o600);
   expect(spawned).toHaveLength(1);
-  expect(spawned[0]!.options).toMatchObject({ stdin: "ignore", detached: true, env: { HOUSEHOLD_STATE_DIR: stateDir } });
+  // Marked as Household's own background start (`house stop` stops only such a one), the given environment kept.
+  expect(spawned[0]!.options).toMatchObject({ stdin: "ignore", detached: true, env: { HOUSEHOLD_STATE_DIR: stateDir, HOUSEHOLD_BACKGROUND_START: "1" } });
   expect(typeof spawned[0]!.options.stdout).toBe("number");
   expect(spawned[0]!.unref).toBe(true);
   // A second start appends to the same log.
