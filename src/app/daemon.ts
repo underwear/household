@@ -80,7 +80,7 @@ import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS,
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
 import { chatSecrets, householdSecrets, redactSecrets, secretMemory, type InboxSecretPaths } from "../core/redact";
-import { chatRoutes } from "./chat-routes";
+import { chatRoutes, endedRunsOf } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
 import { withheldDetails } from "../infra/failures";
 import { guardStrayErrors, type StrayErrors } from "./stray-errors";
@@ -3772,8 +3772,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           chat, records, stateKey: chatStateKey,
           house: (name) => appliedHousehold?.houses.find((house) => house.name === name),
           paused: (house) => heldHouses.get(house),
-          endedRuns: (house) => scouts.list(house).filter((run) => ["done", "failed", "cancelled"].includes(run.status))
-            .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
+          endedRuns: (house) => endedRunsOf(scouts.list(house)),
           // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens, the
           // values credential sources keep now.
           secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds(), [], describeInboxKind) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()], describeInboxKind) : [],

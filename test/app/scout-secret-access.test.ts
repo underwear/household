@@ -23,6 +23,8 @@ test("Scouts may use: kept in the database per workspace, bound to the secret as
   const store = new SqliteStore(":memory:");
   const access = new ScoutSecretAccess(store, () => 42);
   expect(access.eligible("work", "github", secret())).toEqual({ ok: false, reason: "your human has not allowed scouts to use github (Secrets → Scouts may use)" });
+  // Said to the owner (their own start): in their words, with the command that allows it (QA m4).
+  expect(access.eligible("work", "github", secret(), true)).toEqual({ ok: false, reason: "scouts may not use github: allow it in Secrets → Scouts may use (house secret scouts work github on)" });
   access.set("work", secret(), true);
   expect(JSON.parse(store.get(scoutAccessKey("work"))!)).toEqual([{ name: "github", binding: secretBinding(secret()), at: 42 }]);
   expect(access.eligible("work", "github", secret({ value: "rotated" }))).toEqual({ ok: true });

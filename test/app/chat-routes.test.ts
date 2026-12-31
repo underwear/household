@@ -6,7 +6,7 @@ import { ConnectorWrites } from "../../src/app/connector-writes";
 import { RENDER_CAP, TOO_LONG_TO_REVIEW } from "../../src/core/card";
 import { entryLines } from "../../src/cli/chat";
 import { googleApprovalPreview } from "../../src/plugins/google/operations.ts";
-import { CHAT_ROUTES, chatRoutes, type EndedRun } from "../../src/app/chat-routes";
+import { CHAT_ROUTES, chatRoutes, endedRunsOf, type EndedRun } from "../../src/app/chat-routes";
 import { CHAT_MARKER } from "../../src/app/chat-mask";
 import { Dialogs } from "../../src/app/dialogs";
 import { WebChannel } from "../../src/channel-adapters/web";
@@ -74,6 +74,8 @@ test("the workspace's agents and one agent's channels: every bot and helper in t
   await f.reload(work([{ name: "sibling", title: "Sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }]));
   f.records.incarnations.ensure("work", "sibling", "bot");
   f.ended.push({ name: "scout-old", title: "Researcher #2", emoji: "🔭", parent: "sibling" });
+  // QA m11: one that never started (its start failed, or it was stopped first) has no thread: never listed.
+  f.ended.push({ name: "scout-never", title: "Scout #3", emoji: "🧭", parent: "sibling", notStarted: true });
   const agents = (await f.call("GET", "/chat")).body as ChatAgentsView;
   expect(agents.agents).toEqual([
     { name: "sibling", title: "Sibling", emoji: "🤖", role: "bot", incarnation: f.records.incarnations.current("work", "sibling")!.id },
@@ -388,4 +390,12 @@ test("a plan too long to show in full is never put in the chat (D-50): it is ans
   expect(f.dm.calls.filter((call) => /^(notice|post) /.test(call))).toEqual([]);
   expect(f.lines.some((line) => line.includes(`the dialog could not be shown (${TOO_LONG_TO_REVIEW})`))).toBe(true);
   await f.chat.stop();
+});
+
+test("QA m11: the ended runs the chat lists: by title and number under their bot; one that never started marked, so it is left out", () => {
+  const run = (over: Partial<Parameters<typeof endedRunsOf>[0][number]>) => ({ id: "scout-1", status: "done", scout: "scout", number: 2, parent: "sibling", startedAt: 1, definition: { title: "Scout", emoji: "🧭" }, ...over }) as Parameters<typeof endedRunsOf>[0][number];
+  expect(endedRunsOf([run({}), run({ id: "scout-2", status: "failed", startedAt: undefined, number: 3 }), run({ id: "scout-3", status: "running" })])).toEqual([
+    { name: "scout-1", title: "Scout #2", emoji: "🧭", parent: "sibling" },
+    { name: "scout-2", title: "Scout #3", emoji: "🧭", parent: "sibling", notStarted: true },
+  ]);
 });

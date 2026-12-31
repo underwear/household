@@ -8,6 +8,7 @@ import { HouseholdError } from "../core/errors";
 import { petTitle, type House } from "../core/household";
 import { parseId } from "../core/ids";
 import type { ChatRecord } from "../core/message";
+import type { ScoutRun } from "../core/scouts";
 import { NotFoundError } from "../infra/config-store";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ChatIds, ChatRecords } from "../infra/sqlite-store";
@@ -32,7 +33,16 @@ export const MAX_PAGE = 200;
 const MAX_TEXT = 32768;
 
 /** A scout run that has ended: its web chat stays readable, never writable. */
-export interface EndedRun { name: string; title: string; emoji: string; parent: string }
+export interface EndedRun { name: string; title: string; emoji: string; parent: string; /** It ended before it ever ran (its start failed, or it was stopped first): no thread, never listed. */ notStarted?: true }
+
+/**
+ * A workspace's scout runs as the web chat lists them once ended: each by its title and number, under the bot that
+ * called it; one that never started (no `startedAt`: its start failed, or it was stopped first) marked so.
+ */
+export function endedRunsOf(runs: readonly Pick<ScoutRun, "id" | "status" | "scout" | "number" | "parent" | "startedAt" | "definition">[]): EndedRun[] {
+  return runs.filter((run) => ["done", "failed", "cancelled"].includes(run.status))
+    .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent, ...(run.startedAt === undefined ? { notStarted: true as const } : {}) }));
+}
 
 export interface ChatRoutesDeps {
   chat: Pick<Chat, "chatAgents" | "hostWrite" | "hostPress" | "hostLive" | "liveCard" | "trustOf" | "builtinChannel" | "homeIsBuiltin">;
@@ -191,7 +201,8 @@ export function chatRoutes(deps: ChatRoutesDeps) {
       const role = roleOf(pet), { parent } = profileOf(pet);
       return { name: pet.name, title: text(petTitle(pet)), emoji: text(pet.emoji ?? DEFAULT_PET_EMOJI), role, ...(parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
     });
-    const ended = endedRuns.map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
+    // A run that never started has no thread to read: left out of the list (its Scouts entry says what became of it).
+    const ended = endedRuns.filter((run) => !run.notStarted).map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
     return { agents: [...agents, ...ended] };
   }
 

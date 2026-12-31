@@ -7,7 +7,7 @@ import { roleOf } from "./agent-profile";
  * (`NEW_WORKSPACE_FEATURES`).
  */
 export const HOUSE_FEATURES = {
-  scouts: { label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", default: false },
+  scouts: { label: "Scouts", description: "A bot can start a scout for a task: a separate agent in a disposable VM, with a browser and base tools. Each run waits for you to press Run on its card.", default: false },
   sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: true },
 } as const;
 export type HouseFeature = keyof typeof HOUSE_FEATURES;

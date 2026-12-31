@@ -76,10 +76,11 @@ export class ScoutSecretAccess {
    * Whether a bot may name `secret` for a scout now (amendment 5, `scoutEligible`): the owner allowed it with this very
    * binding, and its value is a literal (a credential source's never reaches a scout). None given: no such secret.
    */
-  eligible(house: string, name: string, secret: Pick<Secret, "name" | "hosts" | "header" | "env" | "value"> | undefined): ScoutEligibility {
+  eligible(house: string, name: string, secret: Pick<Secret, "name" | "hosts" | "header" | "env" | "value"> | undefined, owner = false): ScoutEligibility {
     if (!secret) return { ok: false, reason: `no workspace secret is named ${name}` };
     if (isSourceManaged(secret.value)) return { ok: false, reason: `${name} comes from a credential source, which scouts never use` };
-    if (!this.allowed(house, secret)) return { ok: false, reason: `your human has not allowed scouts to use ${name} (Secrets → Scouts may use)` };
+    // `owner`: said to the owner (their own start), not to a bot.
+    if (!this.allowed(house, secret)) return { ok: false, reason: owner ? `scouts may not use ${name}: allow it in Secrets → Scouts may use (house secret scouts ${house} ${name} on)` : `your human has not allowed scouts to use ${name} (Secrets → Scouts may use)` };
     return { ok: true };
   }
 

@@ -89,11 +89,12 @@ export function workspaceBudget(house: BudgetedHouse, helpers: ResourceAllocatio
   const total = house.resources ?? { cpus: Math.max(DEFAULT_WORKSPACE_RESOURCES.cpus, reserved.cpus), memoryMiB: Math.max(DEFAULT_WORKSPACE_RESOURCES.memoryMiB, reserved.memoryMiB) };
   return { total, reserved, helpers: used, available: { cpus: Math.max(0, total.cpus - reserved.cpus - used.cpus), memoryMiB: Math.max(0, total.memoryMiB - reserved.memoryMiB - used.memoryMiB) }, allocations: [...pets, ...workers], enabled: enabledTake(house), floor: liveTake(house, helpers) };
 }
-export function assertWorkspaceCapacity(house: Parameters<typeof workspaceBudget>[0], helpers: ResourceAllocation[], requested: PetResources): void {
+/** Refused when `requested` does not fit what is free; `owner`: said to the owner (the admin, `house`), not to a bot. */
+export function assertWorkspaceCapacity(house: Parameters<typeof workspaceBudget>[0], helpers: ResourceAllocation[], requested: PetResources, owner = false): void {
   workspaceResourcesSchema.parse(requested);
   const budget = workspaceBudget(house, helpers);
   if (requested.cpus > budget.available.cpus || requested.memoryMiB > budget.available.memoryMiB)
-    throw new HouseholdError(`Workspace resource budget exceeded: requested ${requested.cpus} vCPU / ${gib(requested.memoryMiB)}; available ${budget.available.cpus} vCPU / ${gib(budget.available.memoryMiB)}. Choose a smaller VM or close a sideworker or scout; use workspace_resources for allocations.`);
+    throw new HouseholdError(`Workspace resource budget exceeded: requested ${requested.cpus} vCPU / ${gib(requested.memoryMiB)}; available ${budget.available.cpus} vCPU / ${gib(budget.available.memoryMiB)}. Choose a smaller VM or close a sideworker or scout; ${owner ? "the workspace's Resources page shows what holds it" : "use workspace_resources for allocations"}.`);
 }
 
 /** A workspace as its budget is weighed: its own budget, if set, and its bots (a disabled one too: it keeps its reservation). */

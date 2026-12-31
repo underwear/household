@@ -66,7 +66,7 @@ export interface ScoutDeps {
    */
   image?(house: string, agent: ScoutAgent): Promise<ScoutImage | { problem: string }>;
   /** "Scouts may use" (app/scout-secret-access.ts): whether a bot may name a secret now, and whether it is allowed now. */
-  access: { eligible(house: string, name: string, secret: Secret | undefined): ScoutEligibility; allowed(house: string, secret: Secret): boolean };
+  access: { eligible(house: string, name: string, secret: Secret | undefined, owner?: boolean): ScoutEligibility; allowed(house: string, secret: Secret): boolean };
   /**
    * Prepares the run's storage (its empty home) and what its VM is placed with; the run's frozen decision says what,
    * and `prepared` is its image as made ready (`imageReady`).
@@ -187,6 +187,10 @@ export function networkFact(network: ScoutDecision["network"]): string {
   return `🔒 Network: only ${entries}`;
 }
 
+/** What a run runs on, in words: its harness as people call it, its model when one is set, its size. */
+export const runtimeWords = (harness: string, model: string | undefined, resources: { cpus: number; memoryMiB: number }) =>
+  [harness, model, `${resources.cpus} vCPU`, `${Math.round(resources.memoryMiB / 102.4) / 10} GiB`].filter(Boolean).join(" · ");
+
 /**
  * The Run card (scouts v2.1 §2, amendments 2 and 3): what the owner approves, all of it, never cut. In its bot's
  * place: "<bot> wants to run a scout", the task as the bot wrote it, the network with every entry's port and reach, the
@@ -194,9 +198,9 @@ export function networkFact(network: ScoutDecision["network"]): string {
  * and size, each secret with the hosts it is filled in on (and those it is not), the data from the bot by name and
  * size, and where it reports. In the run's own thread (`here`) the same, under its name, as a notice (`cut`).
  */
-export function runCard(card: { pet: string; decision: ScoutDecision; /** The run's name, in its own thread. */ here?: string; hidden?: number; cut?: boolean }): string {
+export function runCard(card: { pet: string; decision: ScoutDecision; /** The run's name, in its own thread. */ here?: string; hidden?: number; cut?: boolean; /** Its harness as people call it («Codex»); its id when none is known. */ harness?: string }): string {
   const { pet, decision: d } = card;
-  const runsOn = [d.agent.model ?? d.agent.agent, `${d.resources.cpus} vCPU`, `${Math.round(d.resources.memoryMiB / 102.4) / 10} GiB`].join(" · ");
+  const runsOn = runtimeWords(card.harness ?? d.agent.agent, d.agent.model, d.resources);
   const usable = d.secrets.filter((secret) => secret.hosts.length);
   const total = d.values.reduce((sum, value) => sum + value.size, 0);
   const open = d.network.mode !== "limited";
@@ -208,7 +212,8 @@ export function runCard(card: { pet: string; decision: ScoutDecision; /** The ru
     ...(usable.length ? [`🔑 Secrets, filled in on their hosts: ${usable.map((secret) => `${code(secret.name)} → ${secret.hosts.map((host) => code(hostWords(host))).join(", ")} (${html(secret.header)})`).join("; ")}`] : []),
     ...d.secrets.filter((secret) => secret.unusable.length).map((secret) => `⚠️ ${code(secret.name)} won't be filled in on ${secret.unusable.map((host) => code(hostWords(host))).join(", ")}: not in its network`),
     ...(d.values.length ? [`Data from ${html(pet)}: ${d.values.map((value) => `${code(value.name)} (${characters(value.size)})`).join(" · ")} · total ${characters(total)}`] : []),
-    ...(open && (usable.length || d.values.length) ? ["⚠️ Real secrets on the open internet: a tricked scout can use them on their hosts and send data anywhere."] : []),
+    // Secrets have hosts they are filled in on; data has none: a run with only data is warned of that alone.
+    ...(open && usable.length ? ["⚠️ Real secrets on the open internet: a tricked scout can use them on their hosts and send data anywhere."] : open && d.values.length ? [`⚠️ Data from ${html(pet)} on the open internet: a tricked scout can send it anywhere.`] : []),
     ...(total > SCOUT_VALUES_LONG ? [`⚠️ Data from ${html(pet)} is long (total ${characters(total)})`] : []),
     ...(card.hidden ? [hiddenFact(card.hidden)] : []),
     ...(d.taskMasked ? [`⚠️ The task held data ${html(pet)} passes as a value: it shows, and the scout gets, [masked] there`] : []),
@@ -406,7 +411,9 @@ export class Scouts {
     const r=this.require(c,id), now=this.now(), domains=Object.values(r.domains??{});
     const tools:Record<string,number>={};for(const action of r.actions)if(action.tool!=="network")tools[action.tool]=(tools[action.tool]??0)+1;
     const requests={pending:0,approved:0,denied:0};for(const q of r.networkRequests??[]){if(q.status==="pending")requests.pending++;else if(GRANTED.includes(q.status))requests.approved++;else requests.denied++;}
-    return { id:r.id,scout:r.scout,parent:r.parent,status:r.status,...(r.status==="waiting_approval"&&this.stages.has(r.id)?{stage:"preparing"}:{}),...(r.place?{place:r.place}:{}),...(r.outcome?{outcome:r.outcome}:{}),started_at:r.startedAt,ended_at:r.endedAt,steps:r.steps,tools,domains:{total:domains.length,new_last_minute:domains.filter(at=>now-at<60_000).length,infrastructure:r.infrastructure??0,requests},secret_requests:structuredClone(r.secretRequests),files:structuredClone(r.files) };
+    // Approved and getting ready (its record still says waiting_approval): "preparing", as its owner sees it.
+    const preparing=r.status==="waiting_approval"&&this.stages.has(r.id);
+    return { id:r.id,scout:r.scout,parent:r.parent,status:preparing?"preparing":r.status,...(preparing?{stage:"preparing"}:{}),...(r.place?{place:r.place}:{}),...(r.outcome?{outcome:r.outcome}:{}),started_at:r.startedAt,ended_at:r.endedAt,steps:r.steps,tools,domains:{total:domains.length,new_last_minute:domains.filter(at=>now-at<60_000).length,infrastructure:r.infrastructure??0,requests},secret_requests:structuredClone(r.secretRequests),files:structuredClone(r.files) };
   }
   running(c: PetIdentity) { return this.runs.filter(r=>r.house===c.house && !r.probe && !terminal(r.status)).map(r=>this.status(c,r.id)); }
   /**
@@ -576,10 +583,10 @@ export class Scouts {
       if("problem" in image)throw new HouseholdError(`Scouts can't run now: ${image.problem}`);
       const harness={...named,image};
       const resources=requestedResources({ cpus: input.cpus ?? house.scoutLimits?.cpus ?? 2, memoryMiB: input.memoryMiB ?? house.scoutLimits?.memoryMiB ?? 2048 });
-      assertWorkspaceCapacity(house, this.allocations(c.house), resources);
+      assertWorkspaceCapacity(house, this.allocations(c.house), resources, byOwner);
       // Each named secret: one its human allowed for scouts as it is now, never a credential source's (amendment 5).
       const found=names.map(name=>({name,secret:(house.secrets??[]).find(secret=>secret.name===name)}));
-      const refused=found.flatMap(({name,secret})=>{const verdict=this.deps.access.eligible(house.name,name,secret);return verdict.ok?[]:[verdict.reason];});
+      const refused=found.flatMap(({name,secret})=>{const verdict=this.deps.access.eligible(house.name,name,secret,byOwner);return verdict.ok?[]:[verdict.reason];});
       if(refused.length)throw new HouseholdError(`secrets: ${refused.join("; ")}`);
       const chosen=found.map(({secret})=>secret!);
       const variables=new Map<string,string>();
@@ -588,18 +595,18 @@ export class Scouts {
       const union=[...network.entries,...harness.providers];
       const grants:ScoutSecretGrant[]=chosen.map(secret=>({name:secret.name,env:secret.env,header:secret.header,binding:secretBinding(secret),...(({usable,unusable})=>({hosts:usable,unusable}))(usableHosts(secret.hosts,union))}));
       const definition:ScoutRunDefinition={name:STANDARD_SCOUT.name,title:STANDARD_SCOUT.title,emoji:STANDARD_SCOUT.emoji,description:STANDARD_SCOUT.description,instructions:STANDARD_SCOUT.instructions,capabilities:[],...structuredClone(agent),resources};
-      const runtimeWords=[definition.model??definition.agent,`${resources.cpus} vCPU`,`${Math.round(resources.memoryMiB/102.4)/10} GiB`].join(" · ");
+      const runtime=runtimeWords(harness.label,definition.model,resources);
       const number=1+this.runs.filter(each=>each.house===c.house&&each.scout===STANDARD_SCOUT.name).reduce((most,each)=>Math.max(most,each.number??0),0);
       const report=byOwner?"owner":(input.report as "pet"|"owner"|undefined)??"owner";
       const placement=destination.ownPlace ? "thread" : (input.placement as "same" | "thread" | undefined) ?? "thread";
       const id=`scout-${randomBytes(5).toString('hex')}`;
       const place=placement === "same" ? destination.publicOrigin : petPlaceKey(id,parsePlaceKey(destination.publicOrigin)!.channel);
-      const r:ScoutRun={runtime:runtimeWords,number,id,house:c.house,scout:STANDARD_SCOUT.name,parent:c.pet,...(admittedUnder?{parentIncarnation:admittedUnder}:{}),task,report,...(byOwner?{byOwner:true}:{}),status:"waiting_approval",createdAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:[],
+      const r:ScoutRun={runtime,number,id,house:c.house,scout:STANDARD_SCOUT.name,parent:c.pet,...(admittedUnder?{parentIncarnation:admittedUnder}:{}),task,report,...(byOwner?{byOwner:true}:{}),status:"waiting_approval",createdAt:this.now(),steps:0,actions:[],secretRequests:[],files:[],definition,capabilities:[],
         network:{mode:network.mode,entries:network.entries.map(formatAllowEntry)},secretNames:[...names],secretHosts:grants.map(grant=>({name:grant.name,hosts:grant.hosts.map(hostWords),unusable:grant.unusable.map(hostWords)})),values:Object.entries(values).map(([name,value])=>({name,size:value.length})),image:{...harness.image},
         channel:destination.channel,originPlace:destination.origin,placement,place,...(stripped.removed?{taskHidden:stripped.removed}:{})};
       const decision:ScoutDecision={task,...(taskMasked?{taskMasked:true as const}:{}),network,providers:harness.providers.map(entry=>({...entry})),secrets:grants,values:r.values!.map(value=>({...value})),valuesDigest:valuesDigest(values),agent:structuredClone(agent),resources,image:{...harness.image},report,channel:destination.channel,origin:destination.origin,publicOrigin:destination.publicOrigin,...(destination.ownPlace?{ownPlace:true as const}:{}),place,placement,...(admittedUnder?{parentIncarnation:admittedUnder}:{})};
       // The card is made now: one too long to show whole refuses the spawn (D-50), before anything is kept.
-      const card=byOwner?"":runCard({pet:this.title(r),decision,...(r.taskHidden?{hidden:r.taskHidden}:{})});
+      const card=byOwner?"":runCard({pet:this.title(r),decision,harness:harness.label,...(r.taskHidden?{hidden:r.taskHidden}:{})});
       // Checked last, with no await before the run is added: the bot that asked, in the conversation it asked from,
       // both as the saved config has it and as Chat has it (a reload still pending keeps a dropped channel open there).
       if(this.deps.parentIdentity&&this.deps.parentIdentity(c.house,c.pet)!==admittedUnder)throw new HouseholdError("The calling bot was replaced; start the scout again");
@@ -790,6 +797,8 @@ export class Scouts {
     if(terminal(r.status))return;
     // Approved (or the owner's own): getting ready from here, whatever its record says until it is placed.
     this.stages.set(r.id,"preparing");
+    // Its bot is told its human pressed Run (an owner's own run tells no bot).
+    if(!r.byOwner)this.toParent(r,`Household: scout ${r.id} is starting: your human pressed Run, and it is getting ready. You hear when it ends; scout_status says how it goes meanwhile. This is an internal notice, not a message from your human.`);
     // Its workspace paused since it was asked: nothing of it is prepared or launched.
     let why=await this.recheck(r);
     if(terminal(r.status))return;
@@ -1229,7 +1238,8 @@ export class Scouts {
     // While it starts: booting its VM, with the time since.
     const line=ticking?`🖥 Booting its VM… ${since(this.now()-card.since)}`:html(card.line);
     const decision=this.decisions.get(r.id);
-    const text=decision?`${runCard({pet:r.byOwner?"you":this.title(r),decision,here:this.name(r),cut:true})}\n\n${line}`:cardText({title:html(this.name(r)),quote:{label:"Task",text:r.task},cut:true,facts:[line]});
+    const harness=decision&&this.deps.harness(r.house,decision.agent);
+    const text=decision?`${runCard({pet:r.byOwner?"you":this.title(r),decision,here:this.name(r),cut:true,...(harness&&"label" in harness?{harness:harness.label}:{})})}\n\n${line}`:cardText({title:html(this.name(r)),quote:{label:"Task",text:r.task},cut:true,facts:[line]});
     // One post at a time: a tick while it is being posted would post a second card.
     const first=card.handle===undefined;if(first)card.posting=true;
     try{card.handle=await this.deps.status(r,text,card.handle).catch(()=>card.handle)??card.handle;}
