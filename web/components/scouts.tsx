@@ -47,6 +47,10 @@ const took = (run: ScoutRunView) => {
 
 type Resources = { cpus: number; memoryMiB: number };
 
+/** The scouts' harness as people call it («Codex»), with its model when one is set. */
+export const harnessWords = (agent: ScoutHarness | null, agents: readonly Pick<HarnessView, "name" | "label">[]) =>
+  agent ? [agents.find((each) => each.name === agent.agent)?.label ?? agent.agent, agent.model].filter(Boolean).join(" · ") : "no harness";
+
 interface ScoutPageProps {
   house: WorkspaceView;
   agents: HarnessView[];
@@ -106,7 +110,7 @@ export function ScoutsPage({ house, agents, keys, refresh, notify, initial }: Sc
         <>
           <Section>
             <p className="hint">A scout is a separate agent in a disposable VM, with a browser, base tools and no context about you. A bot writes the brief and asks; you see the task, the network, the secrets and the data on a Run card, and press Run. It reports to you in its own thread; its bot gets only its status, and its report if you pass it.</p>
-            <p className="hint">Runs on {view.agent ? view.agent.model ?? view.agent.agent : "no harness"} · {view.limits.cpus} vCPU · {gib(view.limits.memoryMiB)} by default.</p>
+            <p className="hint">Runs on {harnessWords(view.agent, agents)} · {view.limits.cpus} vCPU · {gib(view.limits.memoryMiB)} by default.</p>
           </Section>
           {running.length > 0 ? (
             <Section title="Running" hint={<>{running.length} running{house.resources && <> · <FreeLink house={house} /> for more, shared with sideworkers</>}.</>}>
@@ -136,13 +140,20 @@ export function ScoutsPage({ house, agents, keys, refresh, notify, initial }: Sc
           start={async (value) => {
             const started = await scoutApi.start(house.name, value);
             await load();
-            // No card for the owner's own start: a secret filled in nowhere, or not on all its hosts, is said here.
-            const short = (started.secrets ?? []).filter((secret) => secret.unusable.length);
-            notify(short.length ? `Scout started. ${short.map(secretHostsWords).join("; ")}` : "Scout started: its thread opens in the chat", short.length > 0);
+            notify(...startedWords(started.secrets ?? []));
           }} />
       )}
     </Page>
   );
+}
+
+/**
+ * What the owner's own start says (no card for it), as `house scout run` says it: where each secret is filled in (a
+ * warning when one is not on all its hosts), and where its thread opens.
+ */
+export function startedWords(secrets: readonly { name: string; hosts: string[]; unusable: string[] }[]): [string, boolean] {
+  const where = secrets.length ? ` Secrets: ${secrets.map(secretHostsWords).join("; ")}.` : "";
+  return [`Scout started: it gets ready, then its thread opens in the chat.${where}`, secrets.some((secret) => secret.unusable.length > 0)];
 }
 
 /** Earlier releases' scouts of this workspace, inert since v0.29: names and counts only. */
@@ -165,11 +176,16 @@ export function OldScoutsNotice() {
   const [view, setView] = useState<OldScoutsView>();
   useEffect(() => { void scoutApi.legacy().then(setView, () => {}); }, []);
   if (!view?.notice) return null;
+  return <OldScoutsNoticeView lines={view.notice.lines} onDismiss={() => void scoutApi.dismissLegacy().then(() => setView({ ...view, notice: null }), () => {})} />;
+}
+
+/** The notice itself: its paragraphs one under another, then Dismiss (`.banner.stacked`: it fits a phone's width). */
+export function OldScoutsNoticeView({ lines, onDismiss }: { lines: readonly string[]; onDismiss: () => void }) {
   return (
     <div className="shell-notice">
-      <div className="banner" role="status">
-        {view.notice.lines.map((line) => <p key={line}>{line}</p>)}
-        <button type="button" className="text-btn" onClick={() => void scoutApi.dismissLegacy().then(() => setView({ ...view, notice: null }), () => {})}>Dismiss</button>
+      <div className="banner stacked" role="status">
+        {lines.map((line) => <p key={line}>{line}</p>)}
+        <button type="button" className="btn small" onClick={onDismiss}>Dismiss</button>
       </div>
     </div>
   );

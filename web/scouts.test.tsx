@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { OldScouts, ScoutRuns, ScoutsPage, type ScoutPageView } from "./components/scouts";
-import { SecretDialog, secretFieldsOf } from "./components/secrets";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { harnessWords, OldScouts, OldScoutsNoticeView, ScoutRuns, ScoutsPage, startedWords, type ScoutPageView } from "./components/scouts";
+import { SecretDialog, secretFieldsOf, SecretSwitches, scoutsOffWords } from "./components/secrets";
 import { Shell } from "./components/shell";
 import { WorkspaceFeatureSettings } from "./components/workspace-features";
 import { FeatureRegistry } from "../src/core/house-features";
@@ -129,4 +131,54 @@ test("the scouts API: runs, the owner's start, harness and size, and the old sco
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("QA M1: the one-time notice of old scouts is stacked paragraphs, then Dismiss: nothing in it widens the page", () => {
+  const lines = ["Scouts were simplified in v0.29: …", "Keys that put a value inside the VM are gone: work/shopper-card → shop-card."];
+  const html = renderToStaticMarkup(<OldScoutsNoticeView lines={lines} onDismiss={() => {}} />);
+  expect(html).toContain('<div class="banner stacked" role="status"><p>Scouts were simplified in v0.29: …</p><p>Keys that put a value inside the VM are gone: work/shopper-card → shop-card.</p><button type="button" class="btn small">Dismiss</button></div>');
+  const css = readFileSync(join(import.meta.dir, "styles", "base.css"), "utf8");
+  expect(css).toContain(".banner.stacked { flex-direction: column;");
+  expect(css).toContain(".banner { overflow-wrap: anywhere; }");
+  expect(css).toContain(".banner > * { min-width: 0; }");
+});
+
+test("QA m8: the owner's own start says where each secret is filled in, as house scout run does, and where its thread opens", () => {
+  expect(startedWords([])).toEqual(["Scout started: it gets ready, then its thread opens in the chat.", false]);
+  expect(startedWords([{ name: "github", hosts: ["api.github.com:443"], unusable: [] }])).toEqual(["Scout started: it gets ready, then its thread opens in the chat. Secrets: github → api.github.com:443.", false]);
+  expect(startedWords([{ name: "github", hosts: ["api.github.com:443"], unusable: [] }, { name: "npm", hosts: [], unusable: ["registry.npmjs.org:443"] }])).toEqual(["Scout started: it gets ready, then its thread opens in the chat. Secrets: github → api.github.com:443; npm: filled in nowhere (none of its hosts is in its network: registry.npmjs.org:443).", true]);
+});
+
+test("QA m12: the Scouts page names its harness as people do (with its model), and Features describes scouts as they are now", () => {
+  const agents = [{ name: "claude-code-tmux", label: "Claude Code" }, { name: "codex-app-server", label: "Codex" }];
+  expect(harnessWords({ agent: "codex-app-server", key: "k" }, agents)).toBe("Codex");
+  expect(harnessWords({ agent: "claude-code-tmux", key: "k", model: "opus" }, agents)).toBe("Claude Code · opus");
+  expect(harnessWords({ agent: "gone", key: "k" }, agents)).toBe("gone");
+  expect(harnessWords(null, agents)).toBe("no harness");
+  const html = renderToStaticMarkup(<ScoutsPage {...props} agents={agents as never} initial={view({ agent: { agent: "codex-app-server", key: "k" } })} />);
+  expect(html).toContain("Runs on Codex · 2 vCPU");
+  expect(html).not.toContain("codex-app-server");
+  const features = renderToStaticMarkup(<WorkspaceFeatureSettings known={FEATURES} house={house} refresh={noop} notify={() => {}} />);
+  expect(features).toContain("A bot can start a scout for a task: a separate agent in a disposable VM, with a browser and base tools. Each run waits for you to press Run on its card.");
+  expect(features).not.toContain("specialists");
+});
+
+test("QA M2: a secret's row has two switches named for what they are, each pressed as it is: never «Scouts: off» while scouts may use it", () => {
+  const row = (secret: Pick<SecretView, "hiddenFromBots" | "scouts">) => renderToStaticMarkup(<SecretSwitches secret={secret} onHidden={() => {}} onScouts={() => {}} />);
+  const both = row({ hiddenFromBots: true, scouts: "on" });
+  expect(both).toContain('<span>Hidden from bots</span><button type="button" role="switch" aria-checked="true"');
+  expect(both).toContain('<span>Scouts may use</span><button type="button" role="switch" aria-checked="true"');
+  const neither = row({ hiddenFromBots: false, scouts: "off" });
+  expect(neither).toContain('<span>Hidden from bots</span><button type="button" role="switch" aria-checked="false"');
+  expect(neither).toContain('<span>Scouts may use</span><button type="button" role="switch" aria-checked="false"');
+  for (const html of [both, neither]) for (const gone of ["Scouts: off", "Show to bots", "Hide from bots", "aria-pressed"]) expect(html).not.toContain(gone);
+  expect(row({ hiddenFromBots: false, scouts: "unavailable" })).not.toContain("Scouts may use");
+  // QA m16: the switches wrap as a pair, and Edit with Remove as a pair: Remove never on a line of its own.
+  const css = readFileSync(join(import.meta.dir, "styles", "screens.css"), "utf8");
+  expect(css).toContain(".secret-switches, .row-edit { display: inline-flex; align-items: center; flex-wrap: nowrap;");
+  expect(readFileSync(join(import.meta.dir, "components", "secrets.tsx"), "utf8")).toContain('<span className="row-edit"><RowActions');
+});
+
+test("QA m7: an edit that turned Scouts may use off says so, with how to allow it again", async () => {
+  expect(scoutsOffWords("github")).toBe("Secret github saved. Scouts may no longer use it: its hosts, header or variable changed, which turns “Scouts may use” off. Turn it on again if they should.");
 });

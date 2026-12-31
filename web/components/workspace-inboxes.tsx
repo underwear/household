@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { momentWords } from "../../src/core/when";
 import { Activity, BellOff, Braces, Check, Dog, HeartPulse, Mail, Rss, Send, Webhook, X, type LucideIcon } from "lucide-react";
 import { api, type WorkspaceInbox, type InboxView, type WorkspaceView, type BotView } from "../api";
 import { Dialog, useDialog } from "./dialog";
@@ -303,7 +304,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                 </Cell>
                 <Cell>
                   {event.status === "queued" && <span className="tag busy">waiting</span>}
-                  <span className="faint inbox-times" title={new Date(event.at).toLocaleString()}>
+                  <span className="faint inbox-times" title={momentWords(event.at)}>
                     {relative(event.at, now)}
                   </span>
                 </Cell>

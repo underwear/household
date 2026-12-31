@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { momentWords } from "../../src/core/when";
 import { approvalBlocks, approvalCard, asSentence, oneLine, visible, type ApprovalBlock } from "../../src/core/approvals";
 import { cardDeliveryWords } from "../../src/core/approval-records";
 import { api, ApiError, SignedOut, type ApprovalView, type WorkspaceView } from "../api";
@@ -98,7 +99,7 @@ export function WaitingApproval({ view, onDecided, notify }: { view: ApprovalVie
           {asSentence(cardDeliveryWords(view.card))} You can decide it here.{" "}
           {view.card.detail !== undefined && <>{asSentence(`The messenger said: ${oneLine(view.card.detail)}`)}{" "}</>}
           {view.card.resendable ? <button type="button" className="btn small" disabled={busy} onClick={() => void resend()}>Resend card</button>
-            : view.card.resendAt !== undefined ? <>Its card can be resent from {new Date(view.card.resendAt).toLocaleTimeString()}.</>
+            : view.card.resendAt !== undefined ? <>Its card can be resent from {momentWords(view.card.resendAt)}.</>
             : <>Its card can't be resent.</>}
         </p>
       )}

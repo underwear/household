@@ -1,4 +1,5 @@
 import { SecretsPage } from "./secrets";
+import { momentWords } from "../../src/core/when";
 import { VolumesPage } from "./volumes";
 import { ResourcesPage } from "./workspace-resources";
 import { WorkspaceConnectors } from "./workspace-connectors";
@@ -255,7 +256,7 @@ export function TemporaryNetworkSection({ house, ask, save }: SectionProps) {
     removeLabel="Revoke"
     items={grants.map(({ domain, port = 443, pet, addresses = [], reason, expiresAt }) => ({
       key: `${pet}/${domain}:${port}`, label: `${domain}:${port}`, mono: true,
-      sub: `${petName(pet)} · ${Math.max(0, Math.ceil((expiresAt - now) / 60_000))} min left · until ${new Date(expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}${addresses.length ? ` · ${addresses.join(", ")}` : ""}`,
+      sub: `${petName(pet)} · ${Math.max(0, Math.ceil((expiresAt - now) / 60_000))} min left · until ${momentWords(expiresAt)}${addresses.length ? ` · ${addresses.join(", ")}` : ""}`,
       note: reason,
     }))}
     onRemove={(key) => {

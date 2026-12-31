@@ -10,7 +10,7 @@ const budget = workspaceBudget({ resources: { cpus: 8, memoryMiB: 8192 }, pets: 
   { name: "scout-one", kind: "scout", cpus: 2, memoryMiB: 2048, state: "waiting_approval" },
   { name: "fix-tests", kind: "sideworker", cpus: 2, memoryMiB: 1024, state: "closing" },
 ]);
-const house = { name: "work", pets: [{ name: "sibling" }], resources: budget } as unknown as WorkspaceView;
+const house = { name: "work", pets: [{ name: "sibling", title: "Sibling" }], resources: budget } as unknown as WorkspaceView;
 
 test("Workspace · Resources: a meter per resource in words for screen readers, then who holds what, each state in words", () => {
   const html = renderToStaticMarkup(<ResourcesPage house={house} host={host} refresh={async () => {}} notify={() => {}} poll={async () => {}} />);
@@ -21,6 +21,9 @@ test("Workspace · Resources: a meter per resource in words for screen readers, 
   expect(html).toContain("In use");
   expect(html).toContain("2</span><span class=\"muted\"> / 8 vCPU free");
   expect(html).toContain('href="/workspaces/work/bots/sibling/resources"'); // a bot's size is set on its own page
+  // QA m14: a bot by its title, as every other page names it, never its id.
+  expect(html).toContain('class="row-link strong ellipsis">Sibling</a>');
+  expect(html).not.toContain('class="row-link strong ellipsis">sibling</a>');
   expect(html).toContain("waiting for your approval");
   expect(html).toContain("being removed");
   expect(html).not.toContain("Over capacity");

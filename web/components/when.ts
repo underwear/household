@@ -5,5 +5,7 @@
 export function shortWhen(at: number, now: number = Date.now()): string {
   const date = new Date(at);
   const today = new Date(now).toDateString() === date.toDateString();
-  return today ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : date.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  // In English, whatever the browser's language (the page around it is): «14:05», «2 Jan, 14:05».
+  const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return today ? time : `${date.toLocaleDateString("en-GB", { day: "numeric", month: "short" })}, ${time}`;
 }

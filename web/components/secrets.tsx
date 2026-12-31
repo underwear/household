@@ -6,7 +6,7 @@ import { DEFAULT_SECRET_HEADER, SECRET_MOVED, SECRET_PRESETS, envProblem, secret
 import { covers, parseAllowEntry } from "../../src/core/network-policy";
 import { workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
-import { SwitchList, TextField } from "./fields";
+import { Switch, SwitchList, TextField } from "./fields";
 import { CredentialLine, credentialDates } from "./credential";
 import { credentialWords } from "../../src/core/credentials";
 import { oldScoutSecretWords } from "../../src/core/scouts";
@@ -64,6 +64,15 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
     } finally {
       await load();
     }
+  };
+  /**
+   * An edit saved: a change of its hosts, header or variable turns "Scouts may use" off (the server says `scoutsOff`),
+   * said with how to allow it again; else "saved" (or what the write said, as any save).
+   */
+  const saveEdit = async (name: string, fields: SecretFields) => {
+    let off = false;
+    await save(api.updateSecret(house, name, fields).then((answer) => { off = answer.scoutsOff === true; return answer; }), `Secret ${name} saved`);
+    if (off) notify(scoutsOffWords(name), true);
   };
   /** A switch pressed (hide from bots, scouts may use): said when done, the list read again. */
   const toggle = (write: Promise<unknown>, done: string) => save(write, done).catch((e: Error) => notify(e.message, true));
@@ -144,9 +153,10 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
               <ListRow
                 key={secret.name}
                 actions={<>
-                  <button type="button" className="btn small" aria-pressed={secret.hiddenFromBots} onClick={() => secret.hiddenFromBots ? showToBots(secret) : void toggle(api.setSecretBots(house, secret.name, false), `${secret.name} hidden from bots`)}>{secret.hiddenFromBots ? "Show to bots" : "Hide from bots"}</button>
-                  {secret.scouts !== "unavailable" && <button type="button" className="btn small" aria-pressed={secret.scouts === "on"} onClick={() => void toggle(api.setSecretScouts(house, secret.name, secret.scouts !== "on"), secret.scouts === "on" ? `Scouts may no longer use ${secret.name}` : `Scouts may use ${secret.name}`)}>{secret.scouts === "on" ? "Scouts: off" : "Scouts may use"}</button>}
-                  <RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} />
+                  <SecretSwitches secret={secret}
+                    onHidden={(on) => on ? void toggle(api.setSecretBots(house, secret.name, false), `${secret.name} hidden from bots`) : showToBots(secret)}
+                    onScouts={(on) => void toggle(api.setSecretScouts(house, secret.name, on), on ? `Scouts may use ${secret.name}` : `Scouts may no longer use ${secret.name}`)} />
+                  <span className="row-edit"><RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} /></span>
                 </>}
               >
                 <Cell lines>
@@ -209,13 +219,29 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
           secret={editing.secret}
           preset={editing.preset}
           onClose={() => setEditing(undefined)}
-          save={(name, fields) => (editing.secret ? save(api.updateSecret(house, name, fields), `Secret ${name} saved`) : save(api.addSecret(house, name, fields), `Secret ${name} added`))}
+          save={(name, fields) => (editing.secret ? saveEdit(name, fields) : save(api.addSecret(house, name, fields), `Secret ${name} added`))}
         />
       )}
       {dialog.element}
     </Page>
   );
 }
+
+/**
+ * A secret's two switches on its row, each named for what it is on, its state its `aria-checked`: the words never say
+ * the opposite of the state (QA M2). "Scouts may use" only where scouts can use secrets at all.
+ */
+export function SecretSwitches({ secret, onHidden, onScouts }: { secret: Pick<SecretView, "hiddenFromBots" | "scouts">; onHidden: (on: boolean) => void; onScouts: (on: boolean) => void }) {
+  return (
+    <span className="secret-switches">
+      <Switch label="Hidden from bots" on={secret.hiddenFromBots} onChange={onHidden} />
+      {secret.scouts !== "unavailable" && <Switch label="Scouts may use" on={secret.scouts === "on"} onChange={onScouts} />}
+    </span>
+  );
+}
+
+/** What an edit that turned "Scouts may use" off says. */
+export const scoutsOffWords = (name: string) => `Secret ${name} saved. Scouts may no longer use it: its hosts, header or variable changed, which turns “Scouts may use” off. Turn it on again if they should.`;
 
 /** What removing `account` of `source` carries: the workspace's revision and the account's version, as `source` lists them. */
 export function sourceAccountSeen(source: SourceSummary, account: string): { revision: string; version: string } {

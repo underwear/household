@@ -437,6 +437,8 @@ textarea.control.inbox-pointers { min-height: 6em; }
 .connector-email { overflow-wrap: anywhere; }
 
 /* Secrets: a row's warning that bots cannot reach its hosts, with the way to fix it. */
+/* A secret's row: its two switches together, then Edit and Remove together; on a narrow row each pair wraps whole. */
+.secret-switches, .row-edit { display: inline-flex; align-items: center; flex-wrap: nowrap; gap: var(--space-4); }
 .secret-blocked { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: var(--text-sm); }
 .secret-blocked .text-link, .secret-blocked .text-btn { color: inherit; font-size: inherit; }
 .list-empty .text-btn { font: inherit; }

@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError, type BotView, type ChatEntryView, type ChatPageView } from "./api";
 import { chatListOrder, ChatList, agentState, type ChatAgent } from "./components/chat-list";
 import { ChatMessage, LocalMessage } from "./components/chat-message";
 import { ChatPoller, followAgents, followStates, mergeEntries, type PollClock } from "./components/chat-poll";
 import { ChatSession, isSecretCommand, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
-import { attachSession, problemLine, ChatThread, Composer, composerChange, emptyChatLine, startsSecret, withSecretPrefix, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
+import { followContent, attachSession, problemLine, ChatThread, Composer, composerChange, emptyChatLine, startsSecret, withSecretPrefix, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
 import { markdownTree } from "./markdown-tree";
 import { cardText } from "../src/core/card";
@@ -902,4 +904,32 @@ test("a card's long quote shows its start until Show all; while folded the card'
   const notice = renderToStaticMarkup(<ChatMessage entry={{ ...card, from: { kind: "household", as: "notice" }, buttons: undefined }} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
   expect(notice).toContain("Show all (2000 lines)");
   expect(notice).not.toContain("review before answering");
+});
+
+test("QA M3: the chat follows its content as it grows after it was laid out (markdown rendered later), each child watched, new ones too", () => {
+  let resized: (() => void) | undefined, added: (() => void) | undefined;
+  const observed: unknown[] = [];
+  let disconnected = 0;
+  const box = { children: ["a", "b"] as unknown as HTMLCollection };
+  let grew = 0;
+  const stop = followContent(box, () => { grew++; }, {
+    resize: (changed) => { resized = changed; return { observe: (target) => { observed.push(target); }, disconnect: () => { disconnected++; observed.length = 0; } }; },
+    children: (changed) => { added = changed; return { observe: (_target, options) => { expect(options).toEqual({ childList: true }); }, disconnect: () => { disconnected++; } }; },
+  });
+  expect(observed).toEqual(["a", "b"]);
+  expect(grew).toBe(1); // once at the start: laid out as it is
+  resized!(); // a message's markdown came in: taller
+  expect(grew).toBe(2);
+  (box as { children: unknown }).children = ["a", "b", "c"];
+  added!(); // a message added: watched from now on
+  expect(observed).toEqual(["a", "b", "c"]);
+  expect(grew).toBe(3);
+  stop();
+  expect(disconnected).toBeGreaterThanOrEqual(2);
+});
+
+test("QA M3: the thread keeps to its newest message while the owner is there: its own scroll never counts as the owner leaving", () => {
+  const source = readFileSync(join(import.meta.dir, "components", "chat-thread.tsx"), "utf8");
+  expect(source).toContain("return followContent(box, () => { if (atBottom.current) toBottom(box); height.current = box.scrollHeight; }, observers);");
+  expect(source).toContain("atBottom.current = box.scrollTop === pinned.current ||");
 });

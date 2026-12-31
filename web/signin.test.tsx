@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { credentialDates } from "./components/credential";
+import { momentWords } from "../src/core/when";
 import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -194,19 +196,23 @@ test("GPT M4: a sign-in key's edit dialog says its own source's rule: a Claude k
   expect(edit(false, key({ name: "gpt", provider: "openai", source: "codex-chatgpt" }))).toContain("or to move it to another account");
 });
 
-test("a sign-in's token end says its day unless that is today: one days away or already gone is never a bare clock time", () => {
+test("a sign-in's token end and its last day: always with the date, in English, the time with its zone (QA m6); shortWhen in English too", () => {
   const now = new Date(2026, 11, 30, 9, 0).getTime();
   const today = new Date(2026, 11, 30, 14, 5).getTime();
   const later = new Date(2027, 0, 2, 14, 5).getTime();
   const gone = new Date(2026, 11, 28, 14, 5).getTime();
-  const time = new Date(today).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  expect(shortWhen(today, now)).toBe(time);
-  expect(shortWhen(later, now)).toBe(new Date(later).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }));
-  expect(shortWhen(later, now)).toContain(new Date(later).toLocaleDateString([], { month: "short" }));
-  expect(shortWhen(later, now)).not.toBe(new Date(later).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
-  const view = { email: null, orgName: null, subscriptionType: null, endsAt: null, renewedAt: now - 3_600_000, withheld: null, problem: null };
-  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: today }} now={now} />)).toContain(`token until ${time}`);
-  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: later }} now={now} />)).toContain(`token until ${shortWhen(later, now)}`);
-  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: gone }} now={now} />)).toContain(`token ended ${shortWhen(gone, now)}`);
-  expect(renderToStaticMarkup(<SigninLine signin={{ ...view, expiresAt: 0 }} now={now} />)).not.toContain("token");
+  expect(shortWhen(today, now)).toBe("14:05");
+  expect(shortWhen(later, now)).toBe("2 Jan, 14:05");
+  const view = { email: null, orgName: null, subscriptionType: null, endsAt: null as number | null, renewedAt: now - 3_600_000, withheld: null, problem: null };
+  const line = (signin: Partial<typeof view> & { expiresAt: number }) => renderToStaticMarkup(<SigninLine signin={{ ...view, ...signin }} now={now} />);
+  // Today's token end too: its date and its zone, never a bare clock time.
+  expect(line({ expiresAt: today })).toContain(`token until ${momentWords(today)}`);
+  expect(momentWords(today)).toMatch(/^30 Dec 2026, 14:05 \S+$/);
+  expect(line({ expiresAt: later })).toContain(`token until ${momentWords(later)}`);
+  expect(line({ expiresAt: gone })).toContain(`token ended ${momentWords(gone)}`);
+  expect(line({ expiresAt: 0 })).not.toContain("token");
+  // Its last day in English whatever the browser's language: «sign in again by 25 Jan 2027».
+  expect(line({ expiresAt: 0, endsAt: new Date(2027, 0, 25, 12, 0).getTime() })).toContain("sign in again by 25 Jan 2027");
+  // A key's or a secret's dates the same way: «added 28 Dec 2026», never the browser's «28 дек. 2026 г.».
+  expect(credentialDates(new Date(2026, 11, 28, 12, 0).getTime(), null)).toBe("added 28 Dec 2026");
 });
