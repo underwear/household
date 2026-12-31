@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fstatSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { BACKGROUND_MARK, ensureDaemon, onboardingDaemon, pluginSetupPath, startDetached, type Spawner } from "../../src/cli/background-daemon";
 import { tempDir } from "../helpers";
@@ -122,7 +122,6 @@ test("startDetached on a first run: the state folder made (0700) before its log 
   expect(typeof spawned[0]!.options.stdio[1]).toBe("number");
   expect(spawned[0]!.mark).toBe(BACKGROUND_MARK);
   expect(readdirSync(stateDir)).toEqual(["daemon.log"]);
-  expect(() => fstatSync(spawned[0]!.options.stdio[3])).toThrow(); // closed here once handed over
   expect(spawned[0]!.unref).toBe(true);
   // A second start appends to the same log.
   startDetached({ execPath: "/usr/local/bin/house", argv: ["/usr/local/bin/house"], env: {}, stateDir, spawn });

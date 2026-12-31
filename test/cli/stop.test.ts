@@ -196,7 +196,7 @@ test("takeBackgroundMark: only a regular file holding exactly the mark, read onc
   expect(() => fstatSync(marked)).toThrow(); // closed: nothing started after inherits it
   expect(takeBackgroundMark(file("household-background-start"))).toBe(false);
   expect(takeBackgroundMark(file(`${BACKGROUND_MARK}more`))).toBe(false);
-  expect(takeBackgroundMark(987)).toBe(false); // not open
+  expect(takeBackgroundMark(1_000_000)).toBe(false); // not open (never a number this process may be using: it would be closed)
   expect([launchOf(true, true), launchOf(false, true), launchOf(true, false), launchOf(false, false)]).toEqual(["terminal", "background", "terminal", "other"]);
 });
 
