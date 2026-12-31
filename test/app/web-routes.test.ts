@@ -38,7 +38,9 @@ import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGrou
 import { bundledRegistry } from "../plugins/http-channel-kit";
 import { web, webChat } from "../../src/channel-adapters/web";
 import { cookieValue, sessionCookieName, WebAuth } from "../../src/app/web-auth";
-import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
+import { fieldErrors, SCOUTS_OFF_WORDS, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
+import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
+import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { FeatureRegistry, houseFeatures } from "../../src/core/house-features";
 import type { HouseView, KeysView, KeyView, MeView, WriteView } from "../../src/app/web-views";
@@ -2771,4 +2773,24 @@ test("a sign-in key is never changed into a pasted key in place (refused under t
     expect((await env.call("POST", "/api/keys", { name, provider, value })).status).toBe(201);
     expect((await env.store.load()).keys.find((key) => key.name === name)!.value).toBe(value);
   }
+});
+
+test("QA m7 (GPT 4): a secret's change that turns Scouts may use off says so beside a paused workspace's warning, and in a saved-but-not-applied answer too", async () => {
+  const access = new ScoutSecretAccess(new SqliteStore(":memory:"));
+  const { call, signIn, failApply } = setup(`version: ${CONFIG_VERSION}\n${CONFIG}`, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ scoutAccess: access, pausedBy: () => "over its budget" }));
+  await signIn();
+  const added = await call("POST", "/api/houses/work/secrets", { name: "token", value: "synthetic-token-value", hosts: ["api.example.com"], env: "EXAMPLE_TOKEN", scouts: true });
+  expect([added.status, added.status === 201 ? "" : await added.text()]).toEqual([201, ""]);
+  // A header written otherwise binds it as before: nothing said of it.
+  const same = await call("PATCH", "/api/houses/work/secrets/token", { header: "Authorization" });
+  expect(((await same.json()) as { scoutsOff?: true }).scoutsOff).toBeUndefined();
+  const changed = await call("PATCH", "/api/houses/work/secrets/token", { header: "x-other" });
+  expect(changed.status).toBe(200);
+  expect(await changed.json()).toMatchObject({ scoutsOff: true, paused: "over its budget" });
+  // Allowed again, then a change that is saved but not applied: its answer still says what it turned off.
+  expect((await call("PUT", "/api/houses/work/secrets/token/scouts", { on: true })).status).toBe(200);
+  failApply(new Error("reload failed"));
+  const notApplied = await call("PATCH", "/api/houses/work/secrets/token", { env: "OTHER_TOKEN" });
+  expect(notApplied.status).toBe(500);
+  expect(await notApplied.json()).toEqual({ error: `saved in household.yaml, but the daemon could not apply it: see its log; ${SCOUTS_OFF_WORDS}` });
 });

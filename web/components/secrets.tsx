@@ -57,23 +57,17 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
     api.secretSources(house).then((list) => { setSources(list); setSourcesError(undefined); }, (e: Error) => setSourcesError(e.message)),
   ]), [house]);
   useEffect(() => void load(), [load]);
-  const save = async (write: Promise<unknown>, done: string) => {
-    try {
-      const warning = await written(write);
-      notify(warning ?? done, warning !== undefined);
-    } finally {
-      await load();
-    }
-  };
   /**
-   * An edit saved: a change of its hosts, header or variable turns "Scouts may use" off (the server says `scoutsOff`),
-   * said with how to allow it again; else "saved" (or what the write said, as any save).
+   * A write, then what it came to said once, before the list is read again (a slow read never holds it back): its
+   * warning (a paused workspace, saved but not applied) or `done`, with what `more` adds of its answer.
    */
-  const saveEdit = async (name: string, fields: SecretFields) => {
-    let off = false;
-    await save(api.updateSecret(house, name, fields).then((answer) => { off = answer.scoutsOff === true; return answer; }), `Secret ${name} saved`);
-    if (off) notify(scoutsOffWords(name), true);
-  };
+  const save = (write: Promise<unknown>, done: string, more?: (answer: unknown) => string | undefined) => saveAndSay(write, done, { notify, load, ...(more ? { more } : {}) });
+  /**
+   * An edit saved: a change of its hosts, header or variable turns "Scouts may use" off (the server says `scoutsOff`;
+   * saved but not applied, its warning says so), said in the same notice as any other warning.
+   */
+  const saveEdit = (name: string, fields: SecretFields) =>
+    save(api.updateSecret(house, name, fields), `Secret ${name} saved`, (answer) => ((answer as { scoutsOff?: unknown }).scoutsOff === true ? SCOUTS_OFF : undefined));
   /** A switch pressed (hide from bots, scouts may use): said when done, the list read again. */
   const toggle = (write: Promise<unknown>, done: string) => save(write, done).catch((e: Error) => notify(e.message, true));
   // The account as the list showed it when the dialog opened (its workspace's revision, its version): fixed through the
@@ -240,8 +234,31 @@ export function SecretSwitches({ secret, onHidden, onScouts }: { secret: Pick<Se
   );
 }
 
-/** What an edit that turned "Scouts may use" off says. */
-export const scoutsOffWords = (name: string) => `Secret ${name} saved. Scouts may no longer use it: its hosts, header or variable changed, which turns “Scouts may use” off. Turn it on again if they should.`;
+/**
+ * A write, then what it came to said once (`savedWords`), before `load` reads the list again (a slow read never holds
+ * it back): its warning or `done`, with what `more` adds of its answer. A refusal (nothing saved) throws, after the read.
+ */
+export async function saveAndSay(write: Promise<unknown>, done: string, { notify, load, more }: { notify: Notify; load: () => Promise<unknown>; more?: (answer: unknown) => string | undefined }): Promise<void> {
+  try {
+    let extra: string | undefined;
+    const warning = await written(write.then((answer) => { extra = more?.(answer); return answer; }));
+    notify(...savedWords(warning, done, extra));
+  } finally {
+    await load();
+  }
+}
+
+/** What an edit that turned "Scouts may use" off adds to what its save says. */
+export const SCOUTS_OFF = "Scouts may no longer use it: its hosts, header or variable changed, which turns “Scouts may use” off. Turn it on again if they should.";
+
+/**
+ * What a save says, once: its warning (a paused workspace, saved but not applied) or `done`, then `extra` (Scouts may
+ * use turned off); a warning when either is there.
+ */
+export function savedWords(warning: string | undefined, done: string, extra?: string): [string, boolean] {
+  const first = warning ?? done;
+  return [extra ? `${/[.!?]$/.test(first) ? first : `${first}.`} ${extra}` : first, warning !== undefined || extra !== undefined];
+}
 
 /** What removing `account` of `source` carries: the workspace's revision and the account's version, as `source` lists them. */
 export function sourceAccountSeen(source: SourceSummary, account: string): { revision: string; version: string } {

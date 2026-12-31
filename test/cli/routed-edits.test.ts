@@ -125,17 +125,28 @@ test("secrets: added hidden from bots and allowed for scouts in one request; one
 
 test("with Household stopped, an edit here keeps “Scouts may use” in line: a header changed and changed back loses it; a rotation keeps it; a workspace gone takes its record", async () => {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
-  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      token: {value: synthetic-token, hosts: [api.example.com], env: TOKEN}\n      other: {value: synthetic-other, hosts: [api.example.com], env: OTHER}\n  lab:\n    network: {allow: []}\n    secrets:\n      token: {value: synthetic-token, hosts: [api.example.com], env: TOKEN}\n`);
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      token: {value: synthetic-token, hosts: [api.example.com], env: TOKEN}\n      other: {value: synthetic-other, hosts: [api.example.com], env: OTHER}\n      multi: {value: synthetic-multi, hosts: [a.example.com, b.example.com], env: MULTI}\n  lab:\n    network: {allow: []}\n    secrets:\n      token: {value: synthetic-token, hosts: [api.example.com], env: TOKEN}\n`);
   const config = new ConfigStore(paths.configFile, knownChannelKinds, reservedEnvOf(), configCheck(knownAgents()));
   const secretOf = async (house: string, name: string) => (await config.load()).houses.find((each) => each.name === house)!.secrets!.find((each) => each.name === name)!;
   const state = new SqliteStore(paths.database);
   const access = new ScoutSecretAccess(state);
-  for (const [house, name] of [["work", "token"], ["work", "other"], ["lab", "token"]] as const) access.set(house, await secretOf(house, name), true);
+  for (const [house, name] of [["work", "token"], ["work", "other"], ["work", "multi"], ["lab", "token"]] as const) access.set(house, await secretOf(house, name), true);
   state.close();
   const ok = async (args: string[]) => { const ran = await house(paths, args); expect([args.join(" "), ran.code, ran.err]).toEqual([args.join(" "), 0, ""]); return ran.out; };
-  // QA m7: with Household stopped its record isn't read here: a change that turns the switch off is said as such.
-  expect(await ok(["secret", "set", "work", "token", "--header", "x-other"])).toBe("secret 'work/token' changed\nif scouts could use it, they no longer may: a change of its hosts, header or variable turns \"Scouts may use\" off; allow it again with house secret scouts work token on\ndaemon not running; changes apply on next `house start`\n");
-  await ok(["secret", "set", "work", "token", "--header", "authorization"]);
+  const stopped = "daemon not running; changes apply on next `house start`\n";
+  // QA m7 (GPT 1): with Household stopped, said only when this edit's write voided it: the same variable, a header
+  // written otherwise, the same hosts in another order bind it as before, and say nothing of it.
+  for (const args of [["--env", "TOKEN"], ["--header", "Authorization"]]) expect(await ok(["secret", "set", "work", "token", ...args])).toBe(`secret 'work/token' changed\n${stopped}`);
+  expect(await ok(["secret", "set", "work", "multi", "--host", "b.example.com,a.example.com"])).toBe(`secret 'work/multi' changed\n${stopped}`);
+  const still = new SqliteStore(paths.database);
+  try {
+    expect(new ScoutSecretAccess(still).allowed("work", await secretOf("work", "token"))).toBe(true);
+    expect(new ScoutSecretAccess(still).allowed("work", await secretOf("work", "multi"))).toBe(true);
+  } finally { still.close(); }
+  // A real change: said, as it is.
+  expect(await ok(["secret", "set", "work", "token", "--header", "x-other"])).toBe(`secret 'work/token' changed\nscouts may no longer use it: its hosts, header or variable changed, which turns "Scouts may use" off; allow it again with house secret scouts work token on\n${stopped}`);
+  // Changed back: it was off already, so nothing more to say.
+  expect(await ok(["secret", "set", "work", "token", "--header", "authorization"])).toBe(`secret 'work/token' changed\n${stopped}`);
   // A workspace taken out of the config by hand: the next edit here takes its record.
   writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace(/\n  lab:\n[\s\S]*$/, "\n"));
   expect(await ok(["secret", "set", "work", "other", "--value", "rotated-other"])).toBe("secret 'work/other' changed\ndaemon not running; changes apply on next `house start`\n");

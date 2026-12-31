@@ -1,5 +1,6 @@
 import { isSourceManaged, SECRET_HOSTS_MAX } from "../core/secrets";
 import type { ScoutSecretAccess } from "./scout-secret-access";
+import { SAVED_NOT_APPLIED } from "./config-writes";
 import { randomBytes } from "node:crypto";
 import type { ConnectorSummary } from "../core/connectors";
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
@@ -423,6 +424,9 @@ async function bodyOf<T>(request: Request, schema: z.ZodType<T>, prepare: (raw: 
 /** A failed reload after a write (the reload logs why): the change is in household.yaml all the same. */
 /** Saved, not applied; `message`: what else was done meanwhile, said beside it (a workspace's accounts removed). */
 class NotApplied extends Error {}
+
+/** What a secret's change says when it turned "Scouts may use" off (its hosts, header or variable bound otherwise now). */
+export const SCOUTS_OFF_WORDS = "scouts may no longer use it: its hosts, header or variable changed, which turns \"Scouts may use\" off";
 
 /**
  * The web UI's routes: `/login` (a sign-in link) and the JSON API under `/api/`, all but sign-in and sign-out for
@@ -1396,7 +1400,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       };
       const before = allowedNow(await config.load());
       const saved = await config.updateSecret(houseName!, name!, fields, { variableProblem, confirmed: confirm === "old-scouts" });
-      return secretsWritten(saved, houseName!, `${houseName}/${name} changed`, 200, before && !allowedNow(saved) ? { scoutsOff: true } : {});
+      const scoutsOff = before && !allowedNow(saved);
+      // Saved but not applied: the change stands, and so does what it turned off: said in that answer too.
+      return secretsWritten(saved, houseName!, `${houseName}/${name} changed`, 200, scoutsOff ? { scoutsOff: true } : {}).catch((error: unknown) => {
+        if (error instanceof NotApplied && scoutsOff) throw new NotApplied(`${error.message ? `${error.message}; ` : ""}${SCOUTS_OFF_WORDS}`);
+        throw error;
+      });
     }],
     // `?confirm=old-scouts`: its owner read that an old scout used it (`OldScoutsConfirm`), and deletes it anyway.
     ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!, undefined, { confirmed: new URL(request.url).searchParams.get("confirm") === "old-scouts" }), houseName!, `${houseName}/${name} removed`)],
@@ -1906,7 +1915,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // An owner's error reads as a refusal does here: this is the owner's page.
       if (error instanceof HouseholdError || error instanceof OwnerError) return failure(400, withoutPaths(error.message));
       // The reload logged its failure already.
-      if (error instanceof NotApplied) return failure(500, `saved in household.yaml, but the daemon could not apply it: see its log${error.message ? `; ${error.message}` : ""}`);
+      if (error instanceof NotApplied) return failure(500, `${SAVED_NOT_APPLIED} see its log${error.message ? `; ${error.message}` : ""}`);
       // Of any other error, a ref only; its text, masked, goes to the log under it (`failureAnswer`).
       return failure(500, failureAnswer(error, `web: ${request.method} ${path}`, { log: (line) => events.error(line), secrets: () => deps.secretValues?.() ?? [] }));
     }

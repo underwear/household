@@ -214,10 +214,16 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
  * "Scouts may use" brought in line with a config this command wrote with Household stopped (`ScoutSecretAccess.follow`).
  * Not done when the database can't be opened: said, so the owner checks those switches once Household runs.
  */
-function followScoutAccess(paths: Paths, household: Household): void {
-  try { withStoppedState(paths.database, (state) => new ScoutSecretAccess(state).follow(household.houses, state.keysWithPrefix(SCOUT_ACCESS_PREFIX))); }
-  catch (error) { note(`warning: what scouts may use could not be checked against this change (${error instanceof Error ? inline(error.message) : "unknown"}): check Secrets → Scouts may use once Household runs`); }
+function followScoutAccess(paths: Paths, household: Household, followed: ScoutAccessFollowed): void {
+  try { withStoppedState(paths.database, (state) => { followed.voided.push(...new ScoutSecretAccess(state).follow(household.houses, state.keysWithPrefix(SCOUT_ACCESS_PREFIX))); }); }
+  catch (error) {
+    followed.unchecked = true;
+    note(`warning: what scouts may use could not be checked against this change (${error instanceof Error ? inline(error.message) : "unknown"}): check Secrets → Scouts may use once Household runs`);
+  }
 }
+
+/** What the edits made here did to "Scouts may use" (`followScoutAccess`): the opt-ins they voided, or that it can't be told. */
+interface ScoutAccessFollowed { voided: { house: string; name: string }[]; unchecked?: true }
 
 /**
  * A new workspace's name refused, offline (no daemon to ask), while the database's records say a workspace of that
@@ -578,6 +584,8 @@ async function main(argv: string[]): Promise<void> {
   /** The facts each change's own store was made with, read inside its scope (`writable`). */
   const factsOf = new WeakMap<ConfigStore, Facts>();
   const factsIn = (store: ConfigStore) => factsOf.get(store) ?? (() => { throw new Error("a store made outside a change's scope"); })();
+  /** What this command's edits made here did to "Scouts may use" (`followScoutAccess`). */
+  const scoutAccessFollowed: ScoutAccessFollowed = { voided: [] };
   const writable = async (gate: WriteGate) => {
     // Read here, inside the scope: what the change is checked with is what is there now, with no restore or import between.
     const fresh = await readFacts(true);
@@ -586,7 +594,7 @@ async function main(argv: string[]): Promise<void> {
     store.onCreate((name) => refuseOrphanedName(paths, name));
     // "Scouts may use" follows each edit made here (Household stopped, its lock held), as the daemon's own do: a
     // secret rebound, even back, loses it; a workspace deleted takes its record.
-    store.onWrite((household) => followScoutAccess(paths, household));
+    store.onWrite((household) => followScoutAccess(paths, household, scoutAccessFollowed));
     factsOf.set(store, fresh);
     return store;
   };
@@ -746,9 +754,12 @@ async function main(argv: string[]): Promise<void> {
     });
     say(`secret '${args[1]}/${args[2]}' changed`);
     const scoutsAgain = `house secret scouts ${args[1]} ${args[2]} on`;
+    // With Household stopped: what this edit's own write voided (its hosts, header or variable bound otherwise now), never
+    // guessed from the flags given (the same variable, or a header written otherwise, binds it as before).
+    if (via === "here" && scoutAccessFollowed.voided.some((each) => each.house === args[1] && each.name === args[2])) scoutsOff = true;
     if (scoutsOff) say(`scouts may no longer use it: its hosts, header or variable changed, which turns "Scouts may use" off; allow it again with ${scoutsAgain}`);
     // Household stopped: its record can't be read here, so a change that would turn it off is said as such.
-    else if (via === "here" && (change.hosts !== undefined || change.env !== undefined || change.header !== undefined)) say(`if scouts could use it, they no longer may: a change of its hosts, header or variable turns "Scouts may use" off; allow it again with ${scoutsAgain}`);
+    else if (via === "here" && scoutAccessFollowed.unchecked) say(`whether scouts may still use it could not be checked (said above): a change of its hosts, header or variable turns "Scouts may use" off; once Household runs, see Secrets, or allow it again with ${scoutsAgain}`);
     return via === "here" ? notifyDaemon(paths) : undefined;
   }
   // The two switches, each on its own (amendment 5): hidden from bots (household.yaml, also without a daemon), and

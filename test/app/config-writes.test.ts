@@ -238,6 +238,10 @@ test("an answer is taken only as Household gives one: a final status, the route'
     ];
     for (const [index, reply] of unknown.entries()) expect([index, await send(reply)]).toEqual([index, expect.any(UnknownOutcome)]);
     expect((await send(() => Response.json({ result: { status: 400, body: { error: "workspace 'lab' exists already" } } }))).message).toBe("workspace 'lab' exists already");
+    // Saved but not applied (the web routes' own 500 that says so): done, in its words, never "may or may not" (GPT 4).
+    const saved = await send(() => Response.json({ result: { status: 500, body: { error: "saved in household.yaml, but the daemon could not apply it: see its log; scouts may no longer use it" } } }));
+    expect(saved).not.toBeInstanceOf(UnknownOutcome);
+    expect(saved.message).toBe("saved in household.yaml, but the daemon could not apply it: see its log; scouts may no longer use it");
     // The control layer's own refusal, its error alone: its words.
     expect((await send(() => Response.json({ error: "bad request" }, { status: 400 }))).message).toBe("daemon: bad request");
   } finally {

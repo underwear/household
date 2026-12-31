@@ -7,6 +7,9 @@ import type { Paths } from "../infra/paths";
 import { refuseEditForBackup } from "./backup-guard";
 import type { ApiAnswer, ApiCall } from "./daemon";
 
+/** How a web route's answer starts when it saved household.yaml and could not apply it (a 500): done, said so. */
+export const SAVED_NOT_APPLIED = "saved in household.yaml, but the daemon could not apply it:";
+
 /*
  * How a `house` command changes the config (pairs-design-v3 §5, amended): the daemon's lock first. A running Household
  * holds it: the command goes to it, once, through the route its admin uses (the same checks, the same edit), within a
@@ -145,6 +148,9 @@ async function sendOnce(socket: string, call: Routed, answerMs: number): Promise
     if (typeof body?.error === "string" && body.error.trim()) throw new HouseholdError(body.error);
     throw new UnknownOutcome(`it answered ${status} without saying why`);
   }
+  // Saved but not applied (the web routes' 500 that says so): done, in its words, what it turned off among them; never
+  // "it may or may not have done it".
+  if (status === 500 && typeof body?.error === "string" && body.error.startsWith(SAVED_NOT_APPLIED)) throw new HouseholdError(body.error);
   // A success says nothing of a refusal, and holds what its route's always does, as such.
   if (status >= 200 && status < 300 && body && !("error" in body) && ANSWERS[call.expects](body, call.of)) return body;
   throw new UnknownOutcome(status >= 500 ? `it failed while doing it (HTTP ${status})` : `it answered ${status} with no answer of that route's`);
