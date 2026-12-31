@@ -14,13 +14,16 @@ itself.**
   what the plugin is and what it may do, with the digest of that copy, and installs exactly that copy once you
   confirm. Editing the original folder afterwards changes nothing: add it again to take a new version. A local plugin
   starts off; you turn it on.
-- **Replacing a local plugin** with another version works only while it is turned off: one that is turned on, running
-  or failed, is refused ("turn it off first"), so a new version never starts by surprise at some later reload. Before
-  you confirm, `house plugin add` shows what the new version takes over: its settings in household.yaml, the data
-  Household keeps for it, the owners on platforms it brings (who they are is then its code's to say), and the hosts,
-  grants and variables in bots that are new. The one exception is putting back the very code you approved, with the
-  same `--override` choice, when its copy is missing (after a restore, say): it then starts at once, turned on as it
-  was, and `house plugin add` says how it is running.
+- **Replacing a local plugin** with another version works only while it is turned off, and that off is in effect: one
+  that is turned on (running or failed), whose `plugins.<id>` section in household.yaml can't be read, whose change to
+  off isn't applied yet, or that is being turned on or off at that moment is refused ("turn it off first"), so a new
+  version never starts by surprise at some later reload. Removing it is refused the same way. Before you confirm,
+  `house plugin add` shows what the new version takes over: its settings in household.yaml as the file says them now,
+  the data Household keeps for it, the owners on platforms it brings (who they are is then its code's to say), and the
+  hosts, grants and variables in bots that are new. The one exception is putting back the very code you approved, with
+  the same `--override` choice, when Household found its copy missing as it started (after a restore, say): it stays
+  turned on and starts at the next reload, and `house plugin enable <id>` starts it at once. Only a `house` command of
+  the same version as Household can put code back this way, since an older one would tell you it is off.
 - A local plugin may replace a built-in one of the same name only when you say so (`--override`). It then shares the
   built-in one's data: if it upgrades that data, removing it leaves data newer than the built-in plugin knows, and the
   built-in plugin stays off until Household is updated.
@@ -623,19 +626,22 @@ in the plugin's tables, and a new bot of the same name may see it once the plugi
 A backup holds what plugins keep in Household's database, and their settings in household.yaml, but never a local
 plugin's code. It lists the plugins it was made with and their versions; restoring it into a Household that lacks one
 says so, and keeps that plugin's data, unread, until you add it. After a restore, a local plugin that was on shows
-"code missing": add the same folder again with `house plugin add <folder>`, and it starts as it was. To take another
-version instead, turn it off first (`house plugin disable <id>`), add it, then turn it on.
+"code missing": add the same folder again with `house plugin add <folder>` (with `--override` if you added it that
+way), and it starts at the next reload, or at once with `house plugin enable <id>`. To take another version instead,
+turn it off first (`house plugin disable <id>`), add it, then turn it on.
 
 Cards a plugin left waiting for you (a connector's changes asking for your approval) are never acted on by adding it.
 A restore cancels every card that was waiting. A plugin whose code went missing otherwise keeps its cards waiting,
-undecidable: put its code back and you decide them as before; turn it off and they are cancelled. Nothing cancelled
-comes back when you add the plugin again or turn it on: a bot asks again if it still needs to.
+undecidable: put its code back and you decide them as before; turn it off and its cards are cancelled (a card from
+before Household tied cards to a plugin waits until the next start if another plugin also claims its kind, and is
+cancelled then). A broken `plugins.<id>` section is a failure, not an off: its cards wait until you fix it or turn it
+off. Nothing cancelled comes back when you add the plugin again or turn it on: a bot asks again if it still needs to.
 
 ## Commands
 
 - `house plugin ls`: every plugin, on or off, why one isn't working, and what each may do.
 - `house plugin add <folder> [--override] [--yes]`: add a local plugin (it starts off), or replace one that is turned
-  off.
+  off; or put back the approved code of one turned on whose copy is missing (it starts at the next reload).
 - `house plugin enable <id>` and `house plugin disable <id>`: turn one on or off.
 - `house plugin settings <id>`: a plugin's settings, what each takes, and its default.
 - `house plugin set <id> <name>=<value>…`: change a plugin's settings; `house plugin set <id> <name>… --reset` puts
