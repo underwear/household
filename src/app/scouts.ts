@@ -570,12 +570,13 @@ export class Scouts {
       // Said by its place in values, never by its name (one may hold the data itself).
       for(const [index,value] of Object.values(values).entries()){
         const lower=value.toLowerCase();
-        if(network.entries.some(entry=>entry.host.toLowerCase().includes(lower)))throw new HouseholdError(`values: value ${index+1} is also in network: what your human's card keeps never holds data you pass; leave it out of values, or out of network`);
-        if(Object.keys(values).some(each=>each.includes(lower)))throw new HouseholdError(`values: value ${index+1} is also in a value's name: what your human's card keeps never holds data you pass; name it for what it is`);
+        // In the owner's words for their own start (it has no card), in the bot's for a bot's.
+        if(network.entries.some(entry=>entry.host.toLowerCase().includes(lower)))throw new HouseholdError(byOwner?`data: value ${index+1} is also in the network: the run's record keeps its hosts, never its data; leave it out of one of them`:`values: value ${index+1} is also in network: what your human's card keeps never holds data you pass; leave it out of values, or out of network`);
+        if(Object.keys(values).some(each=>each.includes(lower)))throw new HouseholdError(byOwner?`data: value ${index+1} is also in a value's name: the run's record keeps the names, never the data; name it for what it is`:`values: value ${index+1} is also in a value's name: what your human's card keeps never holds data you pass; name it for what it is`);
       }
       // One harness for every scout of the workspace; none chosen yet, none starts.
       const agent=house.scoutAgent;
-      if(!agent)throw new HouseholdError("Your human has not chosen a harness for scouts yet: choose one in Scouts → Settings (house scout settings)");
+      if(!agent)throw new HouseholdError(byOwner?"No harness is chosen for scouts yet: choose one in Scouts → Settings (house scout settings)":"Your human has not chosen a harness for scouts yet: choose one in Scouts → Settings (house scout settings)");
       const named=this.deps.harness(house.name,agent);
       if("problem" in named)throw new HouseholdError(`Scouts can't run now: ${named.problem}`);
       // Its image as the runtime resolves it (what its VM is made from), once: the card shows it, the decision freezes it.

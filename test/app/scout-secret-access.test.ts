@@ -140,3 +140,17 @@ test("the wiring puts a value into the run's VM through its exec, on stdin: neve
   expect(existsSync(scoutStorage.runPath("work", "scout-abc"))).toBe(false);
   expect(readdirSync(join(root, "state"))).toEqual([]);
 });
+
+test("QA m4 (GPT minor): the wiring hands the owner's own start to the access check as the owner's, so it is refused in their words", () => {
+  const asked: (boolean | undefined)[] = [];
+  const { scouts } = wireScouts({
+    deps: { paths: { stateDir: join(tempDir(), "state") }, records: { agentRecords: new SqliteStore(":memory:").agentRecords }, config: { load: async () => ({ daemon: {}, keys: [], houses: [] }) }, events: { info: () => {} }, revocations: {}, pets: {} } as never,
+    allocations: () => [], paused: () => undefined, chat: {} as never, delivery: { send: () => {} } as never, homeAccess: {} as never, inboxes: {} as never, deletions: { has: () => false } as never, active: {} as never,
+    enqueue: (job) => job(), launch: async () => {}, discardVm: () => {}, lastPlacement: () => undefined, applied: () => undefined, placed: () => [], unavailable: () => [],
+    access: { eligible: (house: string, name: string, secret: Secret | undefined, owner?: boolean) => { asked.push(owner); return new ScoutSecretAccess(new SqliteStore(":memory:")).eligible(house, name, secret, owner); }, allowed: () => false } as never, harness: () => ({ problem: "none" }),
+  });
+  const deps = (scouts as unknown as { deps: { access: { eligible(house: string, name: string, secret: Secret | undefined, owner?: boolean): { ok: boolean; reason?: string } } } }).deps;
+  expect(deps.access.eligible("work", "github", secret(), true)).toEqual({ ok: false, reason: "scouts may not use github: allow it in Secrets → Scouts may use (house secret scouts work github on)" });
+  expect(deps.access.eligible("work", "github", secret())).toMatchObject({ reason: expect.stringContaining("your human") });
+  expect(asked).toEqual([true, undefined]);
+});

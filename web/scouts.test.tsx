@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { harnessWords, OldScouts, OldScoutsNoticeView, ScoutRuns, ScoutsPage, startedWords, type ScoutPageView } from "./components/scouts";
-import { SecretDialog, secretFieldsOf, SecretSwitches, scoutsOffWords } from "./components/secrets";
+import { harnessWords, OldScouts, OldScoutsNoticeView, ScoutRuns, ScoutsPage, startedWords, startScout, type ScoutPageView } from "./components/scouts";
+import { saveAndSay, savedWords, SCOUTS_OFF, SecretDialog, secretFieldsOf, SecretSwitches } from "./components/secrets";
 import { Shell } from "./components/shell";
 import { WorkspaceFeatureSettings } from "./components/workspace-features";
 import { FeatureRegistry } from "../src/core/house-features";
 import { routeOf } from "./router";
-import { api, type WorkspaceView, type SecretView } from "./api";
+import { api, NotApplied, type WorkspaceView, type SecretView } from "./api";
 import { scoutApi, type ScoutRunView } from "./scout-api";
 
 /** The features list as `GET /api/features` gives it with no plugin on. */
@@ -159,7 +159,7 @@ test("QA m12: the Scouts page names its harness as people do (with its model), a
   expect(html).toContain("Runs on Codex · 2 vCPU");
   expect(html).not.toContain("codex-app-server");
   const features = renderToStaticMarkup(<WorkspaceFeatureSettings known={FEATURES} house={house} refresh={noop} notify={() => {}} />);
-  expect(features).toContain("A bot can start a scout for a task: a separate agent in a disposable VM, with a browser and base tools. Each run waits for you to press Run on its card.");
+  expect(features).toContain("A bot can ask for a scout for a task: an agent in a disposable VM, with a browser and base tools. What a bot asks for runs only once you press Run on its card.");
   expect(features).not.toContain("specialists");
 });
 
@@ -179,6 +179,42 @@ test("QA M2: a secret's row has two switches named for what they are, each press
   expect(readFileSync(join(import.meta.dir, "components", "secrets.tsx"), "utf8")).toContain('<span className="row-edit"><RowActions');
 });
 
-test("QA m7: an edit that turned Scouts may use off says so, with how to allow it again", async () => {
-  expect(scoutsOffWords("github")).toBe("Secret github saved. Scouts may no longer use it: its hosts, header or variable changed, which turns “Scouts may use” off. Turn it on again if they should.");
+test("QA m7 (GPT 4): a save's warnings are said once, together, before the list is read again: a stalled read holds back none of them", async () => {
+  expect(savedWords(undefined, "Secret github saved", SCOUTS_OFF)).toEqual([`Secret github saved. ${SCOUTS_OFF}`, true]);
+  expect(savedWords(undefined, "Secret github saved")).toEqual(["Secret github saved", false]);
+  const told: [string, boolean | undefined][] = [];
+  const notify = (text: string, warning?: boolean) => { told.push([text, warning]); };
+  let read!: () => void;
+  const reading = new Promise<void>((resolve) => { read = resolve; });
+  // Saved into a paused workspace, and Scouts may use turned off: both in the one notice, said while the read still waits.
+  const saving = saveAndSay(Promise.resolve({ secrets: [], paused: "over its budget", scoutsOff: true }), "Secret github saved", { notify, load: () => reading, more: (answer) => ((answer as { scoutsOff?: true }).scoutsOff ? SCOUTS_OFF : undefined) });
+  await Bun.sleep(0);
+  expect(told).toHaveLength(1);
+  expect(told[0]![0]).toContain("This workspace");
+  expect(told[0]![0]).toContain("over its budget");
+  expect(told[0]![0]).toEndWith(SCOUTS_OFF);
+  expect(told[0]![1]).toBe(true);
+  read();
+  await saving;
+  expect(told).toHaveLength(1);
+  // Saved but not applied: the server's words (what it turned off among them) are the notice.
+  told.length = 0;
+  await saveAndSay(Promise.reject(new NotApplied(`saved in household.yaml, but the daemon could not apply it: see its log; scouts may no longer use it`)), "Secret github saved", { notify, load: async () => {} });
+  expect(told).toEqual([["saved in household.yaml, but the daemon could not apply it: see its log; scouts may no longer use it", true]]);
+});
+
+test("QA m8 (GPT 5): a start the server took (201) is done: said with where its secrets fill in, the dialog closes; a failed read of the runs is said apart and starts nothing again", async () => {
+  const told: [string, boolean | undefined][] = [];
+  let starts = 0;
+  const start = async () => { starts++; return { secrets: [{ name: "github", hosts: ["api.github.com:443"], unusable: [] }] }; };
+  // The runs' read fails (503) after the start: the start still resolves (the dialog closes), never inviting a second one.
+  await expect(startScout(start, async () => { throw new Error("the daemon answered 503"); }, (text, warning) => { told.push([text, warning]); })).resolves.toBeUndefined();
+  await Bun.sleep(0);
+  expect(starts).toBe(1);
+  expect(told[0]).toEqual(["Scout started: it gets ready, then its thread opens in the chat. Secrets: github → api.github.com:443.", false]);
+  expect(told[1]).toEqual(["Scout started: it gets ready, then its thread opens in the chat. Secrets: github → api.github.com:443. The list of runs can't be read now (the daemon answered 503): it shows with the next read.", true]);
+  // A start the server refused: refused (the dialog says why), nothing said as started.
+  told.length = 0;
+  await expect(startScout(async () => { throw new Error("secrets: scouts may not use stripe"); }, async () => {}, (text, warning) => { told.push([text, warning]); })).rejects.toThrow("scouts may not use stripe");
+  expect(told).toEqual([]);
 });

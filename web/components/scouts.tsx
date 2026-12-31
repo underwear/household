@@ -137,14 +137,23 @@ export function ScoutsPage({ house, agents, keys, refresh, notify, initial }: Sc
       )}
       {starting && view && (
         <StartScoutDialog house={house} limits={view.limits} onClose={() => setStarting(false)}
-          start={async (value) => {
-            const started = await scoutApi.start(house.name, value);
-            await load();
-            notify(...startedWords(started.secrets ?? []));
-          }} />
+          start={(value) => startScout(() => scoutApi.start(house.name, value), load, notify)} />
       )}
     </Page>
   );
+}
+
+/**
+ * The owner's own start: once the start is answered (201) it is done, said with where each secret fills in, and the
+ * dialog closes; the list read again after it is its own matter, its failure said apart, never as a start that failed
+ * (which would invite a second start of the same task).
+ */
+export async function startScout(start: () => Promise<{ secrets?: { name: string; hosts: string[]; unusable: string[] }[] }>, load: () => Promise<void>, notify: Notify): Promise<void> {
+  const started = await start();
+  const [text, short] = startedWords(started.secrets ?? []);
+  notify(text, short);
+  // Said again with the start's own words, so a failed read never hides where its secrets fill in.
+  void load().catch((error: unknown) => notify(`${text} The list of runs can't be read now (${error instanceof Error ? error.message : "an error"}): it shows with the next read.`, true));
 }
 
 /**

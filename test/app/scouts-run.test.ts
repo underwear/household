@@ -116,6 +116,13 @@ test("secrets: only names the owner allowed for scouts, with the binding they al
   // The owner's own start goes through the same checks, said to the owner (QA m4): never "your human".
   await expect(scouts.ownerSpawn("work", { task: "x", network: "open", secrets: ["stripe"] })).rejects.toThrow("secrets: scouts may not use stripe: allow it in Secrets → Scouts may use (house secret scouts work stripe on)");
   await expect(scouts.ownerSpawn("work", { task: "x", network: "open", secrets: ["stripe"] })).rejects.not.toThrow("your human");
+  // Its data in its network, or no harness chosen: in the owner's words too; a bot's own start keeps its words.
+  await expect(scouts.ownerSpawn("work", { task: "x", network: ["andorra.example.com"], values: { city: "andorra" } })).rejects.toThrow("data: value 1 is also in the network: the run's record keeps its hosts, never its data; leave it out of one of them");
+  const agent = house.scoutAgent;
+  delete house.scoutAgent;
+  await expect(scouts.ownerSpawn("work", { task: "x", network: "open" })).rejects.toThrow("No harness is chosen for scouts yet: choose one in Scouts → Settings (house scout settings)");
+  await expect(scouts.spawn(parent, { task: "x", network: "open" })).rejects.toThrow("Your human has not chosen a harness for scouts yet");
+  house.scoutAgent = agent;
   await scouts.stop();
 });
 
