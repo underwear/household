@@ -110,7 +110,7 @@ test("adding says what it did: off, or its approved code back, acknowledged by t
   expect(back.body.preview.restores).toBe(true);
   // An older house command sends no acknowledgement: refused, nothing installed, nothing logged.
   const old = await again.call<{ error: string }>("POST", "/api/plugins", { nonce: back.body.preview.nonce, confirm: back.body.preview.digest });
-  expect([old.status, old.body.error]).toEqual([400, expect.stringContaining("update the house command to this Household's version")]);
+  expect([old.status, old.body.error]).toEqual([400, expect.stringContaining("update `house` to this Household's version")]);
   expect(again.log).toEqual([]);
   const shown = await again.call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder: again.folder });
   const added = await again.call("POST", "/api/plugins", { nonce: shown.body.preview.nonce, confirm: shown.body.preview.digest, restore: true });

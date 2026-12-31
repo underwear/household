@@ -325,7 +325,7 @@ test("the same approved code, put back where the host failed it for its missing 
   const preview = await installs.preview(folder, false, ctx());
   expect(preview).toMatchObject({ digest, restores: true, replaces: { digest, version: "1.0.0", newEnvNames: [] } });
   // An older house command, which doesn't say it starts (it would print "added, off"): refused, nothing installed.
-  expect(() => installs.confirm(preview.nonce, preview.digest, ctx())).toThrow("plugin notes: this puts back its code while it is turned on, so it starts at the next reload, which this house command can't tell you: update the house command to this Household's version, then add it again");
+  expect(() => installs.confirm(preview.nonce, preview.digest, ctx())).toThrow("plugin notes: this puts back its code while it is turned on, so it starts at the next reload, which this `house` command can't tell you: update `house` to this Household's version, then add it again");
   expect(existsSync(join(pluginsDir((installs as unknown as { deps: { stateDir: string } }).deps.stateDir), "notes"))).toBe(false);
   const shown = await installs.preview(folder, false, ctx());
   const { record, restored } = installs.confirm(shown.nonce, shown.digest, ctx(), true);
@@ -458,7 +458,7 @@ test("`house plugin add` says what it did: off, or its approved code back, which
   // An older Household's replacement preview (no variables compared): refused before anything is confirmed.
   const { newEnvNames: _dropped, ...older } = base.replaces!;
   const old = await cliAdd({ ...base, replaces: older }, { installed: { id: "notes", version: "1.0.0", digest: "sha256:x" } });
-  expect(old.error).toBe("the running Household is older than this house command and replaces plugins on older terms: restart Household on this version (`house service restart`), or use the house command of its version");
+  expect(old.error).toBe("the running Household is older than this `house` command and replaces plugins on older terms: restart Household on this version (`house service restart`), or use the `house` command of its version");
   expect(old.sent).toHaveLength(1);
 });
 

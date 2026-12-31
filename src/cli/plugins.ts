@@ -206,7 +206,7 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     const { preview } = added;
     // A replacement shown by an older Household (no variables compared): it would install it on its own older terms.
     if (preview.replaces && !Array.isArray((preview.replaces as { newEnvNames?: unknown }).newEnvNames)) {
-      throw new HouseholdError("the running Household is older than this house command and replaces plugins on older terms: restart Household on this version (`house service restart`), or use the house command of its version");
+      throw new HouseholdError("the running Household is older than this `house` command and replaces plugins on older terms: restart Household on this version (`house service restart`), or use the `house` command of its version");
     }
     say(`${inline(preview.manifest.label)} (${preview.manifest.id} ${preview.manifest.version}): ${inline(preview.manifest.description)}`);
     say(`made for Household ${inline(preview.manifest.engines)}`);

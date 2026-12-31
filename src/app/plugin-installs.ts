@@ -162,8 +162,10 @@ export class PluginInstalls {
         : `plugin ${label} is turned on, though not running now: ${off}`;
     }
     // Written off (or never turned on), but not applied yet: still wanted, or failed for a broken section, as last
-    // reconciled. Its owner's off cancels what waits on it once applied: never replaced before that.
-    if (host.isTurnedOn(id) || host.holdsFailureWork(id)) return `plugin ${label} is turned off in household.yaml, but that isn't applied yet: once \`house plugin ls\` shows it off, ${then}`;
+    // reconciled, or holding what a failure left. Its owner's off cancels what waits on it once applied: never replaced
+    // before that. Only a local plugin's own state counts: Household's own of the id (an `--override` added in its place)
+    // is judged by its section and by running, as its replacement, local, starts off whatever that one's default.
+    if (host.list().find((each) => each.id === id)?.source === "local" && (host.isTurnedOn(id) || host.holdsFailureWork(id))) return `plugin ${label} is turned off in household.yaml, but that isn't applied yet: once \`house plugin ls\` shows it off, ${then}`;
     return undefined;
   }
 
@@ -269,7 +271,7 @@ export class PluginInstalls {
       if (now?.digest !== staged.seen?.digest || now?.addedAt !== staged.seen?.addedAt || restored !== staged.restores || inherits !== staged.inherits) {
         throw new HouseholdError(`plugin ${this.deps.host.label(manifest.id)} changed since you were shown it (added, removed, turned on or off, or its settings): run \`house plugin add\` again`);
       }
-      if (restored && !acknowledged) throw new HouseholdError(`plugin ${this.deps.host.label(manifest.id)}: this puts back its code while it is turned on, so it starts at the next reload, which this house command can't tell you: update the house command to this Household's version, then add it again`);
+      if (restored && !acknowledged) throw new HouseholdError(`plugin ${this.deps.host.label(manifest.id)}: this puts back its code while it is turned on, so it starts at the next reload, which this \`house\` command can't tell you: update \`house\` to this Household's version, then add it again`);
       const target = join(pluginsDir(this.deps.stateDir), manifest.id);
       if (existsSync(target)) {
         const aside = join(stagingDir(this.deps.stateDir), `${nonce}-replaced`);
@@ -298,7 +300,9 @@ export class PluginInstalls {
     // Turned on (running, failed and tried again at each start, written on, an off not applied yet, or one under way):
     // turned off first, so nothing asks for code that is gone. Said as it is: a failed one is not "on".
     if (this.deps.host.isOn(id)) throw new HouseholdError(`plugin ${this.deps.host.label(id)} is on: turn it off first (\`house plugin disable ${id}\`), then remove it`);
-    const turnedOn = this.notOff(id, context, "remove it");
+    // A copy the host doesn't run in place of Household's own of its id (an older Household's, added without
+    // --override): never started, whatever that one's section says, so nothing more to check.
+    const turnedOn = this.deps.host.list().find((each) => each.id === id)?.source === "local" ? this.notOff(id, context, "remove it") : undefined;
     if (turnedOn) throw new HouseholdError(turnedOn);
     rmSync(join(pluginsDir(this.deps.stateDir), id), { recursive: true, force: true });
     this.deps.records.markRemoved(id, this.now());
