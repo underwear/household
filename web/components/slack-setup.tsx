@@ -67,8 +67,9 @@ export function SlackSetup({ house, spec, channel, onClose, back, save }: {
             return "stay";
           }
           if (step === 1) {
-            // Found by the Slack plugin's setup, as the channel is saved again.
-            setDestination(await api.memberChat("slack", house.name, spec.kind, { token: token.trim(), appToken: appToken.trim() }, member.trim()));
+            // Found by the setup of the plugin whose kind it is, as the channel is saved again.
+            if (!spec.plugin) throw new Error("Its plugin is off or not working: turn it on in Settings → Plugins.");
+            setDestination(await api.memberChat(spec.plugin, house.name, spec.kind, { token: token.trim(), appToken: appToken.trim() }, member.trim()));
             setStep(2);
             return "stay";
           }

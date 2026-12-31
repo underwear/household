@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerRuntime, type ContainerSpec } from "../../src/infra/runtime";
+import type { ImageSource, ImageState, PreparedImage } from "../../src/core/image-lock";
 
 interface FakeContainer {
   state: string;
@@ -31,6 +32,39 @@ export class FakeRuntime implements ContainerRuntime {
     this.calls.push(`build ${tag}`);
     await this.gate;
     return { ref: tag, id: `sha256:${tag}-${this.imageVersion}` };
+  }
+
+  /** Where the standard scout images come from (`scoutImageSource`): built here unless a test says. */
+  scoutSource: ImageSource = { kind: "build" };
+  /** Set to hold the scout images' preparations until it resolves (each still ends on its own signal). */
+  scoutGate: Promise<void> = Promise.resolve();
+  /** What microsandbox holds of each prepared image, by reference (`inspectImage`): a prepared one is held, verified. */
+  held = new Map<string, ImageState | "unknown">();
+  /** Each scout image preparation's signal, in order (a test sees whether it was cancelled). */
+  scoutSignals: AbortSignal[] = [];
+
+  async scoutImageSource(_image: string, _parentContext: string | undefined): Promise<ImageSource> {
+    return this.scoutSource;
+  }
+
+  async prepareScoutImage(image: string, _parent: string, _parentContext: string | undefined, signal?: AbortSignal): Promise<PreparedImage> {
+    this.calls.push(`prepare ${image}`);
+    if (signal) this.scoutSignals.push(signal);
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) return reject(new Lapsed(`the image ${image}`));
+      signal?.addEventListener("abort", () => reject(new Lapsed(`the image ${image}`)), { once: true });
+      void this.scoutGate.then(resolve, reject);
+    });
+    const source = this.scoutSource;
+    if (source.kind === "unavailable") throw new Error(source.reason);
+    const prepared: PreparedImage = source.kind === "pinned" ? { kind: "pinned", ref: source.pin.ref, id: source.pin.config, pin: source.pin } : { kind: "built", ref: image, id: `sha256:${image}-${this.imageVersion}` };
+    this.held.set(prepared.ref, "verified");
+    return prepared;
+  }
+
+  async inspectImage(image: PreparedImage, _timeoutMs: number): Promise<ImageState | "unknown"> {
+    this.calls.push(`inspect ${image.ref}`);
+    return this.held.get(image.ref) ?? "absent";
   }
 
   /** Called while a VM's setup "runs", before what its spec does once it has (`afterSetup`). */

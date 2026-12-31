@@ -15,8 +15,11 @@ import type { CredentialView } from "../core/credentials";
 
 export type { CredentialView } from "../core/credentials";
 
-/** A kind of channel: its platform, label, a line on it, its own fields (a form renders them as they are). */
-export type ChannelKindView = Omit<ChannelKindSpec, "schema">;
+/**
+ * A kind of channel: its platform, label, a line on it, its own fields (a form renders them as they are), and the plugin
+ * whose kind it is (`plugin`: its setup is asked at `/api/plugins/<plugin>/setup/*`; none: core's own).
+ */
+export type ChannelKindView = Omit<ChannelKindSpec, "schema"> & { plugin?: string };
 /** A platform: its label, and what an owner's id there is (a form renders it as it is; the check is the server's). */
 export type PlatformView = Omit<PlatformSpec, "valid" | "botOf">;
 /** An owner of a house, on a platform; what is wrong with it (an id that is not one of the platform's), or null. */

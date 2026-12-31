@@ -110,6 +110,7 @@ function stateOf({ kind, state }: ResourceAllocation): { dot: string; text: stri
     case "resident": return { dot: "idle", text: "VM up" };
     case "resize pending": return { dot: "busy", text: "smaller at next start" };
     case "waiting_approval": return { dot: "wait", text: "waiting for your approval" };
+    case "preparing": return { dot: "busy", text: "getting ready" };
     case "waiting_owner": return { dot: "wait", text: "waiting for you" };
     case "closing": case "cleanup": return { dot: "busy", text: "being removed" };
     default: return { dot: "off", text: kind === "pet" ? "reserved" : (state?.replaceAll("_", " ") ?? "reserved") };

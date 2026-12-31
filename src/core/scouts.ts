@@ -80,12 +80,12 @@ export const entryWords = (entry: AllowEntry) => `${entry.host === "*" ? "any ho
 
 /** The image a run boots (scouts v2.1 §1.5): what the card shows and the run is frozen to, rechecked before its VM is made. */
 export interface ScoutImage {
-  /** What people call it ("Claude Code image"). */
+  /** What people call it ("standard scout image of Claude Code", `scoutImageLabel`). */
   label: string;
   /** The release it comes with. */
   release: string;
   /**
-   * Its config digest, whole (`sha256:<64 hex>`), as the release's image lock pins it; cards show it short
+   * Its config digest, whole (`sha256:<64 hex>`), as the release's scout image lock pins it; cards show it short
    * (`imageWords`). None when no release pins it: a checkout builds its image itself (`built`).
    */
   digest?: string;
@@ -93,6 +93,8 @@ export interface ScoutImage {
   built?: "checkout";
 }
 
+/** What a run's image is called (`ScoutImage.label`): its harness's standard scout image (scouts v2.1 §1.5). */
+export const scoutImageLabel = (harness: string) => `standard scout image of ${harness}`;
 /** A digest as cards show it: `sha256:` and its first twelve hex digits. */
 export const shortDigest = (digest: string): string => `sha256:${digest.replace(/^sha256:/, "").slice(0, 12)}`;
 /** What a card says of an image's build: its short digest (`code` formats it), or that a checkout built it. */

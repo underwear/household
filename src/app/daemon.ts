@@ -27,10 +27,11 @@ import { agentDirectory, memoryOwnerIn, placementOf, PROFILES, profileOf, roleOf
 import { AMBIGUOUS_PLACEMENT, subjectHouse, type AgentSubject } from "../core/egress";
 import { SCOUT_ACCESS_PREFIX, ScoutSecretAccess } from "./scout-secret-access";
 import { scoutImageOf } from "./scout-image";
-import { builtLock } from "./agent-images";
+import { builtScoutLock, scoutImageKey, ScoutImageReadiness } from "./scout-images";
+import { sameScoutImage, scoutCreateOutcome } from "./pet-plane";
 import { CAPABILITY_DRAFTS, OldScouts, oldScoutsSummary, SCOUT_DRAFTS } from "./old-scouts";
 import { legacySkillFolders } from "../infra/scout-storage";
-import { scoutsBlock } from "../core/scouts";
+import { scoutsBlock, type ScoutAgent } from "../core/scouts";
 import { joinContext } from "../core/context";
 import { CORE_TAGS } from "../core/tags";
 import { scoutRoutes } from "./scout-routes";
@@ -186,7 +187,7 @@ import { savedGatewayPorts } from "../infra/gateway-ports";
 import { QueueJobs } from "./queue-jobs";
 import { armHardStop, HARD_STOP_WORDS, StopController } from "./stop-ladder";
 import { UtilityVms, type UtilityPhase } from "./utility-vms";
-import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
+import { HOUSE_FEATURES, houseFeatures, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
 /** How long a plugin sign-in's save past its first rename may still write once the stop has begun (§3.4). */
 const SIGNIN_WRITE_GRACE_MS = 10_000;
@@ -1273,7 +1274,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   config.onWrite((household) => scoutAccess.follow(household.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX)));
   /** Whether a scout may be placed with `secret` now: the same question for a fresh, kept or refreshed placement. */
   const scoutMay = (house: string, secret: Secret) => scoutAccess.allowed(house, secret);
-  const scoutImages = { lock: builtLock(), release: VERSION };
+  // The release's scout image lock, read once (a checkout's placeholder pins none); one that can't be read pins none.
+  const scoutImages = { lock: (() => { try { return builtScoutLock(); } catch { return { scoutLock: 1 as const, images: {} }; } })(), release: VERSION };
+  // The standard scout images being made ready, off the reload queue, keyed by the image each run's card froze.
+  const scoutReadiness = new ScoutImageReadiness();
+  /** A workspace's scout harness as the config last applied (or read) names it: its adapter, or why there is none. */
+  const scoutHarnessOf = (house: string, agent: ScoutAgent) => {
+    const household = appliedHousehold ?? lastRead;
+    if (!household) return { problem: "Household is not ready" };
+    return agentOf(agents, { name: "scout", ...agent }, household.keys, house);
+  };
   const { scouts } = wireScouts({
     deps, allocations: allocationsOf, paused: (house, household) => pausedReason(house, household), chat, delivery, homeAccess, inboxes, deletions, active,
     enqueue: (job) => enqueue(job), launch: () => applyConfig(), discardVm, lastPlacement,
@@ -1281,7 +1291,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     secretsRetired: (values) => secretsSeen.remember(values),
     access: scoutAccess,
     // A workspace's scout harness as a run would be placed on it now (the config as last applied): its provider hosts,
-    // each reaching public addresses only, and the image it boots (the harness's, until P1.3's standard image).
+    // each reaching public addresses only, and the image it boots (its harness's standard scout image).
     harness: (house, agent) => {
       const household = appliedHousehold ?? lastRead;
       if (!household) return { problem: "Household is not ready" };
@@ -1293,13 +1303,46 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // Its image as the runtime resolves it for the VM (once per process): what the card shows is what boots. A runtime
     // that can't say before it makes one: the release's lock, as above.
     image: async (house, agent) => {
-      const household = appliedHousehold ?? lastRead;
-      if (!household) return { problem: "Household is not ready" };
-      const found = agentOf(agents, { name: "scout", ...agent }, household.keys, house);
+      const found = scoutHarnessOf(house, agent);
       if ("problem" in found) return { problem: found.problem };
       return (await pets.scoutImage(found.agent.name, found.agent.imageContext, found.agent.label, VERSION)) ?? scoutImageOf(found.agent.name, found.agent.label, scoutImages);
     },
+    // After Run, off the reload queue: the image its card froze, shared with every run (and prefetch) waiting for it; what
+    // was made ready must be that very image (a pin by its digest, never one built here instead).
+    imageReady: async (run, decision, signal) => {
+      const found = scoutHarnessOf(run.house, decision.agent);
+      if ("problem" in found) throw new HouseholdError(found.problem);
+      const prepared = await scoutReadiness.ready(scoutImageKey(found.agent.name, decision.image), (own) => pets.prepareScoutImage(found.agent, own), signal);
+      if (!sameScoutImage(decision.image, prepared, found.agent.name)) throw new HouseholdError("what was made ready is not the image its Run card approved");
+      return prepared;
+    },
+    // Its send gate (app/delivery.ts): its task first, whatever was sent to it while it started after it.
+    gate: (house, id) => delivery.gateSend(house, id),
+    open: (house, id, text) => delivery.openSend(house, id, { origin: "internal", text }),
+    drop: (house, id) => delivery.dropSend(house, id),
   });
+  /**
+   * Each scouts-on workspace's standard scout image made ready ahead of its first run (prefetch), off the reload queue:
+   * keyed as a run's card would freeze it now, once per image while it is held (a run looks again anyway).
+   */
+  const prefetched = new Set<string>();
+  const prefetchScoutImages = (houses: readonly House[]) => {
+    for (const house of houses) {
+      if (!houseFeatures(house).scouts || !house.scoutAgent) continue;
+      const found = scoutHarnessOf(house.name, house.scoutAgent);
+      if ("problem" in found) continue;
+      void pets.scoutImage(found.agent.name, found.agent.imageContext, found.agent.label, VERSION).then((image) => {
+        if (!image || "problem" in image) return;
+        const key = scoutImageKey(found.agent.name, image);
+        if (prefetched.has(key)) return;
+        prefetched.add(key);
+        scoutReadiness.prefetch(key, (own) => pets.prepareScoutImage(found.agent, own), (error) => {
+          prefetched.delete(key);
+          events.warn(`scouts: the ${image.label} could not be made ready ahead of a run (${loggable(error)}); a run tries again`);
+        });
+      }, () => {});
+    }
+  };
   // A permission withdrawn reaches the runs using it as it is written, never only at the next placement.
   scoutAccess.onWithdraw((house, name) => scouts.withdraw(house, name));
   // Earlier releases' scouts, inert: their names and counts for the owner, and the one-time notice.
@@ -3584,6 +3627,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // Not the reload's failure: a kept VM has no gateway token, so it reaches nothing meanwhile; a pet not placed on
       // a VM (its name taken, or its VM no longer the one read) is tried again on the next reload.
       for (const { house, pet, what, error } of failed) logFailure(() => `bot ${house}/${pet}: ${what === "stop" ? "not in the config, and its VM could not be stopped" : "not started"}: ${loggable(error)}`);
+      // A scout's VM not made: that run alone ends (its image gone, its create failed), told no task.
+      for (const { house, pet, what, error } of failed) {
+        if (what === "place" && wanted.some((each) => each.house === house && each.pet === pet && roleOf(each) === "scout"))
+          scouts.placementFailed(house, pet, scoutCreateOutcome(error) ?? "create-failed", loggable(error));
+      }
       const kept = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet));
       await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(kept));
       // What the bots were answering as Household stopped is told now that the chat knows their places and the bots are
@@ -3608,6 +3656,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       awaitRelaunches(deferred);
       keptNow = stillKept;
       failedOn = undefined;
+      prefetchScoutImages(running(houses));
       return warnings;
   };
   /** A reload asked for (CLI, web UI): one that fails is logged. */
@@ -3719,7 +3768,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
-        resourceAllocations: allocationsOf,
+        // An approved scout still getting ready (its record says waiting_approval) reads as such (`Scouts.live`).
+        resourceAllocations: (house) => allocationsOf(house).map((each) => (each.kind === "scout" && scouts.live(house, each.name).stage ? { ...each, state: "preparing" } : each)),
         forgetUnreadableAgents: () => forgetUnreadableAgents(records),
         connectorRoutes: async request => {
           const access = await connectorAccess(request);
@@ -3791,6 +3841,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         channelKinds: channelRegistry.liveKinds,
         checks: channelRegistry.liveChecks,
         kindRefusal: channelRegistry.refusal,
+        kindOwner: (kind) => plugins.kindOwner(kind),
         kindPlugin: channelRegistry.needs,
         platformPlugin: (platform) => plugins.offOwner("platform", platform),
         resolveChat: memberChats({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
@@ -4403,6 +4454,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();
+      // Every scout image being made ready stops, and is waited for: no download outlives the stop.
+      await scoutReadiness.stop();
       await monitoring?.stop();
       // The approvals' service first: a durable change waiting stays waiting (the next start keeps it), its call told so;
       // then the writes' own continuations, whose changes end with this run.

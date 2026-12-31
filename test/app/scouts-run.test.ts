@@ -5,6 +5,7 @@ import { agentSubjects, stillBound, type PlacedPet } from "../../src/app/agents"
 import type { Household, Pet } from "../../src/core/household";
 import type { Secret } from "../../src/core/secrets";
 import { imageWords, secretHostsWords, shortDigest, type ScoutDecision } from "../../src/core/scouts";
+import type { PreparedImage } from "../../src/core/image-lock";
 import { runView } from "../../src/app/scout-routes";
 import { scoutProjection } from "../../src/core/agent-records";
 import { scoutImageOf } from "../../src/app/scout-image";
@@ -193,17 +194,20 @@ test("the Run card (amendment 2): network entries with port and reach, the provi
   expect(card).toContain(`<code>${shortDigest(placed.scout!.image!.digest!)}</code>`);
 });
 
-test("the image a run is frozen to: a release's pinned config digest, whole (cards show it short); a checkout claims none and says it built it", () => {
+test("the image a run is frozen to: its harness's standard scout image, by the release's pinned config digest, whole (cards show it short); a checkout claims none and says it built it", () => {
   const digest = (n: string) => `sha256:${n.repeat(64)}`;
-  const platforms = { amd64: { manifest: digest("1"), config: digest("2") }, arm64: { manifest: digest("3"), config: digest("4") } };
-  const lock = { version: "0.29.0", registry: "ghcr.io/example/household", revision: "a".repeat(40), images: { "household-agent-claude-code-tmux": { index: digest("5"), platforms } } };
-  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "Claude Code image", release: "0.29.0", digest: digest("4") });
-  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "x64" })).toEqual({ label: "Claude Code image", release: "0.29.0", digest: digest("2") });
-  const checkout = scoutImageOf("claude-code-tmux", "Claude Code", { lock: { images: {} }, release: "test", arch: "arm64" });
-  expect(checkout).toEqual({ label: "Claude Code image", release: "test", built: "checkout" });
-  expect(imageWords(checkout)).toBe("Claude Code image (vtest · built from this checkout, no pinned digest)");
+  const at = "2026-12-28T10:00:00Z";
+  const platforms = { amd64: { manifest: digest("1"), config: digest("2"), parentManifest: digest("6"), builtAt: at }, arm64: { manifest: digest("3"), config: digest("4"), parentManifest: digest("7"), builtAt: at } };
+  const lock = { scoutLock: 1 as const, version: "0.29.0", registry: "ghcr.io/example/household", revision: "a".repeat(40), images: { "household-scout-claude-code-tmux": { parent: "household-agent-claude-code-tmux", index: digest("5"), platforms } } };
+  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("4") });
+  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "x64" })).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("2") });
+  // A harness the scout lock has no image for (its harness image alone is not enough): built here, never the harness's.
+  expect(scoutImageOf("codex", "Codex", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "standard scout image of Codex", release: "0.29.0", built: "checkout" });
+  const checkout = scoutImageOf("claude-code-tmux", "Claude Code", { lock: { scoutLock: 1, images: {} }, release: "test", arch: "arm64" });
+  expect(checkout).toEqual({ label: "standard scout image of Claude Code", release: "test", built: "checkout" });
+  expect(imageWords(checkout)).toBe("standard scout image of Claude Code (vtest · built from this checkout, no pinned digest)");
   const card = runCard({ pet: "parent", decision: { task: "x", network: { mode: "open", entries: [] }, providers: [], secrets: [], values: [], valuesDigest: "", agent: { agent: "a", key: "k" }, resources: { cpus: 1, memoryMiB: 512 }, image: checkout, report: "owner", channel: "c", origin: "o", publicOrigin: "p", place: "p", placement: "thread" } });
-  expect(card).toContain("🧰 Image: Claude Code image (vtest · built from this checkout, no pinned digest)");
+  expect(card).toContain("🧰 Image: standard scout image of Claude Code (vtest · built from this checkout, no pinned digest)");
   expect(card).not.toContain("sha256");
 });
 
@@ -543,4 +547,209 @@ test("a pet placed with a scout's frozen secrets keeps only those still bound (t
   expect(stillBound(pet.scout!.gatewaySecrets!, [github])).toEqual([grant]);
   expect(stillBound(pet.scout!.gatewaySecrets!, [{ ...github, env: "OTHER" }])).toEqual([]);
   expect(stillBound([{ ...grant, binding: undefined }], [github])).toEqual([]); // a scout's rule without a binding is none
+});
+
+/** A preparation of a run's image the test settles by hand: each waiter's signal, and what it resolves to. */
+function heldImage() {
+  const waits: { signal: AbortSignal; decision: ScoutDecision; resolve: (image: PreparedImage) => void; reject: (error: Error) => void }[] = [];
+  const imageReady: ScoutDeps["imageReady"] = (_r, decision, signal) => new Promise<PreparedImage>((resolve, reject) => {
+    waits.push({ signal, decision, resolve, reject });
+    signal.addEventListener("abort", () => reject(new Error("no longer waited for")), { once: true });
+  });
+  return { waits, imageReady };
+}
+const READY_IMAGE: PreparedImage = { kind: "pinned", ref: "registry.example/household-scout-claude-code-tmux@sha256:1", id: image.digest, pin: { ref: "registry.example/household-scout-claude-code-tmux@sha256:1", manifest: `sha256:${"1".repeat(64)}`, config: image.digest, index: `sha256:${"5".repeat(64)}` } };
+
+test("after Run, its image is made ready off the reload queue before anything is placed; what was made ready is what its VM is placed with", async () => {
+  const { waits, imageReady } = heldImage();
+  let launched = 0;
+  const placedWith: unknown[] = [];
+  const f = fixture({ extra: { imageReady, launch: async () => { launched++; }, prepare: async (r, decision, prepared) => { placedWith.push(prepared); return { definition: r.scout, parent: r.parent, homePath: "/tmp/run", skillsPath: "/tmp/skills", instructions: "", image: decision.image, ...(prepared ? { prepared } : {}), network: { kind: "allowlist", allow: decision.network.entries.map((entry) => ({ ...entry })) } }; } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(waits).toHaveLength(1);
+  expect(waits[0]!.decision.image).toEqual(image); // the image its card froze
+  expect(placedWith).toEqual([]);
+  expect(launched).toBe(0);
+  expect(placedScout(f.scouts, f.config)).toBeUndefined(); // nothing placed while its image is made ready
+  waits[0]!.resolve(READY_IMAGE); await settle();
+  expect(placedWith).toEqual([READY_IMAGE]);
+  expect(launched).toBe(1);
+  expect(placedScout(f.scouts, f.config)!.scout!.prepared).toEqual(READY_IMAGE);
+  expect(f.sent.some((each) => each.pet === id && each.text.includes("Find tickets"))).toBe(true);
+  await f.scouts.stop();
+});
+
+test("a run whose image cannot be made ready ends failed, told no task; one cancelled while it waits stops its own wait, and nothing of it is placed", async () => {
+  const { waits, imageReady } = heldImage();
+  let launched = 0;
+  const f = fixture({ extra: { imageReady, launch: async () => { launched++; } } });
+  const failed = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  waits[0]!.reject(new Error("could not download the image")); await settle();
+  expect(f.scouts.run("work", failed.id)!.status).toBe("failed");
+  expect(f.logs.some((line) => line.includes(`scout work/${failed.id}: not started: image-unavailable (its image could not be made ready (could not download the image))`))).toBe(true);
+  const cancelled = await f.scouts.spawn(parent, { task: "Find more tickets", network: "open" }); await settle();
+  expect(waits[1]!.signal.aborted).toBe(false);
+  await f.scouts.cancel(parent, cancelled.id); await settle();
+  expect(waits[1]!.signal.aborted).toBe(true);
+  expect(f.scouts.run("work", cancelled.id)!.status).toBe("cancelled"); // its end, never a failure
+  expect(f.prepared).toEqual([]);
+  expect(launched).toBe(2); // only the cleanups' reloads: nothing was placed
+  expect(f.sent.filter((each) => each.pet === failed.id || each.pet === cancelled.id)).toEqual([]);
+  await f.scouts.stop();
+});
+
+test("a VM its reload did not make (its image gone, its create failed) ends that run with that outcome, told no task", async () => {
+  let outcome: "image-missing" | "create-failed" = "image-missing";
+  // The reload that places it does not make its VM: the daemon tells the run so (app/daemon.ts), before the launch returns.
+  let f: ReturnType<typeof fixture> | undefined;
+  f = fixture({ extra: { launch: async () => { const placed = placedScout(f!.scouts, f!.config); if (placed) f!.scouts.placementFailed("work", placed.name, outcome, outcome === "image-missing" ? "its image is gone; run it again" : "its VM could not be made (boom)"); } } });
+  for (const each of ["image-missing", "create-failed"] as const) {
+    outcome = each;
+    const { id } = await f.scouts.spawn(parent, { task: `Task ${each}`, network: "open" }); await settle();
+    expect([each, f.scouts.run("work", id)!.status]).toEqual([each, "failed"]);
+    expect(f.logs.some((line) => line.includes(`scout work/${id}: not started: ${each}`))).toBe(true);
+    expect(f.sent.filter((sent) => sent.pet === id)).toEqual([]);
+  }
+  await f.scouts.stop();
+});
+
+test("its send gate: closed before it can be placed, opened with its task once it is ready; dropped when it ends without it", async () => {
+  const order: string[] = [];
+  const gates = { gate: (_h: string, id: string) => { order.push(`gate ${id}`); }, open: (_h: string, id: string, text: string) => { order.push(`open ${id} ${text.includes("Find tickets") ? "task" : "?"}`); }, drop: (_h: string, id: string) => { order.push(`drop ${id}`); } };
+  let ready = true;
+  const f = fixture({ extra: { ...gates, launch: async () => { order.push("launch"); }, ready: async () => ready } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(order.slice(0, 3)).toEqual([`gate ${id}`, "launch", `open ${id} task`]);
+  expect(f.sent.filter((each) => each.pet === id)).toEqual([]); // its task went through the gate, not around it
+  // One whose agent never comes up: its gate dropped as it ends, never opened.
+  ready = false;
+  order.length = 0;
+  const other = await f.scouts.spawn(parent, { task: "Find tickets again", network: "open" }); await settle();
+  expect(order).toContain(`drop ${other.id}`);
+  expect(order).not.toContain(`open ${other.id} task`);
+  await f.scouts.stop();
+});
+
+test("an approved run getting its image ready reads as preparing (its record still says waiting_approval, as v0.28 reads it); its bot is told it is starting; its launch card says how it goes, and why it failed", async () => {
+  const { waits, imageReady } = heldImage();
+  const rewrites: string[] = [];
+  const f = fixture({ extra: {
+    imageReady,
+    choose: async (_caller, card) => { card.posted?.({ place: "pet:parent@telegram:x" as never, ref: "post-1" as never }); return "yes"; },
+    rewrite: async (_r, _notice, text) => { rewrites.push(text); },
+  } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  const r = f.scouts.run("work", id)!;
+  expect(r.status).toBe("waiting_approval"); // the durable record, unchanged
+  expect(f.scouts.live("work", id)).toEqual({ stage: "preparing" });
+  expect(runView(r, f.scouts.live("work", id))).toMatchObject({ status: "waiting_approval", stage: "preparing" });
+  expect((f.scouts.status(parent, id) as { stage?: string }).stage).toBe("preparing");
+  await expect(f.scouts.send(parent, id, "one more thing")).rejects.toThrow("Scout is still starting: your human pressed Run and it is getting ready");
+  expect(rewrites.at(-1)).toContain("⏳ Getting its image ready…");
+  waits[0]!.reject(new Error("could not download the standard scout image")); await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("failed");
+  expect(f.scouts.live("work", id)).toEqual({ startFailure: "its image could not be made ready (could not download the standard scout image)" });
+  expect(runView(f.scouts.run("work", id)!, f.scouts.live("work", id))).toMatchObject({ status: "failed", startFailure: expect.stringContaining("could not download") });
+  expect(rewrites.at(-1)).toContain("❌ Could not start: its image could not be made ready");
+  // A run not approved yet: as before.
+  const g = fixture({ run: false });
+  const pending = await g.scouts.spawn(parent, { task: "Wait", network: "open" }); await settle();
+  expect(g.scouts.live("work", pending.id)).toEqual({});
+  await expect(g.scouts.send(parent, pending.id, "x")).rejects.toThrow("your human has not pressed Run");
+  await f.scouts.stop(); await g.scouts.stop();
+});
+
+test("a started run whose VM a later reload cannot make again ends, failed, its allocation freed; outside the reload that said so", async () => {
+  const f = fixture();
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("running");
+  expect(placedScout(f.scouts, f.config)?.name).toBe(id);
+  f.scouts.placementFailed("work", id, "image-missing", "its image is gone; run it again");
+  expect(f.scouts.run("work", id)!.status).toBe("running"); // not inside the reload's own call
+  await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("failed");
+  expect(placedScout(f.scouts, f.config)).toBeUndefined();
+  expect(f.logs.some((line) => line.includes(`scout work/${id}: stopped: image-missing (its image is gone; run it again)`))).toBe(true);
+  await f.scouts.stop();
+});
+
+for (const outcome of ["image-missing", "create-failed"] as const) {
+  test(`a later reload's failure (${outcome}) while its start still waits on the messenger: no task, its gate never opened, it ends`, async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const notified = new Promise<void>((resolve) => { release = resolve; });
+    const f = fixture({ extra: {
+      gate: (_h, id) => { order.push(`gate ${id}`); }, open: (_h, id) => { order.push(`open ${id}`); }, drop: (_h, id) => { order.push(`drop ${id}`); },
+      // The "starts on the task" notice held on the messenger, as a slow chat does.
+      notice: async (_r, text) => { if (text.includes("starts on the task")) await notified; },
+    } });
+    const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+    expect(order).toEqual([`gate ${id}`]); // placed and ready; its notice still going out
+    // Meanwhile another reload remade its VM, or found it gone, and could not make it.
+    // Its notice goes out in the same turn, before the cleanup (outside the reload) has run: still no task.
+    f.scouts.placementFailed("work", id, outcome, outcome === "image-missing" ? "its image is gone; run it again" : "its VM could not be made (boom)");
+    release(); await settle();
+    expect(order).not.toContain(`open ${id}`);
+    expect(f.sent.filter((each) => each.pet === id)).toEqual([]);
+    expect(f.scouts.run("work", id)!.status).toBe("failed");
+    expect(placedScout(f.scouts, f.config)).toBeUndefined();
+    expect(f.logs.some((line) => line.includes(`scout work/${id}: stopped: ${outcome}`))).toBe(true);
+    await f.scouts.stop();
+  });
+}
+
+/** A launch card the test posts, its edits recorded in order and the text it shows as each edit lands; `holdNext` holds the next one until released. */
+function launchCard() {
+  const edits: string[] = [];
+  let shown = "";
+  let held: Promise<void> | undefined;
+  return {
+    edits, shown: () => shown,
+    holdNext: () => { let release!: () => void; held = new Promise<void>((resolve) => { release = resolve; }); return release; },
+    extra: {
+      choose: async (_caller: unknown, card: { posted?: (notice: never) => void }) => { card.posted?.({ place: "pet:parent@telegram:x", ref: "post-1" } as never); return "yes" as const; },
+      rewrite: async (_r: unknown, _notice: unknown, text: string) => { edits.push(text); const wait = held; held = undefined; if (wait) await wait; shown = text; },
+    } as unknown as Partial<ScoutDeps>,
+  };
+}
+
+test("the launch card's last word, before its thread is there: a cancel, a change of what was approved, a failure; edits one at a time, so a late one never covers it", async () => {
+  // Cancelled while its image is made ready.
+  const a = heldImage(), cancelCard = launchCard();
+  const f = fixture({ extra: { imageReady: a.imageReady, ...cancelCard.extra } });
+  const cancelled = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(cancelCard.shown()).toContain("⏳ Getting its image ready…");
+  await f.scouts.cancel(parent, cancelled.id); await settle();
+  expect(cancelCard.shown()).toContain("⏹ Stopped");
+  // What was approved changed while it waited (its harness's model): said so, the reason kept.
+  const b = heldImage(), changeCard = launchCard();
+  const g = fixture({ extra: { imageReady: b.imageReady, ...changeCard.extra } });
+  await g.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  g.house.scoutAgent = { ...g.house.scoutAgent!, model: "sonnet" };
+  b.waits[0]!.resolve(READY_IMAGE); await settle();
+  expect(changeCard.shown()).toContain("⏹ Not started: something you approved changed (the scouts' harness)");
+  expect(changeCard.edits.at(-1)).toContain("something you approved changed"); // no generic word after it
+  // Its first edit ("getting ready") still in flight as its image fails: the failure lands after it, never under it.
+  const c = heldImage(), failCard = launchCard();
+  const h = fixture({ extra: { imageReady: c.imageReady, ...failCard.extra } });
+  const release = failCard.holdNext();
+  await h.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  c.waits[0]!.reject(new Error("could not download the standard scout image")); await settle();
+  expect(failCard.edits).toHaveLength(1); // the failure's edit waits for the first one
+  release(); await settle();
+  expect(failCard.shown()).toContain("❌ Could not start: its image could not be made ready (could not download the standard scout image)");
+  expect(failCard.edits).toHaveLength(2);
+  await f.scouts.stop(); await g.scouts.stop(); await h.scouts.stop();
+});
+
+test("a message its human passed that its send gate cannot keep (too many wait while it starts): its calling bot is told, never silently lost", async () => {
+  let scoutId = "";
+  const f = fixture({ extra: { send: (_h, pet, text) => { f.sent.push({ pet, text }); return pet === scoutId ? false : undefined; } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  scoutId = id;
+  await f.scouts.send(parent, id, "one more detail");
+  await settle();
+  f.cards.find((card) => card.text.includes("wants to tell"))!.resolve("yes"); await settle();
+  expect(f.sent.some((each) => each.pet === "parent" && each.text.includes(`your message to scout ${id} was passed by your human but not delivered: too many messages wait for it while it starts`))).toBe(true);
+  await f.scouts.stop();
 });

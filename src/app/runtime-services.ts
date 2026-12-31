@@ -3,7 +3,8 @@ import { PetInstructions } from "../infra/pet-instructions";
 import { HouseSkills, houseSkillsRoot } from "../infra/house-skills";
 import { join } from "node:path";
 import { DockerCli } from "../infra/docker-cli";
-import { imageSources } from "./agent-images";
+import { imageSources, type ImageSourceOptions } from "./agent-images";
+import { scoutImageContext, scoutImageSources, type ScoutSourceOptions } from "./scout-images";
 import { MicrosandboxRuntime } from "../infra/microsandbox-runtime";
 import { PetTokenRegistry } from "../infra/pet-token-registry";
 import type { Paths } from "../infra/paths";
@@ -165,8 +166,11 @@ export class MsbIsolationGuard {
  * `msb`: where msb's config is read from (this process's environment and the platform's files unless a test says).
  * `outside`: for a command that starts no VM and must not write in the state dir before it has checked everything (an
  * import into it): its pin goes in that folder (the caller's to remove), and no gateway ports are chosen.
+ * Images come from where a release or a checkout takes them (`imageSources`; the standard scout images from
+ * `scoutImageSources`, a checkout building them from `scoutImageContext`); `sources` only says what those read (a test's
+ * locks, a compiled build), never replaces them.
  */
-export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: Record<string, string | undefined>; options?: MicrosandboxPathOptions } = {}, outside?: { pinDir: string }, freezes?: FreezeState) {
+export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: Record<string, string | undefined>; options?: MicrosandboxPathOptions } = {}, outside?: { pinDir: string }, freezes?: FreezeState, sources: { images?: ImageSourceOptions; scouts?: ScoutSourceOptions } = {}) {
   const env = msb.env ?? process.env, options = msb.options ?? {};
   // A VM such a command started could reach no gateway: none is ever started with these.
   const ports = outside ? { proxy: 1, relay: 1 } : gatewayPorts(paths.stateDir);
@@ -177,7 +181,9 @@ export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: 
   const guard = new MsbIsolationGuard(paths, () => effectiveMsbFiles({ env, options, snapshot: storage.snapshot(), ...(executable ? { executable } : {}), ...(storage.msbEnv ? { pin: storage.msbEnv.MSB_CONFIG_PATH } : {}) }), pinned?.reach);
   const runtime = new MicrosandboxRuntime({
     msb: executable ?? null, ...(reachable instanceof Error ? { msbRefusal: `${reachable.message}: Household runs no msb command` } : {}),
-    builder: new DockerCli(), images: imageSources(),
+    builder: new DockerCli(), images: imageSources(sources.images),
+    // Every scout boots its harness's standard scout image: where it comes from, and (a checkout) its folder.
+    scoutImages: { context: scoutImageContext(sources.scouts?.root, sources.scouts?.compiled), sources: scoutImageSources(sources.scouts) },
     homesDir: homesRoot(paths), proxyPort: ports.proxy, relayPort: ports.relay, storage, isolation: guard, socketPlatform: process.platform,
     ...(freezes ? { freezes } : {}),
   });

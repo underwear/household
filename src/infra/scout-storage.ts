@@ -47,12 +47,6 @@ export function scoutValueCommand(name: string): string[] {
   return ["sh", "-c", user, "household", GUEST_SCOUT_VALUES, name];
 }
 
-/**
- * What runs in a scout's VM before its agent: only the `/work` link to its home's `work` (where its agent starts), until
- * the standard scout image carries it (P1.3). Nothing installs at start any more.
- */
-export const SCOUT_SETUP = `set -e\nln -sfn "$HOME/work" /work 2>/dev/null || sudo -n ln -sfn "$HOME/work" /work\n`;
-
 export class ScoutStorage {
   constructor(readonly stateDir: string) { mkdirSync(stateDir,{recursive:true,mode:0o700}); this.stateDir = realpathSync(stateDir); }
   runPath(house: string, id: string) { assertName("house",house); assertPetName(id); return join(scoutRunsRoot(this.stateDir),house,id); }

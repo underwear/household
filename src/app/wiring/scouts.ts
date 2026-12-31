@@ -13,7 +13,7 @@ import { petDisplay, type House, type Household } from "../../core/household";
 import { secretPlaceholder } from "../../core/secrets";
 import { SCOUT_SKILLS, scoutSkillPresent } from "../../infra/house-skills";
 import { ScoutArtifacts } from "../../infra/scout-artifacts";
-import { SCOUT_SETUP, ScoutStorage, scoutValueCommand } from "../../infra/scout-storage";
+import { ScoutStorage, scoutValueCommand } from "../../infra/scout-storage";
 import { Scouts, type ScoutDeps } from "../scouts";
 import type { ScoutSecretAccess } from "../scout-secret-access";
 
@@ -46,6 +46,11 @@ export interface ScoutWiring {
   /** A workspace's scout harness as a run would be placed on it now: its provider hosts and image (the daemon's). */
   harness: ScoutDeps["harness"];
   image?: ScoutDeps["image"];
+  /** A run's image made ready off the reload queue (`ScoutDeps.imageReady`), and its send gate (`gate`, `open`, `drop`). */
+  imageReady?: ScoutDeps["imageReady"];
+  gate?: ScoutDeps["gate"];
+  open?: ScoutDeps["open"];
+  drop?: ScoutDeps["drop"];
   /** A run's secret values as the scouts forget them (`ScoutDeps.secretsRetired`). */
   secretsRetired?: (values: readonly string[]) => void;
   /** Where Household's scout skill is (`SCOUT_SKILLS` unless a test says). */
@@ -71,8 +76,10 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
     choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     harness: (house,agent)=>wiring.harness(house,agent),
     ...(wiring.image?{image:wiring.image}:{}),
+    ...(wiring.imageReady?{imageReady:wiring.imageReady}:{}),
+    ...(wiring.gate?{gate:wiring.gate}:{}),...(wiring.open?{open:wiring.open}:{}),...(wiring.drop?{drop:wiring.drop}:{}),
     access: { eligible: (house,name,secret)=>wiring.access.eligible(house,name,secret), allowed: (house,secret)=>wiring.access.allowed(house,secret) },
-    prepare: async (run,decision)=>{
+    prepare: async (run,decision,prepared)=>{
       // A workspace paused, or one its config as read now would pause, gets nothing prepared.
       const current=await config.load();
       const written=current.houses.find(house => house.name === run.house);
@@ -80,7 +87,7 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
       // Its one skill (amendment 9): Household's scout skill, read-only, never a fallback to another tree.
       if(!scoutSkillPresent(skills))throw new HouseholdError("Household's scout skill is missing from this installation: reinstall Household");
       const {homePath}=await scoutStorage.prepare(run.house,run.id);
-      return {homePath,skillsPath:skills,definition:run.scout,parent:run.parent,instructions:"",setup:SCOUT_SETUP,image:decision.image,
+      return {homePath,skillsPath:skills,definition:run.scout,parent:run.parent,instructions:"",image:decision.image,...(prepared?{prepared}:{}),
         network:{kind:"allowlist",allow:decision.network.entries.map(entry=>({...entry}))},
         gatewaySecrets:decision.secrets.filter(grant=>grant.hosts.length).map(grant=>({name:grant.name,hosts:grant.hosts.map(host=>({...host})),header:grant.header,env:grant.env,placeholder:secretPlaceholder(grant.name),binding:grant.binding}))};
     },
@@ -101,7 +108,8 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
       if(handle){await chat.editLiveNotice(handle as LiveNotice,shown);return handle;}
       return chat.liveNotice(run.house,run.id,shown,"notice","home"); // its card: Household's, the bot's task quoted
     },
-    send: (house,pet,text)=>{delivery.send(house,pet,{origin:"internal",text});},
+    // False when not kept (its send gate full while it starts): its calling bot is told.
+    send: (house,pet,text)=>delivery.send(house,pet,{origin:"internal",text}).dropped!==true,
     rewrite: (run,notice,text,link)=>chat.rewrite(run.house,notice,scouts.redact(run.house,run.id,text),link && run.placement !== "same" ? run.id : undefined),
     // An ended run is no pet of the config any more: its thread is found as its pet's.
     canRemoveThread: run=>{

@@ -19,10 +19,10 @@
       "src/infra/config-schema.ts": 2,
       "src/infra/sqlite-store.ts": 5,
       "src/infra/volume-folders.ts": 2,
-      "web/api.ts": 28,
+      "web/api.ts": 27,
       "web/components/channels.tsx": 8,
-      "web/components/setup.tsx": 48,
-      "web/components/slack-setup.tsx": 10,
+      "web/components/setup.tsx": 47,
+      "web/components/slack-setup.tsx": 9,
       "web/components/workspace-connectors.tsx": 51,
       "web/components/workspace-inboxes.tsx": 4
     },
@@ -34,6 +34,7 @@
     "plugin-api-types-only": {},
     "plugin-ids": {},
     "plugin-image": {},
+    "scout-image": {},
     "home-paths": {}
   }
 }

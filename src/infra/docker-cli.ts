@@ -16,19 +16,20 @@ export class DockerCli implements ImageBuilder {
     this.running = new AbortController();
   }
 
-  private async dockerOrThrow(args: string[], timeoutMs?: number): Promise<string> {
-    const result = await runCommand(["docker", ...args], { timeoutMs, signal: this.running.signal } satisfies RunOptions);
+  private async dockerOrThrow(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<string> {
+    const result = await runCommand(["docker", ...args], { timeoutMs, signal: signal ? AbortSignal.any([this.running.signal, signal]) : this.running.signal } satisfies RunOptions);
     if (!result.ok) throw new Error(`docker ${args[0]} ${args[1] ?? ""} failed: ${result.stderr}`);
     return result.stdout;
   }
 
   /** The id is stable while nothing changed: a provenance attestation would make every build a new image. */
-  async buildImage(tag: string, contextDir: string): Promise<string> {
-    return this.dockerOrThrow(["build", "--quiet", "--provenance=false", "--tag", tag, contextDir], BUILD_TIMEOUT_MS);
+  async buildImage(tag: string, contextDir: string, buildArgs: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<string> {
+    const args = Object.entries(buildArgs).flatMap(([name, value]) => ["--build-arg", `${name}=${value}`]);
+    return this.dockerOrThrow(["build", "--quiet", "--provenance=false", ...args, "--tag", tag, contextDir], BUILD_TIMEOUT_MS, signal);
   }
 
   /** An OCI-compatible archive for a runtime other than Docker. */
-  async exportImage(tag: string, file: string): Promise<void> {
-    await this.dockerOrThrow(["save", "--output", file, tag], BUILD_TIMEOUT_MS);
+  async exportImage(tag: string, file: string, signal?: AbortSignal): Promise<void> {
+    await this.dockerOrThrow(["save", "--output", file, tag], BUILD_TIMEOUT_MS, signal);
   }
 }

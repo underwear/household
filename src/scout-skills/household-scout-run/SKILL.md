@@ -26,7 +26,10 @@ nothing you leave behind survives.
   `secret_ask("<name>")`: a name only, no explanation. Whoever started you decides (your calling bot, which may ask your
   human; or your human, privately); a value given reaches you, in the same folder, only after your human allows it.
 - **Never** put a secret (a token, a password, a card or passport number) into a reply, a file or a message.
-- **Your tools**: the browser and base tools in your VM; your working directory is `/work`.
+- **Your tools**: the browser and base tools in your VM; your working directory is `/work`. For the browser, use
+  Playwright from a script that loads it with `require("playwright")` (CommonJS, from any folder; an ES module `import`
+  of it is not found), or the `playwright` command: both already go through Household's proxy, for `http://` and
+  `https://`, and find the browsers.
 - **Finish** with `scout_finish({outcome})` (`success`, `failed` or `blocked`) once your human has seen your work. Your
   human gets a card to close you; until they do, keep answering them. If they keep you, wait for their messages and
   call it again when done.

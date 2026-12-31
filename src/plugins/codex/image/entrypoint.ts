@@ -53,6 +53,20 @@ class CodexRequestError extends Error {
   }
 }
 
+/**
+ * The variables Household declares for the agent's own commands (`HOUSEHOLD_COMMAND_ENV`, core's `COMMAND_ENV`: its
+ * secrets' placeholders, where root's per-user tools went), as Codex's own setting for the commands it runs
+ * (`shell_environment_policy.set`): set after Codex's default filtering, which drops names with KEY, SECRET or TOKEN,
+ * so the declared names, and no other, reach every command whatever that default. The bridge's child itself still gets
+ * only its fixed list. Names only of a variable's form, never Household's or Codex's own; values as the VM has them
+ * (placeholders and paths, never a secret: the gateway swaps a placeholder on the wire).
+ */
+export function commandEnvArgs(env: Record<string, string | undefined>): string[] {
+  const names = (env.HOUSEHOLD_COMMAND_ENV ?? "").split(",").map((name) => name.trim()).filter((name) => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name) && !/^(HOUSEHOLD_|CODEX_)/.test(name));
+  const set = [...new Set(names)].flatMap((name) => (env[name] === undefined ? [] : [`${name}=${JSON.stringify(env[name])}`]));
+  return set.length ? ["-c", `shell_environment_policy.set={${set.join(",")}}`] : [];
+}
+
 /** The credential-free bridge and all Codex tools run inside the pet container. */
 export async function runBridge(options: BridgeOptions = {}) {
   const env = options.env ?? process.env;
@@ -98,6 +112,7 @@ export async function runBridge(options: BridgeOptions = {}) {
     // Guest setup has a five-minute limit plus termination grace; let its result return.
     "-c", "mcp_servers.household.tool_timeout_sec=330",
     ...(env.HOUSEHOLD_PET_TOKEN ? ["-c", `mcp_servers.household.http_headers={\"x-household-token\"=${JSON.stringify(env.HOUSEHOLD_PET_TOKEN)}}`] : []),
+    ...commandEnvArgs(env),
   ];
   // In particular, no API keys, access tokens, provider/base overrides or host config.
   const childEnv = Object.fromEntries(["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "CODEX_CA_CERTIFICATE", "NODE_EXTRA_CA_CERTS"]

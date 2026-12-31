@@ -3898,3 +3898,62 @@ test("an inbox event with no generation (queued before generations were kept, or
     expect(sent[0]!.text).toContain("from before");
   } finally { delivery.stop(); }
 });
+
+test("a scout run's send gate (amendment 13): whatever is sent while it starts waits, its task goes first exactly once, then the rest in order; bounded; dropped when it ends", async () => {
+  const { delivery, sent, send, lines, store } = setup();
+  try {
+    delivery.gateSend("work", "sibling");
+    expect(delivery.gated("work", "sibling")).toBe(true);
+    expect(send("from the owner, early")).toEqual({ activity: "idle", waiting: true });
+    send("from the bot, passed");
+    expect(store.unfinished("work", "sibling")).toEqual([]); // kept here, never queued meanwhile
+    expect(sent).toEqual([]);
+    delivery.openSend("work", "sibling", { origin: "internal", text: "the task" });
+    expect(delivery.gated("work", "sibling")).toBe(false);
+    await waitFor(() => sent.length >= 1);
+    await waitFor(() => sent.map(({ text }) => text).join("\n").includes("from the bot, passed"), 5000);
+    const all = sent.map(({ text }) => text).join("\n");
+    expect(all.indexOf("the task")).toBeLessThan(all.indexOf("from the owner, early"));
+    expect(all.indexOf("from the owner, early")).toBeLessThan(all.indexOf("from the bot, passed"));
+    expect(all.split("the task").length - 1).toBe(1); // exactly once
+    // Opened again: nothing more (it is open).
+    delivery.openSend("work", "sibling", { origin: "internal", text: "the task" });
+    await Bun.sleep(30);
+    expect(sent.map(({ text }) => text).join("\n").split("the task").length - 1).toBe(1);
+    // Bounded: past GATE_MAX kept, the newest is dropped and said in the log.
+    delivery.gateSend("work", "sibling");
+    for (let n = 0; n < 32; n++) expect(send(`kept ${n}`).waiting).toBe(true);
+    expect(send("one too many")).toEqual({ activity: "idle", dropped: true });
+    expect(lines.some((line) => line.includes("a message sent while it starts was dropped: 32 wait for it already"))).toBe(true);
+    // A run that ends without its task: what was kept goes, never queued or delivered.
+    const before = sent.length;
+    delivery.dropSend("work", "sibling");
+    expect(delivery.gated("work", "sibling")).toBe(false);
+    expect(lines.some((line) => line.includes("32 messages sent while it started not delivered: it ended"))).toBe(true);
+    await Bun.sleep(30);
+    expect(sent.length).toBe(before);
+    expect(store.unfinished("work", "sibling").some((m) => m.text.startsWith("kept "))).toBe(false);
+  } finally {
+    delivery.stop();
+  }
+});
+
+test("a message repeated while a scout run starts (a channel replaying it, a retry) is kept once, and reaches it once after its task", async () => {
+  const { delivery, sent, send } = setup();
+  try {
+    delivery.gateSend("work", "sibling");
+    send("from the owner", "r1");
+    expect(send("from the owner", "r1")).toEqual({ activity: "idle", waiting: true }); // the repeat
+    // Repeats take no room of the bound: after many of them, another message is still kept.
+    for (let n = 0; n < 40; n++) send("from the owner", "r1");
+    expect(send("one more", "r2")).toEqual({ activity: "idle", waiting: true });
+    delivery.openSend("work", "sibling", { origin: "internal", text: "the task" });
+    await waitFor(() => sent.map(({ text }) => text).join("\n").includes("from the owner"), 5000);
+    // And one arriving again after it opened: the store knows its ref now.
+    send("from the owner", "r1");
+    await Bun.sleep(50);
+    expect(sent.map(({ text }) => text).join("\n").split("from the owner").length - 1).toBe(1);
+  } finally {
+    delivery.stop();
+  }
+});

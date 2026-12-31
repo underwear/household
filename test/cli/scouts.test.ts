@@ -224,3 +224,23 @@ test("features: the switches said, human and --json, are those the daemon saved:
   await runScouts(paths, "features", ["work", "inboxes=on"], { json: true });
   expect(JSON.parse(said.join("\n"))).toEqual(after.features);
 });
+
+test("an approved run getting ready reads as preparing in every listing (an owner's own run too), never as waiting for approval; one not approved yet as it is", async () => {
+  const preparing = { id: "scout-1", title: "🧭 Scout #1", status: "waiting_approval", stage: "preparing", byOwner: true, parent: "sibling", task: "Find tickets", secrets: [], values: [], steps: 0 };
+  const asked = { id: "scout-2", title: "🧭 Scout #2", status: "waiting_approval", parent: "sibling", task: "Find more", secrets: [], values: [], steps: 0 };
+  const { paths, said } = await daemon({
+    "GET /api/houses/work/scout-runs": { body: [preparing, asked] },
+    "GET /api/houses/work/scout-limits": { body: { cpus: 2, memoryMiB: 2048 } },
+    "GET /api/houses/work/scout-agent": { body: null },
+    "GET /api/scouts-legacy": { body: { workspaces: [], vmKeys: [], hiddenSecrets: [] } },
+    "GET /api/houses/work/scout-runs/scout-1": { body: { ...preparing, createdAt: new Date().toISOString(), files: [], secretRequests: [], networkRequests: [], tools: {} } },
+  });
+  await runScouts(paths, "scout", ["ls", "work"], {});
+  expect(said.find((line) => line.startsWith("running"))).toBe("running      scout-1 (🧭 Scout #1, preparing), scout-2 (🧭 Scout #2, waiting_approval)");
+  said.length = 0;
+  await runScouts(paths, "scout", ["runs", "work"], {});
+  expect(said.find((line) => line.startsWith("scout-1"))).toContain("preparing");
+  said.length = 0;
+  await runScouts(paths, "scout", ["status", "work", "scout-1"], {});
+  expect(said.find((line) => line.startsWith("status"))).toBe("status       preparing");
+});

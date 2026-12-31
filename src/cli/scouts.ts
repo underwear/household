@@ -78,7 +78,7 @@ interface ScoutAgent { agent: string; key: string; model?: string; reasoningEffo
 interface Limits { maxScouts?: number; cpus: number; memoryMiB: number }
 interface RunView {
   id: string; scout: string; title: string; blueprint?: string; capabilities?: string[]; number?: number; byOwner?: boolean; network?: string; secrets: string[]; secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[]; values: { name: string; size: number }[];
-  image?: { label: string; release: string; digest: string }; parent: string; task: string; status: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
+  image?: { label: string; release: string; digest: string }; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
 }
 interface RunDetail extends RunView {
   createdAt: string; runtime?: string; tools: Record<string, number>; files: { id: string; type: string; size: number }[];
@@ -94,6 +94,8 @@ interface OldScoutsView {
 const enc = encodeURIComponent;
 const house = (name: string) => `/api/houses/${enc(name)}`;
 const ENDED = ["done", "failed", "cancelled"];
+/** A run's status as people read it: "preparing" for an approved run still getting ready (its record says waiting_approval). */
+const shownStatus = (r: Pick<RunView, "status" | "stage">) => (r.stage === "preparing" ? "preparing" : r.status);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A comma list; [] for "" (none), undefined when not given. */
@@ -256,7 +258,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       say(`harness      ${agentWords(agent)}${agent ? "" : "  (bots can't start one: house scout settings --harness <a> --key <k>)"}`);
       say(`each run     ${limits.cpus} vCPU, ${gib(limits.memoryMiB)} by default, from the shared workspace budget`);
       const live = runs.filter((r) => !ENDED.includes(r.status));
-      say(live.length ? `running      ${live.map((r) => `${r.id} (${r.title}, ${r.status})`).join(", ")}` : "running      none");
+      say(live.length ? `running      ${live.map((r) => `${r.id} (${r.title}, ${shownStatus(r)})`).join(", ")}` : "running      none");
       if (old) say(`old scouts   ${old.counts.scouts} named, ${old.counts.capabilities} capabilities, inactive since v0.29 (house scout legacy)`);
     });
   }
@@ -294,7 +296,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const runs = (await api<RunView[]>(paths, "GET", `${house(h)}/scout-runs`)).reverse();
     return out(values, runs, () => {
       if (runs.length === 0) say("no runs");
-      for (const r of runs) say(`${r.id}  ${r.title.padEnd(16)} ${r.status.padEnd(16)} ${(r.outcome ?? "").padEnd(8)} ${time(r.startedAt)}  ${caller(r)}  ${firstLine(r.task, 60)}`);
+      for (const r of runs) say(`${r.id}  ${r.title.padEnd(16)} ${shownStatus(r).padEnd(16)} ${(r.outcome ?? "").padEnd(8)} ${time(r.startedAt)}  ${caller(r)}  ${firstLine(r.task, 60)}`);
     });
   }
   if (verb === "run" && !name) {
@@ -333,7 +335,8 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const r = await api<RunDetail>(paths, "GET", run(name));
     return out(values, r, () => {
       say(`run          ${r.id}  ${r.title}  ${r.byOwner ? "started by you" : `called by ${r.parent}`}`);
-      say(`status       ${r.status}${r.outcome ? `  outcome ${r.outcome}` : ""}`);
+      say(`status       ${shownStatus(r)}${r.outcome ? `  outcome ${r.outcome}` : ""}`);
+      if (r.startFailure) say(`not started  ${r.startFailure}`);
       say(`times        created ${time(r.createdAt)}  started ${time(r.startedAt)}  ended ${time(r.endedAt)}`);
       if (r.network) say(`network      ${r.network}`);
       if (r.capabilities?.length) say(`capabilities ${r.capabilities.join(", ")}  (a run from before v0.29)`);
@@ -403,7 +406,7 @@ async function waitFor(paths: Paths, path: string, say: ((text: string) => void)
   let last = "";
   for (;;) {
     const r = await api<RunDetail>(paths, "GET", path);
-    const now = `${r.status}${r.outcome ? ` (says it is done: ${r.outcome})` : ""}`;
+    const now = `${shownStatus(r)}${r.outcome ? ` (says it is done: ${r.outcome})` : ""}${r.startFailure ? `: ${r.startFailure}` : ""}`;
     if (now !== last) say?.(`${new Date().toISOString().slice(11, 19)}  ${now}`);
     last = now;
     if (ENDED.includes(r.status) || r.outcome) return r;

@@ -30,14 +30,15 @@
       "https_proxy": "http://household:token-work-plain@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
-      "HOUSEHOLD_PET_TOKEN": "token-work-plain"
+      "HOUSEHOLD_PET_TOKEN": "token-work-plain",
+      "HOUSEHOLD_COMMAND_ENV": "TOOL_TOKEN,PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME"
     },
     "labels": {
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "plain",
       "household.launch": "0aeb649124edf66c",
-      "household.env": "2586f83a05502346",
+      "household.env": "78770edee5b68378",
       "household.placement": "bot@0aeb649124edf66c",
       "household.disk": "household.work.plain.me.docker"
     },
@@ -104,14 +105,15 @@
       "https_proxy": "http://household:token-work-sub@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
-      "HOUSEHOLD_PET_TOKEN": "token-work-sub"
+      "HOUSEHOLD_PET_TOKEN": "token-work-sub",
+      "HOUSEHOLD_COMMAND_ENV": "TOOL_TOKEN,PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME"
     },
     "labels": {
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "sub",
       "household.launch": "08f2b4c6d75d508b",
-      "household.env": "cda1de70cf1f337c",
+      "household.env": "05ac648b6e716f1d",
       "household.placement": "bot@08f2b4c6d75d508b",
       "household.disk": "household.work.sub.me.docker"
     },
@@ -177,14 +179,15 @@
       "https_proxy": "http://household:token-work-manual@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
-      "HOUSEHOLD_PET_TOKEN": "token-work-manual"
+      "HOUSEHOLD_PET_TOKEN": "token-work-manual",
+      "HOUSEHOLD_COMMAND_ENV": "TOOL_TOKEN,PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME"
     },
     "labels": {
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "manual",
       "household.launch": "12517540bb41f072",
-      "household.env": "72f5a25b372c1486",
+      "household.env": "a096d7623bb3ec8a",
       "household.placement": "bot@12517540bb41f072",
       "household.disk": "household.work.manual.me.docker"
     },
@@ -251,14 +254,15 @@
       "https_proxy": "http://household:token-work-signin@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
-      "HOUSEHOLD_PET_TOKEN": "token-work-signin"
+      "HOUSEHOLD_PET_TOKEN": "token-work-signin",
+      "HOUSEHOLD_COMMAND_ENV": "TOOL_TOKEN,PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME"
     },
     "labels": {
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "signin",
       "household.launch": "f185ce490f952ff6",
-      "household.env": "9fb0f6e007aaaa41",
+      "household.env": "42e335e8d9ddd2cd",
       "household.placement": "bot@f185ce490f952ff6",
       "household.disk": "household.work.signin.me.docker"
     },
@@ -326,14 +330,15 @@
       "https_proxy": "http://household:token-work-signin-off@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
-      "HOUSEHOLD_PET_TOKEN": "token-work-signin-off"
+      "HOUSEHOLD_PET_TOKEN": "token-work-signin-off",
+      "HOUSEHOLD_COMMAND_ENV": "TOOL_TOKEN,PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME"
     },
     "labels": {
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "signin-off",
       "household.launch": "f1a39a433217ad38",
-      "household.env": "5afd064d7730f974",
+      "household.env": "fe793ff4a00073af",
       "household.placement": "bot@f1a39a433217ad38",
       "household.disk": "household.work.signin-off.me.docker"
     },
@@ -400,14 +405,15 @@
       "https_proxy": "http://household:token-work-worker@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
-      "HOUSEHOLD_PET_TOKEN": "token-work-worker"
+      "HOUSEHOLD_PET_TOKEN": "token-work-worker",
+      "HOUSEHOLD_COMMAND_ENV": "TOOL_TOKEN,PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME"
     },
     "labels": {
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "worker",
       "household.launch": "cdc2d867a7bd7dcc",
-      "household.env": "6286f62fe83ac1d4",
+      "household.env": "321d1a61f43e9ebb",
       "household.placement": "sideworker/plain@cdc2d867a7bd7dcc",
       "household.disk": "household.work.worker.me.docker"
     },
@@ -448,7 +454,7 @@
     ]
   },
   "s-meter": {
-    "image": "household-agent-claude-code-tmux",
+    "image": "household-scout-claude-code-tmux",
     "env": {
       "PLAYWRIGHT_BROWSERS_PATH": "/opt/household/playwright",
       "RUSTUP_HOME": "/opt/household/rustup",
@@ -475,18 +481,21 @@
       "HOUSEHOLD_SKILLS_LINKS": ".claude/skills:.agents/skills",
       "HTTPS_PROXY": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
       "https_proxy": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
+      "HTTP_PROXY": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
+      "http_proxy": "http://household:token-work-s-meter@host.microsandbox.internal:3128",
       "NO_PROXY": "host.microsandbox.internal",
       "no_proxy": "host.microsandbox.internal",
-      "HOUSEHOLD_PET_TOKEN": "token-work-s-meter"
+      "HOUSEHOLD_PET_TOKEN": "token-work-s-meter",
+      "HOUSEHOLD_COMMAND_ENV": "PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME"
     },
     "labels": {
       "household.owner": "me",
       "household.house": "work",
       "household.pet": "s-meter",
-      "household.launch": "f572852cd985bd8a",
-      "household.env": "f572852cd985bd8a",
-      "household.placement": "scout/plain@f572852cd985bd8a",
-      "household.disk": "household.work.s-meter.me.docker"
+      "household.launch": "1789e9551c529a14",
+      "household.env": "c2a1394a082836a3",
+      "household.placement": "scout/plain@1789e9551c529a14",
+      "household.disk": "none"
     },
     "mounts": [
       {
@@ -505,12 +514,6 @@
         "source": "/state/tls/ca.crt",
         "target": "/etc/household/ca.crt",
         "readOnly": true
-      },
-      {
-        "type": "disk",
-        "source": "household.work.s-meter.me.docker",
-        "target": "/var/lib/docker",
-        "size": "10G"
       }
     ]
   }

@@ -323,17 +323,19 @@ async function started(f: HouseholdFixture) {
   return { daemon, scout };
 }
 
-test("a sideworker closed and a scout run ended take their VMs and Docker disks with them", async () => {
+test("a sideworker closed and a scout run ended take their VMs and Docker disks with them (a scout has none)", async () => {
   const f = await householdFixture();
   const { daemon, scout } = await started(f);
   try {
-    expect(f.runtime.disks.has(diskOf(FIXTURE.worker)) && f.runtime.disks.has(diskOf(scout))).toBe(true);
+    expect(f.runtime.disks.has(diskOf(FIXTURE.worker))).toBe(true);
+    expect(f.runtime.disks.has(diskOf(scout))).toBe(false); // a scout runs no Docker (decision P3)
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/sideworkers/${FIXTURE.worker}`))!.status).toBe(200);
     expect(f.runtime.containers.has(vmOf(FIXTURE.worker))).toBe(false);
     expect(f.runtime.disks.has(diskOf(FIXTURE.worker))).toBe(false);
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.status).toBe(200);
     await waitFor(() => !f.runtime.containers.has(vmOf(scout)), 5000);
     expect(f.runtime.disks.has(diskOf(scout))).toBe(false);
+    expect(f.runtime.calls.filter((call) => call.startsWith("rm disk") && call.includes(scout))).toEqual([]); // none looked for
     expect(intents(f)).toEqual([]);
     // The bot is untouched.
     expect(f.runtime.containers.get(vmOf(FIXTURE.bot))?.state).toBe("running");
@@ -862,7 +864,7 @@ test("a removal waiting for the owner holds its helpers too: no cleanup deletes 
       await callControl(f.paths.socket, "/reload");
       for (const pet of [FIXTURE.bot, FIXTURE.worker, scout]) {
         expect(f.runtime.containers.get(vmOf(pet))?.state).toBe("stopped");
-        expect(f.runtime.disks.has(diskOf(pet))).toBe(true);
+        expect(f.runtime.disks.has(diskOf(pet))).toBe(pet !== scout); // a scout has none
         expect(f.gateway.policy.tokens.some((entry) => entry.pet === pet)).toBe(false);
       }
       expect(intents(f)).toEqual(expect.arrayContaining([

@@ -37,4 +37,6 @@ The admin and `house bot show` count each place by what it really holds, also wh
 
 Free space on your computer is the outer limit for all of them. It is shown once for each disk that holds homes, system disks or Docker disks, so storage that microsandbox's configuration moves to another disk gets its own figure. Wherever that configuration puts microsandbox's storage, no bot can be given those folders as a volume. The system and Docker disks' fill and the home's size are kept for seven days with the other measurements.
 
+A scout has a home of its own run (deleted with it) and a system disk, but no Docker disk: it runs no Docker. Its image, the standard scout image of its harness, is kept on your computer once per release, apart from any one scout, and `house images` shows it.
+
 A bot and a sideworker see these figures, free space included, for themselves through their `disk_status` tool, since `df` inside the VM cannot tell them: it shows the home as what was there at the VM's start plus the allowance, which is no disk. A sideworker also sees the size of its bot's home, which it works in. Scouts do not get the tool.

@@ -17,7 +17,10 @@ import { FakeRuntime } from "./fake-runtime";
  * hashes, its placement) and mounts equal the fixture, which was written from the release before the move, when Claude
  * Code was core's own adapter. Recorded again once P5.4 moved the instructions' Schedules section into the cron plugin
  * (its prompt, given through the plugin host, which this plane alone doesn't run): that section and the hashes that
- * cover it were the only difference, every launch otherwise equal. Nothing real: a fake runtime, no VM booted.
+ * cover it were the only difference, every launch otherwise equal. The scout's entry recorded again at scouts v2 P1.3:
+ * its harness's standard scout image as made ready, no Docker disk (its disk label "none"), the plain-HTTP proxy
+ * variables, and the hashes that cover them; every bot's unchanged. Then every launch's `HOUSEHOLD_COMMAND_ENV` (the names its
+ * agent's own commands must get) and the env hash covering it; the launch and placement hashes unchanged. Nothing real: a fake runtime, no VM booted.
  */
 
 const FIXTURE = join(import.meta.dir, "..", "fixtures", "claude-code-launch.json");
@@ -30,6 +33,8 @@ const KEYS: AgentKey[] = [
 ];
 const pet = (fields: Partial<Pet>): Pet => ({ title: "Bot", agent: "claude-code-tmux", key: "api", ...fields } as Pet);
 const NETWORK = { kind: "allowlist" as const, allow: [] };
+/** A scout's standard scout image, approved on its card and made ready (P1.3): a checkout's, built here. */
+const SCOUT_IMAGE = { image: { label: "standard scout image of claude-code-tmux", release: "test", built: "checkout" as const }, prepared: { kind: "built" as const, ref: "household-scout-claude-code-tmux", id: "sha256:scout-fixture" } };
 
 /** Every way a Claude bot's launch differs, as bots of one workspace (a scout and a sideworker among them). */
 const PETS = (base: string): Pet[] => [
@@ -39,7 +44,7 @@ const PETS = (base: string): Pet[] => [
   pet({ name: "signin", key: "signin", settings: { claudeAiConnectors: "true" } }),
   pet({ name: "signin-off", key: "signin", model: "fable", reasoningEffort: "max", mode: "plan" }),
   pet({ name: "worker", key: "signin", settings: { claudeAiConnectors: "true" }, sideworker: { parent: "plain", cwd: "/home/agent/projects/one", branch: "feature" } }),
-  pet({ name: "s-meter", key: "api", scout: { definition: "meter", parent: "plain", homePath: join(base, "scout-home"), skillsPath: join(base, "scout-skills"), instructions: "", network: NETWORK } }),
+  pet({ name: "s-meter", key: "api", scout: { definition: "meter", parent: "plain", homePath: join(base, "scout-home"), skillsPath: join(base, "scout-skills"), instructions: "", network: NETWORK, ...SCOUT_IMAGE } }),
 ];
 
 const house = (base: string): House => ({ name: "work", pets: PETS(base), channels: [], people: { owners: [] }, network: { allow: [] }, secrets: [{ name: "tool", env: "TOOL_TOKEN", hosts: ["tool.example.com"], value: "a-secret-value-1234" }] } as unknown as House);
@@ -52,6 +57,7 @@ export async function claudeLaunches(agents: HarnessMap): Promise<Record<string,
   writeFileSync(join(base, "scout-skills", "household-scout-run", "SKILL.md"), "---\nname: household-scout-run\n---\n");
   const runtime = new FakeRuntime();
   runtime.output = () => "READY";
+  runtime.held.set(SCOUT_IMAGE.prepared.ref, "verified"); // its scouts' image, as made ready before the reload
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, new HouseSkills(join(base, "skills")));
   plane.useLayouts(() => harnessLayouts(agents));
   plane.builtinSkillsFrom(() => "/release/share/builtin-skills");
