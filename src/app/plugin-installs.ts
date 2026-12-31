@@ -21,10 +21,10 @@ import { pluginsDir, stagingDir, type PluginHost } from "./plugin-host";
  * approved: the copy's digest is the record's, its `--override` the record's, and the plugin is failed because its copy
  * is missing (a restore brings no plugin code, or its folder was deleted), neither running nor turning off. It stays
  * turned on, and the add's route starts it at once (`restores`). Both are checked again at the confirmation, against
- * the record the preview was made with. Its waiting cards (a connector's changes waiting for the owner) are never acted on by an
- * add: put back this way, they wait, undecidable, until its code runs, and are then decided by the owner as before
- * (pinned to that same build); turned off, they are cancelled (the owner's off), and an add and a turning on later
- * bring none of them back. An archive restore cancels every waiting card at the next start in any case.
+ * the record the preview was made with. Its waiting cards (a connector's changes waiting for the owner) are never
+ * acted on by an add: put back this way, they wait, undecidable, until its code runs, and are then decided by the owner
+ * as before (pinned to that same build); turned off, they are cancelled (the owner's off), and an add and a turning on
+ * later bring none of them back. An archive restore cancels every waiting card at the next start in any case.
  */
 
 /** What `preview` shows the owner before they confirm. */
@@ -42,7 +42,7 @@ export interface PluginPreview {
    */
   replaces?: {
     version: string; digest: string; grants: string[]; outbound: string[]; /** Its hosts the replaced one was not approved for. */ newHosts: string[];
-    /** The variables its harnesses set in bots that the replaced one's did not (every one when that one's code can't be read). */
+    /** The variables its harnesses set in bots that the replaced one's did not (all when that one's code can't be read, unless the same). */
     newEnvNames: string[];
   };
   /**
@@ -195,7 +195,7 @@ export class PluginInstalls {
         grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, grantNamesOf(manifest)) })),
         outbound,
         warnings,
-        ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants, outbound: old.outbound ?? [], newHosts: outbound.filter((host) => !(old.outbound ?? []).includes(host)), newEnvNames: envNames(manifest).filter((name) => !envNames(oldManifest).includes(name)) } } : {}),
+        ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants, outbound: old.outbound ?? [], newHosts: outbound.filter((host) => !(old.outbound ?? []).includes(host)), newEnvNames: old.digest === digest ? [] : envNames(manifest).filter((name) => !envNames(oldManifest).includes(name)) } } : {}),
         ...(restores ? { restores: true as const } : {}),
         ...(inherits ? { inherits } : {}),
       };
