@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { ConnectorWrites, oldCardClosing } from "./connector-writes";
-import { noProviderDetail, type StoredCard } from "../core/approval-records";
+import { noProviderDetail, pinOf, type StoredCard } from "../core/approval-records";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { loginServiceRoutes } from "./login-service-routes";
@@ -4060,8 +4060,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       if (record.state !== "pending" || !approvalService.isChecking(record.id) || declared.providers.includes(record.provider) || !record.provider.startsWith("connector:")) continue;
       const kind = record.provider.slice("connector:".length);
       // Installed and wanted on, its code readable or not (a local copy missing after a restore: it fails, and its
-      // changes wait undecidable until it runs).
-      const found = plugins.connectorProvider(kind);
+      // changes wait undecidable until it runs). Judged by the plugin it is pinned to, when that one provides the kind.
+      const found = plugins.connectorProvider(kind, pinOf(record.data)?.plugin);
       if (found?.enabled) continue;
       const detail = found ? `${keptLabel(record) ?? kind} needs plugin ${found.label}, which is off, so this change was cancelled; nothing was done.` : noProviderDetail(record.data);
       if (approvalService.cancelKept(record.id, detail, "no-provider")) events.info(`approval ${record.id.slice(0, 8)}: cancelled as Household started (no-provider)`);

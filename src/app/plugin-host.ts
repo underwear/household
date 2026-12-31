@@ -2187,7 +2187,9 @@ export class PluginHost {
     for (const entry of this.sorted()) {
       const wanted = this.wants(entry, sections);
       entry.wanted = wanted.on;
-      if (entry.state === "failed") continue;
+      // Failed already (its copy missing, say) with a broken section of its own too: still a failure, never the owner
+      // turning it off, so what waits on it waits (`connectorProvider`) until the section is fixed or it is turned off.
+      if (entry.state === "failed") { if (wanted.problem && entry.blocked === undefined) entry.sectionProblem = true; continue; }
       if (wanted.problem) { this.fail(entry, wanted.problem); entry.sectionProblem = true; continue; }
       delete entry.sectionProblem;
       if (!wanted.on) continue;
@@ -4402,12 +4404,15 @@ export class PluginHost {
   /**
    * The installed plugin providing connector kind `kind` (by its manifest, or by its record when its code can't be read:
    * a local copy missing after a restore), and whether household.yaml wants it on; none when no installed plugin does.
+   * `pinned`: the plugin a waiting change is pinned to, asked first when it provides the kind (two rows can name one kind,
+   * both with their code missing: the change is that one's, whichever comes first by id).
    */
-  connectorProvider(kind: string): { id: string; label: string; enabled: boolean } | undefined {
-    for (const entry of this.sorted()) {
-      const kinds = entry.manifest?.provides.connectors ?? entry.record?.connectors ?? [];
+  connectorProvider(kind: string, pinned?: string): { id: string; label: string; enabled: boolean } | undefined {
+    const provides = (entry: Entry) => !entry.clashed && (entry.manifest?.provides.connectors ?? entry.record?.connectors ?? []).includes(kind);
+    const own = pinned === undefined ? undefined : this.entries.get(pinned);
+    for (const entry of own && provides(own) ? [own] : this.sorted()) {
       // Wanted on, or failing for a broken section of its own (which is no turning off).
-      if (!entry.clashed && kinds.includes(kind)) return { id: entry.id, label: entry.label, enabled: entry.wanted || entry.sectionProblem === true };
+      if (provides(entry)) return { id: entry.id, label: entry.label, enabled: entry.wanted || entry.sectionProblem === true };
     }
     return undefined;
   }

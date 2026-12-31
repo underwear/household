@@ -633,8 +633,8 @@ turn it off first (`house plugin disable <id>`), add it, then turn it on.
 Cards a plugin left waiting for you (a connector's changes asking for your approval) are never acted on by adding it.
 A restore cancels every card that was waiting. A plugin whose code went missing otherwise keeps its cards waiting,
 undecidable: put its code back and you decide them as before; turn it off and its cards are cancelled (a card from
-before Household tied cards to a plugin waits until the next start if another plugin also claims its kind, and is
-cancelled then). A broken `plugins.<id>` section is a failure, not an off: its cards wait until you fix it or turn it
+before Household tied cards to a plugin waits while another plugin also claims its kind, and is cancelled at a start
+once no plugin providing that kind is turned on). A broken `plugins.<id>` section is a failure, not an off: its cards wait until you fix it or turn it
 off. Nothing cancelled comes back when you add the plugin again or turn it on: a bot asks again if it still needs to.
 
 ## Commands

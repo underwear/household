@@ -79,7 +79,8 @@ web (own package) ──► /api of the daemon; types from src/
   its digest. Replacing or removing one turned on is refused, so an add installs off and no new code starts at a later
   reload (P8.0d). Turned on is judged from household.yaml as written (`enabled: true`, or a section `pluginSection`
   refuses) and from the host (running, turning off, `isTurnedOn`: wanted or failed for a broken section as last
-  reconciled, so an off written but not applied), and from the route's `busy` set (an enable, a retry or a disable
+  reconciled, so an off written but not applied; for Household's own of the id, failed while wanted or holding work
+  its failure left, unless an older local copy blocks it), and from the route's `busy` set (an enable, a retry or a disable
   from its write until its reload is queued, the pending-rows finish's retry included). `retry` and `pendingDecided`
   keep the wish (`wanted`), so it never reads as off. The confirmation and the removal run on the reload queue, with
   household.yaml read in the same hold of its lock (`ConfigStore.withCurrent`) as the install. The one exception,
@@ -1563,7 +1564,8 @@ call into the plugin through its `run`, async ones under a deadline):
   blobs there, equal rebuilt digest: its pin moved, logged); a legacy row without a pin pinned under a bundled plugin,
   cancelled under a local one; anything else cancelled with `data.cause`, so its card says why.
 - **Across a restart**: `claimStart` keeps records of any kind core doesn't run; once the config is read
-  (`settlePluginApprovals`, before `activateAll`), those whose plugin is off or not installed end `no-provider`. The
+  (`settlePluginApprovals`, before `activateAll`), those whose plugin is off or not installed end `no-provider` (a
+  pinned record judged by its pin's plugin when that one provides the kind, so another row naming it can't end it). The
   first reload's `adopt` defers (its `defer`, `PluginConnectors.undecided`) the records of a kind not carried over in
   this run: they wait undecidable (409, "isn't working now") with an expiry but no fresh card, until the plugin counts as
   on (`PluginHostDeps.connectors.active` → `carried` → `adoptDeferred`, the same `restoredCheck`, then `repost`).
@@ -1574,7 +1576,7 @@ call into the plugin through its `run`, async ones under a deadline):
   read (its copy missing) has no kinds in `connectorKinds`: its owner's off passes the record's kinds (`ended`'s
   `recorded`), so what waits on them is cancelled then too and never carried to code added later: a change pinned to
   that plugin, or one with no pin where no other plugin (installed, or a removed row) names the kind (`sole`). A broken `plugins.<id>` section is a
-  failure, not a turning off (`Entry.sectionProblem`; `connectorProvider` counts it as wanted at the start). A durable record's withdrawal
+  failure, not a turning off (`Entry.sectionProblem`, set at `prepare` even for an entry discovery already failed, its copy missing; `connectorProvider` counts it as wanted at the start). A durable record's withdrawal
   signals are its call's and the narrowing controller's, never the plugin's generation. A claimed `execute` runs
   through `PluginConnectorKind.execute`: it drains up to `EXECUTE_DRAIN_MS` (30 s) after a disable, and if it is still
   unsettled when the run is let go (`Generation.released`, with why: `RunEnd`), or fails once the generation finished,

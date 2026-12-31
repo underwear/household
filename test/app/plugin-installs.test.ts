@@ -475,3 +475,31 @@ test("what a failure left for the owner's off (its waiting changes) holds a repl
   expect(host.holdsFailureWork("notes")).toBe(false);
   expect((await installs.preview(source(), false, ctx())).restores).toBeUndefined();
 });
+
+test("a built-in failed while wanted (on by default, no switch written): its --override is refused until its off is applied; one off, or merely on by default and not failed, is let in", async () => {
+  const bundled: BundledPlugin = { manifest: manifest("memoir", { defaultEnabled: true }), load: async () => ({ activate: () => { throw new Error("no"); } }) };
+  const { installs, host, ctx, turn, write } = setup([bundled]);
+  await turn({});
+  expect(host.list().find((each) => each.id === "memoir")).toMatchObject({ source: "bundled", state: "failed", enabled: true });
+  await expect(installs.preview(source("memoir"), true, ctx())).rejects.toThrow("Household's own Notes is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable memoir`), then add it again");
+  // Written off, not applied: still refused.
+  write({ memoir: { enabled: false } });
+  await expect(installs.preview(source("memoir"), true, ctx())).rejects.toThrow("Household's own Notes is turned off in household.yaml, but that isn't applied yet: once `house plugin ls` shows it off, add it again");
+  await turn({ memoir: { enabled: false } });
+  expect((await installs.preview(source("memoir"), true, ctx())).manifest.id).toBe("memoir");
+  // On by default and not failed (never started here): its override starts off whatever that default, so it is let in.
+  const quiet: BundledPlugin = { manifest: manifest("diary", { defaultEnabled: true }), load: async () => ({ activate: () => undefined }) };
+  const other = setup([quiet]);
+  expect(other.host.isOn("diary")).toBe(false);
+  expect((await other.installs.preview(source("diary"), true, other.ctx())).manifest.id).toBe("diary");
+});
+
+test("an id Household doesn't know yet, turned on or broken in household.yaml: the words say to edit the file, not `disable`", async () => {
+  const { installs, write, ctx } = setup();
+  write({ notes: { enabled: true } });
+  await expect(installs.preview(source(), false, ctx())).rejects.toThrow("household.yaml turns on a plugin named notes (plugins.notes.enabled: true), which would start it at the next reload: set it to false or remove it, then add it again");
+  write({ notes: { enabled: "yes" } });
+  await expect(installs.preview(source(), false, ctx())).rejects.toThrow("plugin notes: its enabled in household.yaml must be true or false: fix or remove plugins.notes in household.yaml, then add it again");
+  write({ notes: { enabled: false } });
+  expect((await installs.preview(source(), false, ctx())).manifest.id).toBe("notes");
+});

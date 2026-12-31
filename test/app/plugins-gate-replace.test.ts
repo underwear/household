@@ -233,3 +233,66 @@ test("two plugins whose copies are missing record the same kind: one turned off 
   expect(sent(g)).toEqual([]);
   await daemon.stop();
 }, 120_000);
+
+test("Household's own Google failed while on by default (no switch written), its changes held: an --override is refused until its off is applied, which cancels them; then added and turned on, none comes back", async () => {
+  const g = await connectorGate();
+  const daemon = await g.start();
+  running.push(daemon);
+  try {
+    expect(readFileSync(g.f.paths.configFile, "utf8")).not.toMatch(/^\s+google:/m);
+    expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+    await daemon.strayError("google");
+    for (let tries = 0; (await google(g)).state !== "failed" && tries < 100; tries++) await Bun.sleep(50);
+    expect(await google(g)).toMatchObject({ state: "failed", enabled: true });
+    const source = googleSource();
+    const refused = await preview(g, source);
+    expect([refused.status, refused.body.error]).toEqual([400, "Household's own Google is failed (`house plugin ls` says why) but still turned on: turn it off first (`house plugin disable google`), then add it again"]);
+    // Its off, applied: what it held is cancelled.
+    expect((await g.f.api("POST", "/api/plugins/google/disable"))!.status).toBe(200);
+    expect(states(g)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
+    expect((await add(g, source)).body).toEqual({ installed: { id: "google", version: "1.0.0", digest: digestPluginFolder(source) } });
+    const before = cards(g);
+    expect((await g.f.api("POST", "/api/plugins/google/enable"))!.body).toMatchObject({ plugin: { state: "active" } });
+    await Bun.sleep(300);
+    expect(states(g)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
+    expect(cards(g)).toEqual(before);
+    expect(sent(g)).toEqual([]);
+  } finally { await daemon.stop(); }
+}, 120_000);
+
+test("a broken section and a missing copy at a start: a failure, never an off, so its changes wait until the owner turns it off", async () => {
+  const source = googleSource();
+  const g = await seeded(source);
+  rmSync(join(pluginsDir(g.f.paths.stateDir), "google"), { recursive: true });
+  const doc = parseDocument(readFileSync(g.f.paths.configFile, "utf8"));
+  doc.setIn(["plugins", "google", "enabled"], "yes");
+  writeFileSync(g.f.paths.configFile, doc.toString());
+  const daemon = await run(g, false);
+  expect((await google(g)).state).toBe("failed");
+  expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+  expect((await preview(g, v2(source))).status).toBe(400);
+  expect((await g.f.api("POST", "/api/plugins/google/disable"))!.status).toBe(200);
+  expect(states(g)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
+  expect(sent(g)).toEqual([]);
+  await daemon.stop();
+}, 120_000);
+
+for (const other of ["aaa-other", "zzz-other"]) {
+  test(`two rows naming one kind, both copies missing (${other} sorting ${other < "google" ? "before" : "after"} Google): only ${other} turned off, then a restart: the changes pinned to Google still wait`, async () => {
+    const source = googleSource();
+    const g = await seeded(source);
+    rmSync(join(pluginsDir(g.f.paths.stateDir), "google"), { recursive: true });
+    g.f.read((store) => store.plugins.put({ id: other, version: "1.0.0", digest: "sha256:0", grants: ["connector"], override: false, addedAt: 2, connectors: ["google"] }));
+    await g.f.config.setPlugin(other, { enabled: true });
+    let daemon = await run(g, false);
+    expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+    expect((await g.f.api("POST", `/api/plugins/${other}/disable`))!.status).toBe(200);
+    expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+    await daemon.stop();
+    daemon = await run(g, false);
+    expect(await google(g)).toMatchObject({ state: "failed", enabled: true });
+    expect(states(g)).toEqual(["pending", "pending", "pending", "pending"]);
+    expect(sent(g)).toEqual([]);
+    await daemon.stop();
+  }, 120_000);
+}

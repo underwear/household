@@ -149,11 +149,16 @@ export class PluginInstalls {
     const { host } = this.deps;
     const label = host.label(id);
     const raw = context.written.plugins && Object.hasOwn(context.written.plugins, id) ? context.written.plugins[id] : undefined;
+    // An id Household doesn't know yet (a first add): its section is edited in household.yaml, `disable` knows no such plugin.
+    const known = host.knows(id);
     let enabled: boolean | undefined;
     try { enabled = pluginSection(raw).enabled; } catch (error) {
-      return `plugin ${label}: ${(error as Error).message}, so whether it is turned on can't be told: turn it off (\`house plugin disable ${id}\`, which writes it), then ${then}`;
+      return known
+        ? `plugin ${label}: ${(error as Error).message}, so whether it is turned on can't be told: turn it off (\`house plugin disable ${id}\`, which writes it), then ${then}`
+        : `plugin ${id}: ${(error as Error).message}: fix or remove plugins.${id} in household.yaml, then ${then}`;
     }
     if (context.busy?.(id)) return `plugin ${label} is being turned on or off right now: once \`house plugin ls\` shows it settled, ${then}`;
+    if (enabled === true && !known) return `household.yaml turns on a plugin named ${id} (plugins.${id}.enabled: true), which would start it at the next reload: set it to false or remove it, then ${then}`;
     const off = `turn it off first (\`house plugin disable ${id}\`), then ${then}`;
     if (enabled === true) {
       if (host.isOn(id)) return `plugin ${label} is on: ${off}`;
@@ -163,9 +168,19 @@ export class PluginInstalls {
     }
     // Written off (or never turned on), but not applied yet: still wanted, or failed for a broken section, as last
     // reconciled, or holding what a failure left. Its owner's off cancels what waits on it once applied: never replaced
-    // before that. Only a local plugin's own state counts: Household's own of the id (an `--override` added in its place)
-    // is judged by its section and by running, as its replacement, local, starts off whatever that one's default.
-    if (host.list().find((each) => each.id === id)?.source === "local" && (host.isTurnedOn(id) || host.holdsFailureWork(id))) return `plugin ${label} is turned off in household.yaml, but that isn't applied yet: once \`house plugin ls\` shows it off, ${then}`;
+    // before that, or what it holds would be lost with its entry.
+    const view = host.list().find((each) => each.id === id);
+    if (view?.source === "local" && (host.isTurnedOn(id) || host.holdsFailureWork(id))) return `plugin ${label} is turned off in household.yaml, but that isn't applied yet: once \`house plugin ls\` shows it off, ${then}`;
+    // Household's own of the id, an `--override` to be added in its place: failed while still wanted (on by default, no
+    // switch written), or holding what its failure left. One an older Household's local copy keeps from starting (it
+    // never ran, and its section can't be written) is not: that copy is what an override replaces. A built-in off, or
+    // wanted and not failed (its replacement starts off whatever its default), is let in.
+    if (view?.source === "bundled" && !host.legacyBlocked(id) && ((view.state === "failed" && host.isTurnedOn(id)) || host.holdsFailureWork(id))) {
+      if (enabled === false || !host.isTurnedOn(id)) return `Household's own ${label} is turned off in household.yaml, but that isn't applied yet: once \`house plugin ls\` shows it off, ${then}`;
+      return view.state === "failed"
+        ? `Household's own ${label} is failed (\`house plugin ls\` says why) but still turned on: ${off}`
+        : `Household's own ${label} is turned on, though not running now: ${off}`;
+    }
     return undefined;
   }
 
