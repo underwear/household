@@ -915,9 +915,10 @@ export interface PluginHostDeps {
     active?(plugin: string): void;
     /**
      * Its run ends (before anything of it is let go): turned off or removed by the owner (`off`), failed, or Household
-     * stopping. What waits on its kinds follows the lifecycle (p4-design.md §3.7).
+     * stopping. What waits on its kinds follows the lifecycle (p4-design.md §3.7). `recorded`: its kinds as its record
+     * names them, when its code can't be read (a local copy missing): turned off, what waits on them is cancelled too.
      */
-    ended?(plugin: string, how: "off" | "failed" | "stop"): void;
+    ended?(plugin: string, how: "off" | "failed" | "stop", recorded?: readonly string[]): void;
   };
   /**
    * Core's frame around plugins' credential sources (app/source-values.ts, p4-design.md §5.2): `register` as a plugin
@@ -1562,8 +1563,9 @@ export class PluginHost {
     entry.reason = reason;
     entry.described = undefined;
     delete entry.settingsFailed;
-    // What waits on its connector kinds waits (a failure is no decision about it), until the owner's off cancels it.
-    if (entry.manifest?.provides.connectors?.length) entry.connectorsOwed = true;
+    // What waits on its connector kinds waits (a failure is no decision about it), until the owner's off cancels it. Its
+    // kinds by its record when its code can't be read (a local copy missing, P8.0d): that off cancels theirs as well.
+    if ((entry.manifest?.provides.connectors ?? (entry.source === "local" ? entry.record?.connectors : undefined))?.length) entry.connectorsOwed = true;
   }
 
   /** Failed for its settings in household.yaml (`raw`): tried again once they change. */
@@ -5446,7 +5448,7 @@ export class PluginHost {
     if (entry.valuesHeld) { delete entry.valuesHeld; this.failedSourcesOff(entry); }
     if (entry.connectorsOwed) {
       delete entry.connectorsOwed;
-      try { this.deps.connectors?.ended?.(entry.id, "off"); } catch { /* cancelled at the next start instead (no-provider) */ }
+      try { this.deps.connectors?.ended?.(entry.id, "off", entry.manifest ? undefined : entry.record?.connectors); } catch { /* cancelled at the next start instead (no-provider) */ }
     }
   }
 

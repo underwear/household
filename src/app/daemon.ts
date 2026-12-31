@@ -1955,7 +1955,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // What waits on its kinds around its lifecycle (p4-design.md §3.7): adopted once carried over and on, cancelled
       // when the owner turns it off.
       active: (plugin) => pluginConnectors?.activated(plugin),
-      ended: (plugin, how) => pluginConnectors?.ended(plugin, how),
+      ended: (plugin, how, recorded) => pluginConnectors?.ended(plugin, how, recorded),
     },
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
     // Its sources on (synchronously, before any change can reach them): the accounts an ended activation or a crash left

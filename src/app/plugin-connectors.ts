@@ -475,9 +475,12 @@ export class PluginConnectors {
    * A plugin's run ends (p4-design.md §3.7): turned off or removed by the owner, every change waiting on its kinds is
    * cancelled with the off words (one being decided by its decision's own check); failed, what it was preparing is
    * cancelled and what waits, waits (undecidable until it runs again); Household stopping, nothing changes.
+   * `recorded`: its kinds as its record names them, when its code can't be read (a local copy missing): turned off, what
+   * waits on those no plugin's code provides now is cancelled too, so none of it is carried to code added later.
    */
-  ended(plugin: string, how: "off" | "failed" | "stop"): void {
-    for (const found of this.deps.kinds()) {
+  ended(plugin: string, how: "off" | "failed" | "stop", recorded: readonly string[] = []): void {
+    const kinds = this.deps.kinds();
+    for (const found of kinds) {
       if (found.plugin !== plugin) continue;
       const label = this.label(found.kind, found);
       if (how === "off") {
@@ -485,6 +488,12 @@ export class PluginConnectors {
         const count = this.deps.writes.providerGone(found.kind, (record) => PINNED_WORDS.off(keptLabel(record) ?? label));
         if (count) this.deps.log(`connector ${label}: ${count} waiting change(s) cancelled: plugin ${found.pluginLabel} was turned off`);
       } else if (how === "failed") this.deps.writes.providerFailed(found.kind, PINNED_WORDS.failedPreparing(label));
+    }
+    if (how !== "off") return;
+    for (const kind of recorded) {
+      if (kinds.some((each) => each.kind === kind)) continue;
+      const count = this.deps.writes.providerGone(kind, (record) => PINNED_WORDS.off(keptLabel(record) ?? this.labels.get(kind) ?? kind));
+      if (count) this.deps.log(`connector ${kind}: ${count} waiting change(s) cancelled: plugin ${plugin} was turned off`);
     }
   }
 
