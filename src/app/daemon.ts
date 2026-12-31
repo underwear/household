@@ -2124,6 +2124,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       { path: homesRoot(paths), refusal: "that folder holds bots' homes: copy the plugin somewhere only you can write" }, // home-paths: a plugin's source may not overlap bots' homes
       ...protectedFolderList(paths).map((folder) => ({ path: folder.path, refusal: `that folder is ${folder.what}: copy the plugin somewhere else` })),
     ],
+    household: () => lastRead ?? appliedHousehold ?? startRead,
   });
   const pluginRouter = pluginRoutes({
     host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,

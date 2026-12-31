@@ -211,13 +211,28 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
       const added = preview.grants.map((grant) => grant.grant).filter((grant) => !preview.replaces!.grants.includes(grant));
       if (added.length) say(`  new grants: ${added.join(", ")}`);
       if (preview.replaces.newHosts.length) say(`  new hosts: ${preview.replaces.newHosts.join(", ")}`);
+      if (preview.replaces.newEnvNames.length) say(`  new variables it sets in bots: ${preview.replaces.newEnvNames.join(", ")}`);
     }
+    if (preview.inherits) {
+      say("it takes over:");
+      if (preview.inherits.settings.length) say(`  its settings in household.yaml: ${preview.inherits.settings.map(inline).join(", ")}`);
+      if (preview.inherits.data) say(`  what Household keeps for it (${inline(preview.inherits.data)}): it reads it and may change it`);
+      for (const each of preview.inherits.ownerPlatforms) say(`  ${each.owners} owner${each.owners === 1 ? "" : "s"} on ${inline(each.platform)}: who they are is its to say`);
+    }
+    if (preview.restores) say("it puts back the code you approved, which is missing; it is turned on, so it starts once added, as it was");
     for (const warning of preview.warnings) say(`warning: ${warning}`);
     say(`digest: ${preview.digest}`);
-    if (!values.yes && !(await confirm("Add it (it starts off)? [y/N] "))) throw new HouseholdError("not added (add --yes to add without being asked)");
-    const installed = await request<PluginAddView>("POST", "/api/plugins", { nonce: preview.nonce, confirm: preview.digest });
-    if (!("installed" in installed)) throw new HouseholdError("the daemon did not install the plugin");
-    say(`plugin ${installed.installed.id} ${installed.installed.version} added, off: \`house plugin enable ${installed.installed.id}\` turns it on`);
+    if (!values.yes && !(await confirm(preview.restores ? "Add it (it starts at once)? [y/N] " : "Add it (it starts off)? [y/N] "))) throw new HouseholdError("not added (add --yes to add without being asked)");
+    const answer = await request<PluginAddView>("POST", "/api/plugins", { nonce: preview.nonce, confirm: preview.digest });
+    if (!("installed" in answer)) throw new HouseholdError("the daemon did not install the plugin");
+    const { installed, plugin } = answer;
+    if (!installed.restored) {
+      say(`plugin ${installed.id} ${installed.version} added, off: \`house plugin enable ${installed.id}\` turns it on`);
+      return true;
+    }
+    // Its approved code back while it is turned on: what it is now, as `enable` says it.
+    const now = answer.applying ? "still starting (house status shows when it is done)" : plugin?.state === "active" ? "on" : plugin?.state === "failed" ? `failed: ${inline(plugin.reason ?? "see the log")}` : (plugin?.state ?? "unknown");
+    say(`plugin ${installed.id} ${installed.version} added: its approved code is back, and it is turned on; now ${now}`);
     return true;
   }
   if (verb === "disable" && id && rest.length === 0) {

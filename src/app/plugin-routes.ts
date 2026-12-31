@@ -103,7 +103,12 @@ export interface PluginSettingsRefusal {
 }
 
 /** What adding gave: a preview to confirm, or the plugin installed (off). */
-export type PluginAddView = { preview: PluginPreview } | { installed: Pick<PluginRecord, "id" | "version" | "digest"> };
+/**
+ * `house plugin add`'s two answers: the preview, then what was installed. Installed off, or (`restored`) its approved
+ * code put back while it is turned on, and started by a reload: `plugin` is what it is then, `applying` while that
+ * reload goes on.
+ */
+export type PluginAddView = { preview: PluginPreview } | { installed: Pick<PluginRecord, "id" | "version" | "digest"> & { restored?: true }; plugin?: PluginView; applying?: true };
 
 export const ADD_COMMAND = "house plugin add <folder>";
 
@@ -169,9 +174,18 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const body = addBody.safeParse(await request.json().catch(() => undefined));
         if (!body.success) return json({ error: "give the plugin's folder (and override), or the preview's nonce and the digest you confirm" }, 400);
         if ("folder" in body.data) return json({ preview: await deps.installs.preview(body.data.folder, body.data.override ?? false) } satisfies PluginAddView);
-        const record = deps.installs.confirm(body.data.nonce, body.data.confirm);
-        deps.log(`plugin ${record.id} ${record.version} added (${record.digest}), off`);
-        return json({ installed: { id: record.id, version: record.version, digest: record.digest } } satisfies PluginAddView);
+        const { record, restored } = deps.installs.confirm(body.data.nonce, body.data.confirm);
+        const installed = { id: record.id, version: record.version, digest: record.digest };
+        if (!restored) {
+          deps.log(`plugin ${record.id} ${record.version} added (${record.digest}), off`);
+          return json({ installed } satisfies PluginAddView);
+        }
+        // Its approved code put back while it is turned on: started now, by a reload, as household.yaml says, never left
+        // to start at some later reload. Said as it then is.
+        const state = await applied();
+        const now = viewOf(record.id);
+        deps.log(`plugin ${record.id} ${record.version} added (${record.digest}): its approved code back, turned on: ${state.applying ? "still starting" : now?.state === "active" ? "on" : now?.state ?? "unknown"}`);
+        return json({ installed: { ...installed, restored: true }, ...(now ? { plugin: now } : {}), ...state } satisfies PluginAddView);
       }
       const id = known(rawId);
       if (request.method === "DELETE") {

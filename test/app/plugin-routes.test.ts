@@ -1,8 +1,8 @@
 import { editVia } from "../edit-via";
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { PluginHost, PortBook, RESTART_WORDS } from "../../src/app/plugin-host";
+import { PluginHost, PortBook, RESTART_WORDS, pluginsDir } from "../../src/app/plugin-host";
 import { PluginInstalls } from "../../src/app/plugin-installs";
 import { pluginRoutes, type PluginsView, type PluginToggleView } from "../../src/app/plugin-routes";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -34,12 +34,13 @@ function source(): string {
   return root;
 }
 
-function setup() {
-  const stateDir = tempDir();
-  const configFile = join(tempDir(), "household.yaml");
-  writeFileSync(configFile, "# my household\nplugins:\n  other: {x: 1} # someone else's\n");
+/** The routes over a fresh Household, or (`given`) over one's state and config again, as a restart does. */
+function setup(given?: { stateDir: string; configFile: string; store: SqliteStore }) {
+  const stateDir = given?.stateDir ?? tempDir();
+  const configFile = given?.configFile ?? join(tempDir(), "household.yaml");
+  if (!given) writeFileSync(configFile, "# my household\nplugins:\n  other: {x: 1} # someone else's\n");
   const config = new ConfigStore(configFile, knownChannelKinds, []);
-  const store = new SqliteStore(":memory:");
+  const store = given?.store ?? new SqliteStore(":memory:");
   const marker = new StartMarker(markerPath(stateDir));
   const host = new PluginHost({
     stateDir, version: "0.21.3", bundled: [], records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (text) => text,
@@ -53,7 +54,7 @@ function setup() {
     const response = (await routes(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }), surface))!;
     return { status: response.status, body: await response.json() as T };
   };
-  return { stateDir, configFile, config, host, call, marker, log };
+  return { stateDir, configFile, config, host, call, marker, log, store };
 }
 
 test("adding is the CLI's only; enable, settings and disable go through household.yaml and the reload", async () => {
@@ -78,6 +79,27 @@ test("adding is the CLI's only; enable, settings and disable go through househol
   expect((await call("DELETE", "/api/plugins/notes", undefined, "admin")).status).toBe(403);
   expect((await call("DELETE", "/api/plugins/notes")).body).toEqual({ removed: "notes" });
   expect((await call("POST", "/api/plugins/notes/enable")).status).toBe(404);
+});
+
+test("adding says what it did: off, or its approved code back while it is turned on, started by a reload and said as it is; the log the same", async () => {
+  const first = setup();
+  const folder = source();
+  const shown = await first.call<{ preview: { nonce: string; digest: string } }>("POST", "/api/plugins", { folder });
+  await first.call("POST", "/api/plugins", { nonce: shown.body.preview.nonce, confirm: shown.body.preview.digest });
+  expect(first.log).toEqual([`plugin notes 1.0.0 added (${shown.body.preview.digest}), off`]);
+  expect((await first.call<PluginToggleView>("POST", "/api/plugins/notes/enable")).body).toMatchObject({ plugin: { state: "active" } });
+  await first.host.reconcile({});
+  // Started again without its copy (a restore brings no plugin code): failed, code missing, still turned on.
+  rmSync(join(pluginsDir(first.stateDir), "notes"), { recursive: true });
+  const again = setup({ stateDir: first.stateDir, configFile: first.configFile, store: first.store });
+  await again.host.prepare((await again.config.load()).plugins);
+  expect(again.host.list()[0]).toMatchObject({ state: "failed", enabled: true });
+  const back = await again.call<{ preview: { nonce: string; digest: string; restores?: true } }>("POST", "/api/plugins", { folder });
+  expect(back.body.preview.restores).toBe(true);
+  const added = await again.call("POST", "/api/plugins", { nonce: back.body.preview.nonce, confirm: back.body.preview.digest });
+  expect(added.body).toMatchObject({ installed: { id: "notes", version: "1.0.0", digest: shown.body.preview.digest, restored: true }, plugin: { state: "active", enabled: true } });
+  expect(again.log).toEqual([`plugin notes 1.0.0 added (${shown.body.preview.digest}): its approved code back, turned on: on`]);
+  expect(again.host.isOn("notes")).toBe(true);
 });
 
 test("enable on a plugin the breaker keeps off clears its mark and tries it again, and says so", async () => {

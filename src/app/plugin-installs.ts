@@ -7,6 +7,7 @@ import { grantNamesOf, parseManifestText, type PluginManifest } from "../core/pl
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder, sourceOverlap, stagePluginCopy, sweepStaging, type GuardedFolder } from "../infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
 import { pluginSkillsProblem } from "../infra/skill-copy";
+import type { Household } from "../core/household";
 import { pluginsDir, stagingDir, type PluginHost } from "./plugin-host";
 
 /*
@@ -14,6 +15,16 @@ import { pluginsDir, stagingDir, type PluginHost } from "./plugin-host";
  * (no link followed), and everything shown of it (its manifest, grants and digest, the scan's verdict) comes from that
  * copy. Confirming by that digest moves the same copy into `<stateDir>/plugins/<id>/`: what the owner saw is what is
  * installed, whatever happens to the source meanwhile. A plugin starts off; the owner turns it on.
+ *
+ * Replacing a local plugin (P8.0d): refused while it is turned on in household.yaml, running or failed, as `remove` is,
+ * so "added, off" is true and no new code starts at a later reload. The one exception puts back the code the owner
+ * approved: the copy's digest is the record's, its `--override` the record's, and the plugin is failed because its copy
+ * is missing (a restore brings no plugin code, or its folder was deleted), neither running nor turning off. It stays
+ * turned on, and the add's route starts it at once (`restores`). Both are checked again at the confirmation, against
+ * the record the preview was made with. Its waiting cards (a connector's changes waiting for the owner) are never acted on by an
+ * add: put back this way, they wait, undecidable, until its code runs, and are then decided by the owner as before
+ * (pinned to that same build); turned off, they are cancelled (the owner's off), and an add and a turning on later
+ * bring none of them back. An archive restore cancels every waiting card at the next start in any case.
  */
 
 /** What `preview` shows the owner before they confirm. */
@@ -29,7 +40,25 @@ export interface PluginPreview {
    * The local plugin of its id it replaces (off), to compare: its grants and the outbound hosts the owner approved
    * (none known for one added before they were recorded: every host is then new).
    */
-  replaces?: { version: string; digest: string; grants: string[]; outbound: string[]; /** Its hosts the replaced one was not approved for. */ newHosts: string[] };
+  replaces?: {
+    version: string; digest: string; grants: string[]; outbound: string[]; /** Its hosts the replaced one was not approved for. */ newHosts: string[];
+    /** The variables its harnesses set in bots that the replaced one's did not (every one when that one's code can't be read). */
+    newEnvNames: string[];
+  };
+  /**
+   * Set when confirming puts back the code the owner approved, in place of a copy that is missing, while the plugin is
+   * turned on: it then starts at once, as it was turned on. Otherwise it is installed off.
+   */
+  restores?: true;
+  /** What of a plugin of its id it takes over, and whom it decides about: shown when there is any. */
+  inherits?: {
+    /** The names of its settings in household.yaml (`plugins.<id>.settings`): it reads them. */
+    settings: string[];
+    /** What Household keeps for a plugin of its id (its data), which it reads and may change; absent when none. */
+    data?: string;
+    /** Its platforms the workspaces have owners on, with how many: who they are is its code's to say. */
+    ownerPlatforms: { platform: string; owners: number }[];
+  };
 }
 
 export const OVERRIDE_WARNING = "it shares the built-in's data. If it migrates that data, removing it leaves data newer than the built-in, which then stays off until Household is updated.";
@@ -40,13 +69,30 @@ export interface PluginInstallsDeps {
   records: PluginRecords;
   /** The folders a plugin's source may neither be inside nor hold: bots' writable volumes, their homes, Household's own. */
   guarded(): Promise<GuardedFolder[]>;
+  /** The configuration as last read, for what a plugin added takes over (its settings, owners on its platforms). */
+  household?(): Household | undefined;
   now?: () => number;
+}
+
+/** What a confirmed add did: installed off, or its approved code put back while it is turned on (`restored`). */
+export interface PluginAdded {
+  record: PluginRecord;
+  restored: boolean;
+}
+
+/** What a preview was made against: checked again at the confirmation. */
+interface Staged {
+  override: boolean;
+  at: number;
+  restores: boolean;
+  /** The record of its id the preview saw (its digest and when it was added), or none. */
+  seen?: { digest: string; addedAt: number };
 }
 
 export class PluginInstalls {
   private readonly now: () => number;
-  /** What each staging copy was previewed as (its override), by nonce: only those are confirmed. */
-  private readonly staged = new Map<string, { override: boolean; at: number }>();
+  /** What each staging copy was previewed as (its override, what confirming does), by nonce: only those are confirmed. */
+  private readonly staged = new Map<string, Staged>();
 
   constructor(private readonly deps: PluginInstallsDeps) {
     this.now = deps.now ?? Date.now;
@@ -75,6 +121,45 @@ export class PluginInstalls {
   }
 
   /**
+   * Whether installing a copy of `id` with `digest` puts back its approved code while it is turned on (true), or installs
+   * it off (false); refused while it is turned on otherwise (running or failed), as `remove` is.
+   */
+  private restores(id: string, digest: string, override: boolean): boolean {
+    const { host } = this.deps;
+    if (!host.isWanted(id)) return false;
+    const record = this.deps.records.get(id);
+    const view = host.list().find((each) => each.id === id);
+    const failed = view?.state === "failed";
+    const missing = !existsSync(join(pluginsDir(this.deps.stateDir), id));
+    // The same installation (its record, not removed), the same approved bytes, the same --override, its copy gone: not
+    // running and not turning off (`check` refused those already).
+    if (record && view?.source === "local" && failed && missing && record.digest === digest && record.override === override) return true;
+    throw new HouseholdError(`${this.turnedOn(id, "add it again")}${record && failed && missing ? ` (while it is turned on, only the code you approved, digest ${record.digest}${record.override ? ", with --override" : ""}, can be put back)` : ""}`);
+  }
+
+  /** Why `id` can't be changed now: it is turned on (running, or failed and tried again at each start), said as it is. */
+  private turnedOn(id: string, then: string): string {
+    const { host } = this.deps;
+    const failed = host.list().find((each) => each.id === id)?.state === "failed";
+    return failed
+      ? `plugin ${host.label(id)} is failed (\`house plugin ls\` says why) but still turned on: turn it off first (\`house plugin disable ${id}\`), then ${then}`
+      : `plugin ${host.label(id)} is on: turn it off first (\`house plugin disable ${id}\`), then ${then}`;
+  }
+
+  /** What a plugin of `manifest`'s id leaves it, and whom it decides about (`PluginPreview.inherits`); none when nothing. */
+  private inherits(manifest: PluginManifest, replacing: boolean): PluginPreview["inherits"] {
+    const household = this.deps.household?.();
+    const raw = household?.plugins && Object.hasOwn(household.plugins, manifest.id) ? household.plugins[manifest.id] : undefined;
+    const section = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>).settings : undefined;
+    const settings = section && typeof section === "object" && !Array.isArray(section) ? Object.keys(section).slice(0, 50).map((name) => name.slice(0, 40)) : [];
+    const removed = this.deps.records.removedRecords?.().some((each) => each.id === manifest.id) ?? false;
+    const keeps = manifest.data?.keeps ?? (manifest.data?.tables?.length || manifest.grants.includes("storage") || manifest.provides.botData === true ? "its data" : undefined);
+    const data = keeps && (replacing || removed || this.deps.host.isBundled(manifest.id)) ? keeps : undefined;
+    const ownerPlatforms = (manifest.provides.platforms ?? []).map((platform) => ({ platform, owners: (household?.houses ?? []).reduce((sum, house) => sum + house.people.owners.filter((owner) => owner.platform === platform).length, 0) })).filter((each) => each.owners > 0);
+    return settings.length || data || ownerPlatforms.length ? { settings, ...(data ? { data } : {}), ownerPlatforms } : undefined;
+  }
+
+  /**
    * Copies `folder` into staging and shows what it is: refused when it overlaps a folder a bot can write or Household's
    * own, when the copy does not pass the scan or its manifest is not valid, or when a plugin of its id is on.
    */
@@ -97,16 +182,22 @@ export class PluginInstalls {
         ...(override ? [OVERRIDE_WARNING] : []),
         ...(manifest.unstable ? [`it brings a messenger made for Household ${manifest.engines?.household ?? "of this version"} only: its channels may offer bots tools, a part of the contract not frozen yet`] : []),
       ];
+      const restores = this.restores(manifest.id, digest, override);
       const old = this.deps.records.get(manifest.id);
       const outbound = (manifest.outbound ?? []).map(formatOutboundEntry);
-      this.staged.set(nonce, { override, at: this.now() });
+      const envNames = (each: PluginManifest | undefined) => [...new Set((each?.provides.harnesses ?? []).flatMap((harness) => harness.envNames))];
+      const oldManifest = old ? this.deps.host.manifestOf(manifest.id) : undefined;
+      const inherits = this.inherits(manifest, old !== undefined);
+      this.staged.set(nonce, { override, at: this.now(), restores, ...(old ? { seen: { digest: old.digest, addedAt: old.addedAt } } : {}) });
       return {
         nonce, digest,
         manifest: { id: manifest.id, label: manifest.label, version: manifest.version, description: manifest.description, engines: manifest.engines?.household ?? "" },
         grants: manifest.grants.map((grant) => ({ grant, words: grantWords(grant, grantNamesOf(manifest)) })),
         outbound,
         warnings,
-        ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants, outbound: old.outbound ?? [], newHosts: outbound.filter((host) => !(old.outbound ?? []).includes(host)) } } : {}),
+        ...(old ? { replaces: { version: old.version, digest: old.digest, grants: old.grants, outbound: old.outbound ?? [], newHosts: outbound.filter((host) => !(old.outbound ?? []).includes(host)), newEnvNames: envNames(manifest).filter((name) => !envNames(oldManifest).includes(name)) } } : {}),
+        ...(restores ? { restores: true as const } : {}),
+        ...(inherits ? { inherits } : {}),
       };
     } catch (error) {
       rmSync(dir, { recursive: true, force: true });
@@ -116,9 +207,10 @@ export class PluginInstalls {
 
   /**
    * Installs the staged copy `nonce` the owner confirmed by its `digest`: digested and checked again, then moved into
-   * place (a local plugin of its id that is off replaced), recorded, off. Resolves to its record.
+   * place (a local plugin of its id that is off replaced, or one turned on whose approved copy is missing), recorded.
+   * Refused when what the preview was made against changed meanwhile: the record of its id, or what confirming does.
    */
-  confirm(nonce: string, digest: string): PluginRecord {
+  confirm(nonce: string, digest: string): PluginAdded {
     const staged = /^[0-9a-f]{32}$/.test(nonce) ? this.staged.get(nonce) : undefined;
     const dir = join(stagingDir(this.deps.stateDir), nonce);
     if (!staged || !existsSync(dir) || this.now() - staged.at > 10 * 60_000) {
@@ -129,6 +221,11 @@ export class PluginInstalls {
     try {
       if (digestPluginFolder(dir) !== digest) throw new HouseholdError("the copy is not the one you were shown: run `house plugin add` again");
       const manifest = this.check(dir, staged.override);
+      const restored = this.restores(manifest.id, digest, staged.override);
+      const now = this.deps.records.get(manifest.id);
+      if (now?.digest !== staged.seen?.digest || now?.addedAt !== staged.seen?.addedAt || restored !== staged.restores) {
+        throw new HouseholdError(`plugin ${this.deps.host.label(manifest.id)} changed since you were shown it (added, removed, or turned on or off): run \`house plugin add\` again`);
+      }
       const target = join(pluginsDir(this.deps.stateDir), manifest.id);
       if (existsSync(target)) {
         const aside = join(stagingDir(this.deps.stateDir), `${nonce}-replaced`);
@@ -141,7 +238,7 @@ export class PluginInstalls {
       // Its kinds are its alone from now on: no other row (a removed plugin's) names them any more (D15).
       if (record.connectors?.length) this.deps.records.claimConnectors?.(record.id, record.connectors);
       this.deps.host.installedLocal(record);
-      return record;
+      return { record, restored };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -156,12 +253,7 @@ export class PluginInstalls {
     if (finishing) throw new HouseholdError(finishing);
     // On in household.yaml (running, or failed and tried again at each start): turned off first, so nothing asks for
     // code that is gone. Said as it is: a failed one is not "on".
-    if (this.deps.host.isOn(id) || this.deps.host.isWanted(id)) {
-      const failed = this.deps.host.list().find((each) => each.id === id)?.state === "failed";
-      throw new HouseholdError(failed
-        ? `plugin ${this.deps.host.label(id)} is failed (\`house plugin ls\` says why) but still turned on: turn it off first (\`house plugin disable ${id}\`), then remove it`
-        : `plugin ${this.deps.host.label(id)} is on: turn it off first (\`house plugin disable ${id}\`), then remove it`);
-    }
+    if (this.deps.host.isOn(id) || this.deps.host.isWanted(id)) throw new HouseholdError(this.turnedOn(id, "remove it"));
     rmSync(join(pluginsDir(this.deps.stateDir), id), { recursive: true, force: true });
     this.deps.records.markRemoved(id, this.now());
     this.deps.host.removedLocal(id);
