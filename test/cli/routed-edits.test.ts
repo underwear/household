@@ -97,6 +97,15 @@ test("secrets: added hidden from bots and allowed for scouts in one request; one
   const token = (await config.load()).houses[0]!.secrets!.find((each) => each.name === "token")!;
   expect(token.onlyForCapabilities).toEqual([]);
   expect(daemon.scoutAccess.allowed("work", token)).toBe(true);
+  // QA m9: house ls lists both switches beside each secret (whether scouts may use it, as the running Household says).
+  const listed = await house(paths, ["ls"]);
+  expect(listed.out).toMatch(/secret work\/token  TOKEN  api\.example\.com  .*  hidden from bots, scouts may use it/);
+  expect(listed.out).toMatch(/secret work\/heroku  HEROKU_API_KEY  api\.heroku\.com  .*  hidden from bots, scouts may not use it/);
+  // QA m7: a header change turns "Scouts may use" off: said, with how to allow it again; a rotation says nothing of it.
+  const rotated = await house(paths, ["secret", "set", "work", "token", "--value", "synthetic-token-2"]);
+  expect([rotated.code, rotated.out]).toEqual([0, "secret 'work/token' changed\n"]);
+  const header = await house(paths, ["secret", "set", "work", "token", "--header", "x-other"]);
+  expect([header.code, header.out, header.err]).toEqual([0, "secret 'work/token' changed\nscouts may no longer use it: its hosts, header or variable changed, which turns \"Scouts may use\" off; allow it again with house secret scouts work token on\n", ""]);
   // Without --yes: refused, saying what going back would do; with it, done.
   for (const args of [["secret", "bots", "work", "heroku", "show"], ["secret", "rm", "work", "heroku"]]) {
     const refused = await house(paths, args);
@@ -123,12 +132,13 @@ test("with Household stopped, an edit here keeps “Scouts may use” in line: a
   const access = new ScoutSecretAccess(state);
   for (const [house, name] of [["work", "token"], ["work", "other"], ["lab", "token"]] as const) access.set(house, await secretOf(house, name), true);
   state.close();
-  const ok = async (args: string[]) => { const ran = await house(paths, args); expect([args.join(" "), ran.code, ran.err]).toEqual([args.join(" "), 0, ""]); };
-  await ok(["secret", "set", "work", "token", "--header", "x-other"]);
+  const ok = async (args: string[]) => { const ran = await house(paths, args); expect([args.join(" "), ran.code, ran.err]).toEqual([args.join(" "), 0, ""]); return ran.out; };
+  // QA m7: with Household stopped its record isn't read here: a change that turns the switch off is said as such.
+  expect(await ok(["secret", "set", "work", "token", "--header", "x-other"])).toBe("secret 'work/token' changed\nif scouts could use it, they no longer may: a change of its hosts, header or variable turns \"Scouts may use\" off; allow it again with house secret scouts work token on\ndaemon not running; changes apply on next `house start`\n");
   await ok(["secret", "set", "work", "token", "--header", "authorization"]);
   // A workspace taken out of the config by hand: the next edit here takes its record.
   writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace(/\n  lab:\n[\s\S]*$/, "\n"));
-  await ok(["secret", "set", "work", "other", "--value", "rotated-other"]);
+  expect(await ok(["secret", "set", "work", "other", "--value", "rotated-other"])).toBe("secret 'work/other' changed\ndaemon not running; changes apply on next `house start`\n");
   const after = new SqliteStore(paths.database);
   try {
     const now = new ScoutSecretAccess(after);

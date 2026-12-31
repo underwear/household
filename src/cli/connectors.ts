@@ -1,4 +1,5 @@
 import { connectorAccessWords, type ConnectorWritePolicy } from "../core/connector-write-policy";
+import { momentWords } from "../core/when";
 import type { ConnectorSummary } from "../core/connectors";
 import { HouseholdError } from "../core/errors";
 import type { Paths } from "../infra/paths";
@@ -87,7 +88,7 @@ async function connectByFlow(paths: Paths, house: string, found: ConnectorSummar
   try {
     let answer = await begun;
     if (flow.kind === "oauth") say(`open this link in the browser where Household's admin is signed in (house dashboard signs one in), and sign in to ${found.label} there:\n${answer.link ?? answer.url ?? ""}`);
-    if (flow.kind === "device") say(`open ${answer.verificationUri ?? ""} and enter the code ${answer.userCode ?? ""} (until ${new Date(answer.expiresAt).toLocaleTimeString()})`);
+    if (flow.kind === "device") say(`open ${answer.verificationUri ?? ""} and enter the code ${answer.userCode ?? ""} (until ${momentWords(answer.expiresAt)})`);
     if (flow.kind === "paste") {
       say(`open this page and sign in to ${found.label}; then copy the whole address your browser ends on:\n${answer.url ?? ""}`);
       const pasted = await ask("address: ");

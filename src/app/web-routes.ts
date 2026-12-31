@@ -1388,7 +1388,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Write-only: a value kept (none given) goes only where it went; the config's update refuses a host added without it.
       // `confirm`: its owner read that an old scout is tied to it (`OldScoutsConfirm`), and changes its variable anyway.
       const { confirm, ...fields } = await bodyOf(request, secretChangeBody);
-      return secretsWritten(await config.updateSecret(houseName!, name!, fields, { variableProblem, confirmed: confirm === "old-scouts" }), houseName!, `${houseName}/${name} changed`);
+      // "Scouts may use" is bound to the secret as it was allowed: a change of its hosts, header or variable turns it off,
+      // said in the answer (`scoutsOff`) so the admin and `house` say so.
+      const allowedNow = (household: Household) => {
+        const secret = findHouse(household, houseName!)?.secrets?.find((each) => each.name === name);
+        try { return !!secret && !!deps.scoutAccess?.allowed(houseName!, secret); } catch { return false; }
+      };
+      const before = allowedNow(await config.load());
+      const saved = await config.updateSecret(houseName!, name!, fields, { variableProblem, confirmed: confirm === "old-scouts" });
+      return secretsWritten(saved, houseName!, `${houseName}/${name} changed`, 200, before && !allowedNow(saved) ? { scoutsOff: true } : {});
     }],
     // `?confirm=old-scouts`: its owner read that an old scout used it (`OldScoutsConfirm`), and deletes it anyway.
     ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!, undefined, { confirmed: new URL(request.url).searchParams.get("confirm") === "old-scouts" }), houseName!, `${houseName}/${name} removed`)],

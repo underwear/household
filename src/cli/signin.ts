@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { dayWords } from "../core/when";
 import { z } from "zod";
 import type { KeyView, KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
 import { removeKeyStopped } from "../app/key-deletions";
@@ -211,7 +212,7 @@ function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: z.inf
   const signin = keys.find((each) => each.name === key)?.signin;
   const who = [signin?.email, signin?.orgName, signin?.subscriptionType].filter(Boolean).join(" · ");
   io.say(`✓ key '${key}' signed in to ${view.service}${who ? `: ${inline(who)}` : ""}`);
-  if (signin?.endsAt) io.say(`  Household renews it by itself; sign in again by ${new Date(signin.endsAt).toLocaleDateString()} (house key signin ${view.id} ${key}).`);
+  if (signin?.endsAt) io.say(`  Household renews it by itself; sign in again by ${dayWords(signin.endsAt)} (house key signin ${view.id} ${key}).`);
 }
 
 const PHASES: Record<NonNullable<SourceSigninStateView["progress"]>["phase"], string> = {

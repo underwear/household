@@ -1,4 +1,5 @@
 import { HouseholdError } from "../core/errors";
+import { momentWords } from "../core/when";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import type { PetLogView } from "../app/pet-logs";
@@ -43,7 +44,7 @@ export const SCOUT_USAGE = `  house scout ls <workspace>         its scouts' har
                                  a log inside its VM while it runs
   house scout screen <workspace> <run>  its harness's terminal screen now (harnesses with one)
   house scout send <workspace> <run> <text>  a message to it, as if you wrote in its thread
-  house scout cancel <workspace> <run>  stop it; its VM is deleted
+  house scout cancel <workspace> <run>  stop it; its VM, if it has one, is removed
   house scout legacy [--dismiss]     the old scouts (inactive since v0.29) of every workspace, names and counts only;
                                  --dismiss: the one-time notice about them goes (the list stays)
   (the harness's own log: house logs --bot <run>)`;
@@ -118,7 +119,8 @@ const firstLine = (text: string, max = 80) => {
 };
 /** Who started a run: you, or the bot that called it. */
 const caller = (run: RunView) => (run.byOwner ? "by you" : `for ${run.parent}`);
-const time = (iso: string | undefined) => (iso ? iso.slice(0, 16).replace("T", " ") : "-");
+/** A run's moment: its date, time and zone (`momentWords`); "-" for none. */
+const time = (iso: string | undefined) => (iso && !Number.isNaN(Date.parse(iso)) ? momentWords(Date.parse(iso)) : "-");
 
 /** The agent flags as the workspace's scout harness: undefined when none given, null for `--harness ""`. */
 function agentOf(values: ScoutValues, current: ScoutAgent | undefined): ScoutAgent | null | undefined {
@@ -319,7 +321,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     if (!values.json) {
       say(`scout started: run ${started.id}`);
       for (const secret of started.secrets ?? []) say(`  secret ${secretHostsWords(secret)}`);
-      say(`  its state: house scout status ${h} ${started.id}    its thread is in the chat`);
+      say(`  its state: house scout status ${h} ${started.id}    its thread opens in the chat once it is ready`);
     }
     if (!values.wait) return out(values, started, () => {});
     const ended = await waitFor(paths, run(started.id), values.json ? undefined : say);
@@ -396,7 +398,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
   }
   if (verb === "cancel" && rest.length === 0) {
     await api(paths, "DELETE", run(name));
-    return out(values, { ok: true }, () => say(`run ${name} stopped; its VM is deleted`));
+    return out(values, { ok: true }, () => say(`run ${name} stopped; its VM, if it had one, is removed`));
   }
   throw noSuchForm("scout", args, SCOUT_USAGE);
 }
@@ -407,7 +409,7 @@ async function waitFor(paths: Paths, path: string, say: ((text: string) => void)
   for (;;) {
     const r = await api<RunDetail>(paths, "GET", path);
     const now = `${shownStatus(r)}${r.outcome ? ` (says it is done: ${r.outcome})` : ""}${r.startFailure ? `: ${r.startFailure}` : ""}`;
-    if (now !== last) say?.(`${new Date().toISOString().slice(11, 19)}  ${now}`);
+    if (now !== last) say?.(`${momentWords(Date.now())}  ${now}`);
     last = now;
     if (ENDED.includes(r.status) || r.outcome) return r;
     await sleep(3000);

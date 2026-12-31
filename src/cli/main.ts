@@ -65,7 +65,7 @@ import { addSecretFrom, runSecretSources, SOURCE_USAGE } from "./sources";
 import { APPROVALS_USAGE, runApprovals } from "./approvals";
 import { addPluginChannel, PLUGIN_USAGE, runPlugins } from "./plugins";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
-import { formatHosts, isSourceManaged, SECRET_HOSTS_MAX } from "../core/secrets";
+import { formatHosts, hiddenFromBots, isSourceManaged, SECRET_HOSTS_MAX, type Secret } from "../core/secrets";
 import { sourceMarker } from "../core/secret-sources";
 import { credentialWords } from "../core/credentials";
 import { describeCredential, keyCredentialKind } from "../app/credentials";
@@ -465,7 +465,13 @@ async function list(paths: Paths, registry: ChannelRegistry, agents: HarnessMap)
   }
   // A source's secret: which source and account give its value (its marker is no credential to describe).
   const valueWords = (value: string) => { const marker = sourceMarker(value); return marker ? `from ${marker.source} account ${marker.account}` : isSourceManaged(value) ? "from a credential source (unreadable)" : credentialWords(describeCredential(value, "opaque")); };
-  for (const house of household.houses) for (const secret of house.secrets ?? []) say(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${valueWords(secret.value)}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
+  // Its two switches (as the admin's Secrets shows them): hidden from bots (household.yaml), and whether scouts may use
+  // it (the running Household's record; not said while it is stopped).
+  const switches = (house: string, secret: Secret) => {
+    const scouts = dates.get(`scouts:${house}/${secret.name}`);
+    return [hiddenFromBots(secret) ? "hidden from bots" : "bots get it", ...(scouts === "on" ? ["scouts may use it"] : scouts === "off" ? ["scouts may not use it"] : [])].join(", ");
+  };
+  for (const house of household.houses) for (const secret of house.secrets ?? []) say(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${valueWords(secret.value)}  ${switches(house.name, secret)}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
   if (houses.length === 0) say("no workspaces");
   for (const house of houses) {
     const allow = house.network.allow.map((entry) => `${formatEndpoint(entry)}${entry.reach ? " (granted in chat)" : ""}`).join(", ");
@@ -729,14 +735,20 @@ async function main(argv: string[]): Promise<void> {
     const savedHosts = new Set(formatHosts(savedSecret?.hosts ?? []).map((host) => host.toLowerCase()));
     const adds = (change.hosts ?? []).some((host) => !savedHosts.has(host.trim().toLowerCase()));
     const consent = values["keep-value"] === true && adds && !(savedSecret && isSourceManaged(savedSecret.value));
+    // Whether "Scouts may use" went off with it (its hosts, header or variable changed): the running Household says so.
+    let scoutsOff = false;
     const { via } = await edit({
       daemon: consent
         ? "--keep-value for a host the secret did not go to is taken only with Household stopped (its admin asks for the value again when a secret goes to another host): give the value again with --value, or stop Household and run this again"
-        : async (send) => { await send({ method: "PATCH", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}`, body: { ...Object.fromEntries(Object.entries(change).filter(([, given]) => given !== undefined)), ...(values.yes ? { confirm: "old-scouts" } : {}) }, expects: "secrets" }); },
+        : async (send) => { const answer = await send({ method: "PATCH", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}`, body: { ...Object.fromEntries(Object.entries(change).filter(([, given]) => given !== undefined)), ...(values.yes ? { confirm: "old-scouts" } : {}) }, expects: "secrets" }); scoutsOff = answer.scoutsOff === true; },
       // --yes: its variable changed even though an old scout is tied to it (said when refused).
       here: async (store) => { await store.updateSecret(args[1]!, args[2]!, change, { ...(values["keep-value"] ? { keptFor: "command line" as const } : {}), variableProblem: (env) => harnessVariableWords(factsIn(store).harnesses.agents, env), confirmed: values.yes === true }); },
     });
     say(`secret '${args[1]}/${args[2]}' changed`);
+    const scoutsAgain = `house secret scouts ${args[1]} ${args[2]} on`;
+    if (scoutsOff) say(`scouts may no longer use it: its hosts, header or variable changed, which turns "Scouts may use" off; allow it again with ${scoutsAgain}`);
+    // Household stopped: its record can't be read here, so a change that would turn it off is said as such.
+    else if (via === "here" && (change.hosts !== undefined || change.env !== undefined || change.header !== undefined)) say(`if scouts could use it, they no longer may: a change of its hosts, header or variable turns "Scouts may use" off; allow it again with ${scoutsAgain}`);
     return via === "here" ? notifyDaemon(paths) : undefined;
   }
   // The two switches, each on its own (amendment 5): hidden from bots (household.yaml, also without a daemon), and
