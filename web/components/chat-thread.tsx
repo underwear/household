@@ -8,6 +8,7 @@ import type { ChatAgent } from "./chat-list";
 import { ChatMessage, LocalMessage } from "./chat-message";
 import { ChatSession, isSecretCommand, isSecretDraft, type ChatSessionState, type LocalBubble } from "./chat-session";
 import { Link } from "./link";
+import { ChatScroll, domScrollBox } from "./chat-scroll";
 import { secretCommandShape } from "../../src/core/secret-command";
 
 /**
@@ -254,28 +255,19 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
   const { session, state } = useChatSession(house, agent.name, notify);
   const after = <T,>(done: Promise<T> | undefined) => { void done?.finally(() => onChanged?.()); return done; };
   const log = useRef<HTMLDivElement>(null);
-  const atBottom = useRef(true);
   const count = state?.entries.length ?? 0;
   const newest = state?.entries.at(-1)?.id;
+  const oldest = state?.entries[0]?.id;
   const local = state?.local.length ?? 0;
-  // Keep to the newest while the owner is there; an earlier page loaded above keeps what is on screen in place.
-  const height = useRef(0);
-  // Where Household last put the log (its bottom then): a scroll that leaves it there is its own, never the owner's
-  // leaving the newest, even when the content grew under it meanwhile.
-  const pinned = useRef<number>(undefined);
-  const toBottom = (box: HTMLDivElement) => { box.scrollTop = box.scrollHeight; pinned.current = box.scrollTop; };
-  useLayoutEffect(() => {
-    const box = log.current;
-    if (!box) return;
-    if (atBottom.current) toBottom(box);
-    else if (box.scrollHeight > height.current && box.scrollTop < 40) box.scrollTop += box.scrollHeight - height.current;
-    height.current = box.scrollHeight;
-  }, [count, newest, local, state?.live?.typing, state?.live?.status?.ref]);
-  // Messages grow after they are first laid out (their markdown renders later): the newest stays in view meanwhile.
+  // Its scrolling (`ChatScroll`): at the newest message while the owner is there; never moved once they read back.
+  const scroll = useRef<ChatScroll>(undefined);
+  const scrolling = () => (scroll.current ??= log.current ? new ChatScroll(domScrollBox(log.current)) : undefined);
+  useLayoutEffect(() => { scrolling()?.changed(); }, [count, newest, oldest, local, state?.live?.typing, state?.live?.status?.ref]);
+  // Messages grow after they are first laid out (their markdown renders later): told as any change of the content.
   useEffect(() => {
     const box = log.current, observers = PAGE_OBSERVERS();
     if (!box || !observers) return;
-    return followContent(box, () => { if (atBottom.current) toBottom(box); height.current = box.scrollHeight; }, observers);
+    return followContent(box, () => scrolling()?.changed(), observers);
   }, []);
   const notice = botNotice(pet);
   const working = state?.live?.status?.view.state === "working" ? state.live.status : undefined;
@@ -302,7 +294,7 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
         </div>
       )}
       <div ref={log} className="chat-log" role="log" aria-live="polite" aria-label={`Messages with ${agent.title}`}
-        onScroll={(event) => { const box = event.currentTarget; atBottom.current = box.scrollTop === pinned.current || box.scrollHeight - box.scrollTop - box.clientHeight < 40; }}>
+        onScroll={() => scrolling()?.scrolled()}>
         {state?.more && (
           <button type="button" className="btn small chat-earlier" disabled={state.loadingEarlier} onClick={() => void session?.loadEarlier()}>
             {state.loadingEarlier ? "Loading…" : "Load earlier"}
