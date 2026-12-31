@@ -49,7 +49,7 @@ import { accountOf, machineLoginService } from "../app/login-service";
 import { installedHouse } from "../infra/release";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
-import { backgroundLaunch, daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
+import { daemonLog, launchOf, takeBackgroundMark, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
@@ -329,7 +329,8 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
     daemonUp: async () => (await callControl(paths.socket, "/status")) !== undefined,
     ensureDaemon: ensure,
     notifyDaemon: () => notifyDaemon(paths),
-    startDaemon: () => runDaemon(paths),
+    // The end of `house onboard --cli` in its terminal (it runs only in one): Ctrl-C stops it.
+    startDaemon: () => runDaemon(paths, undefined, { launch: "terminal" }),
     // Run when the owner logs in, offered at the end (`house service install`'s own path); never with --yes.
     ...(loginService ? { loginService } : {}),
   });
@@ -625,7 +626,11 @@ async function main(argv: string[]): Promise<void> {
   const [givenCommand, ...givenArgs] = positionals;
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
-  if (command === "start" && args.length === 0) return runDaemon(paths, undefined, { launch: backgroundLaunch(process.env, Boolean(process.stdout.isTTY || process.stdin.isTTY)) });
+  if (command === "start" && args.length === 0) {
+    // The mark read (and its descriptor closed) whatever else: a terminal start is one in a terminal.
+    const marked = takeBackgroundMark();
+    return runDaemon(paths, undefined, { launch: launchOf(Boolean(process.stdout.isTTY || process.stdin.isTTY), marked) });
+  }
   if (command === "stop" && args.length === 0) return stopHousehold(stopCommands(paths));
   if (command === "onboard" && args.length === 0) {
     // In the browser: Household started when it is not, then its setup opened with a one-time sign-in link.

@@ -54,6 +54,8 @@ export type ServiceCheck = {
   /** The services of `house start` found, the user's and the system's, and those whose command isn't read. */
   user: ServiceStop[];
   system: ServiceStop[];
+  /** Files the scans couldn't read (a VPN's root-only plist): they block only at the login service's own path. */
+  unchecked: string[];
   unclear: string[];
   /** Whether a service's state folder (none: the default) is this Household's. */
   thisState(stateDir: string | undefined): boolean;
@@ -156,8 +158,8 @@ export interface ServiceCheckDeps {
   /** The user's home as the user database has it; none when it can't be told. */
   home(): Promise<string | undefined>;
   status(): Promise<ServiceView>;
-  installed(home: string): Promise<{ found: ServiceStop[]; unclear: string[] }>;
-  system(): Promise<{ found: ServiceStop[]; unclear: string[] }>;
+  installed(home: string): Promise<{ found: ServiceStop[]; unchecked: string[]; unclear: string[] }>;
+  system(): Promise<{ found: ServiceStop[]; unchecked: string[]; unclear: string[] }>;
 }
 
 /** The login service's discovery for `stateDir`, as `house service status` reads it. */
@@ -167,19 +169,38 @@ export async function serviceCheck(stateDir: string, deps: ServiceCheckDeps): Pr
   const view = await deps.status();
   const [user, system] = [await deps.installed(home), await deps.system()];
   const defaultState = join(home, ".local", "state", "household");
-  return { view, user: user.found, system: system.found, unclear: [...user.unclear, ...system.unclear], thisState: (dir) => sameFolder(dir ?? defaultState, stateDir) };
+  return { view, user: user.found, system: system.found, unchecked: [...user.unchecked, ...system.unchecked], unclear: [...user.unclear, ...system.unclear], thisState: (dir) => sameFolder(dir ?? defaultState, stateDir) };
 }
 
-/** Why a service found for this state folder (or one that can't be told) keeps `house stop` from asking; none when none is. */
-export function serviceRefusal(pid: number, check: ServiceCheck): string | undefined {
-  const nothing = "nothing was stopped";
+/**
+ * Why a service found for this state folder (or one that can't be told) keeps `house stop` from asking; none when none
+ * is. What the login service's discovery saw, and the services it can identify by their decoded files (binary plists
+ * too), each judged by the state folder it gives Household: services of other Households don't block. `nothing` ends
+ * each refusal (what was, or wasn't, done).
+ */
+export function serviceRefusal(pid: number, check: ServiceCheck, nothing = "nothing was stopped"): string | undefined {
   if ("unknown" in check) return `${check.unknown}: ${nothing}`;
   const { view } = check;
+  const again = "then run `house stop` again";
   if (view.uncertain) return `whether a service runs Household (pid ${pid}) can't be told (its manager didn't answer clearly: ${view.uncertain}): ${nothing}. Try again in a moment; \`house service status\` says what runs`;
   if (view.household?.runs === "service") return `Household (pid ${pid}) runs under its login service: ${nothing}. \`house service remove\` stops it and keeps it from starting again; \`house service restart\` restarts it`;
+  // A job its manager says runs this very process (a loaded job may outlive its file): positive evidence, never dropped.
+  const running = view.elsewhere.filter((each) => /^the (launchd|systemd) /.test(each));
+  if (running.length) return `Household (pid ${pid}) runs under ${running.join(" and ")}, which may start it again: ${nothing}. Stop it the way that service was set up`;
   if (view.strangerJob) return `a job is loaded under Household's name without Household's file at ${view.file}, so what it starts can't be told: ${nothing}. Stop Household the way it was started`;
-  if (view.kind === "ours") return `Household's login service is set up (${view.file}), and may start Household again once this one (pid ${pid}) stops: ${nothing}. \`house service remove\` stops Household and turns the service off`;
-  if (view.handMade || view.kind === "unreadable") return `a service set up by hand is at ${view.file}, and may start Household again: ${nothing}. Stop Household the way it was started`;
+  // The login service's own path: what its decoded file gives Household, whatever its kind.
+  const own = view.file === undefined ? undefined : check.user.find((service) => service.file === view.file);
+  if (own) {
+    if (check.thisState(own.stateDir)) {
+      return view.kind === "ours"
+        ? `Household's login service is set up for this Household (${own.file}${view.loaded ? "" : ", turned off for now"}) and may start it again once this one (pid ${pid}) stops: ${nothing}. Turn it off with \`house service remove\`, ${again}`
+        : `a service set up by hand at ${own.file} runs Household for this state folder and may start it again: ${nothing}. Stop it the way it was set up, ${again}`;
+    }
+  } else if (view.file !== undefined && (view.kind === "unreadable" || check.unchecked.includes(view.file))) {
+    return `the file at the login service's place (${view.file}) couldn't be read, so whether it starts this Household can't be told: ${nothing}. \`house service status\` says what is there; make it readable or move it away, ${again}`;
+  } else if (view.kind === "ours") {
+    return `Household's login service file (${view.file}) has a command Household doesn't read, so which Household it starts can't be told: ${nothing}. \`house service status\` says what is there`;
+  }
   const here = [
     ...check.user.filter((service) => service.file !== view.file && check.thisState(service.stateDir)).map((service) => `the service ${service.file}`),
     ...check.system.filter((service) => check.thisState(service.stateDir)).map((service) => `the system service ${service.file}`),
@@ -190,12 +211,12 @@ export function serviceRefusal(pid: number, check: ServiceCheck): string | undef
 }
 
 /** Why the daemon answering isn't one `house stop` stops, by how it was started; none for Household's own background start. */
-function launchRefusal(pid: number, started: string, launch: LaunchAnswer): string | undefined {
+function launchRefusal(pid: number, started: string, launch: LaunchAnswer, nothing = "nothing was stopped"): string | undefined {
   if (launch === "absent") return `this state folder's lock names pid ${pid}, but nothing answers on its control socket, so nothing was asked to stop: Household may still be starting (try again in a moment), or the lock is left from a process gone since. \`house status\` says whether one runs`;
-  if (launch === "unsupported") return "this Household is from a release before house stop, which doesn't say how it was started: nothing was stopped. Stop it the way it was started: Ctrl-C where it runs in a terminal, or, for one setup started in the background, SIGTERM to its process (the same graceful stop)";
-  if (launch.pid !== pid || launch.started !== started) return `the Household answering on the control socket (pid ${launch.pid}) isn't the one holding this state folder's lock (pid ${pid}): nothing was stopped. \`house status\` says what runs`;
-  if (launch.launch === "terminal") return `Household (pid ${pid}) runs in a terminal: nothing was stopped. Stop it with Ctrl-C where it runs`;
-  if (launch.launch === "other") return `Household (pid ${pid}) wasn't started in the background by Household (a service, a script, some other way): nothing was stopped. Stop it the way it was started`;
+  if (launch === "unsupported") return `this Household is from a release before house stop, which doesn't say how it was started: ${nothing}. Stop it the way it was started: Ctrl-C where it runs in a terminal, or, for one setup started in the background, SIGTERM to its process (the same graceful stop)`;
+  if (launch.pid !== pid || launch.started !== started) return `the Household answering on the control socket (pid ${launch.pid}) isn't the one holding this state folder's lock (pid ${pid}), as far as it can tell: ${nothing}. \`house status\` says what runs`;
+  if (launch.launch === "terminal") return `Household (pid ${pid}) runs in a terminal: ${nothing}. Stop it with Ctrl-C where it runs`;
+  if (launch.launch === "other") return `Household (pid ${pid}) wasn't started in the background by Household (a service, a script, some other way): ${nothing}. Stop it the way it was started: \`house service status\` says whether its login service runs it (then \`house service remove\`)`;
   return undefined;
 }
 
@@ -218,22 +239,31 @@ export async function stopHousehold(deps: StopCommandDeps): Promise<void> {
     return;
   }
   const { pid, started } = holder;
-  /** Everything that must hold before a stop is asked, read afresh: the lock's holder, how it was started, no service. */
-  const refusal = async (): Promise<{ absent: true } | { words: string } | undefined> => {
+  /**
+   * Everything that must hold before a stop is asked, read afresh: the lock's holder, how it was started, no service.
+   * `gone`: the lock let go meanwhile; `silent`: nothing answers on the socket; `nothing` ends a refusal's words.
+   */
+  const refusal = async (nothing: string): Promise<{ gone: true } | { silent: true } | { words: string } | undefined> => {
     const current = deps.holder();
-    // The lock let go: it is stopping or gone (what the wait below tells); not asked.
-    if (!current) return { absent: true };
-    if (current.pid !== pid || current.started !== started) return { words: `the Household holding this state folder's lock changed meanwhile (pid ${current.pid} now): nothing more was asked. \`house status\` says what runs` };
-    const launch = await deps.launch();
-    if (launch === "absent") return { absent: true };
-    const words = launchRefusal(pid, started, launch) ?? serviceRefusal(pid, await deps.services());
+    if (!current) return { gone: true };
+    if (current.pid !== pid || current.started !== started) return { words: `the Household holding this state folder's lock changed meanwhile (pid ${current.pid} now): ${nothing}. \`house status\` says what runs` };
+    let launch: LaunchAnswer;
+    try { launch = await deps.launch(); } catch (error) {
+      if (!(error instanceof UnknownOutcome)) throw error;
+      return { words: `Household (pid ${pid}) didn't say clearly how it was started: ${nothing}. Try again in a moment; \`house status\` says what runs` };
+    }
+    if (launch === "absent") return { silent: true };
+    const words = launchRefusal(pid, started, launch, nothing) ?? serviceRefusal(pid, await deps.services(), nothing);
     return words ? { words } : undefined;
   };
-  const first = await refusal();
+  const first = await refusal("nothing was stopped");
   if (first && "words" in first) throw new HouseholdError(first.words);
+  if (first && "silent" in first) throw new HouseholdError(launchRefusal(pid, started, "absent")!);
   if (first) {
-    if (!deps.holder()) { deps.say("Household is not running: nothing to stop"); return; }
-    throw new HouseholdError(launchRefusal(pid, started, "absent")!);
+    // The lock let go before anything was asked: not running only once nothing answers and its pid is gone too.
+    const found = await deps.probe();
+    if (found === "absent" && !deps.alive(pid)) { deps.say("Household is not running: nothing to stop"); return; }
+    throw new HouseholdError(`Household (pid ${pid}) let go of its lock meanwhile, but ${found === "answers" ? "a Household still answers on its control socket" : found === "absent" ? "a process with its pid is still there (it may be exiting)" : `its control socket didn't answer clearly (${found.unclear})`}: nothing was asked. \`house status\` says what runs`);
   }
   const request: HouseStopRequest = { pid, started, configFile: deps.paths.configFile, stateDir: deps.paths.stateDir, reason: HOUSE_STOP_REASON };
   // Whether Household itself answered that it is stopping; otherwise the stop is unconfirmed until its exit is seen.
@@ -243,21 +273,24 @@ export async function stopHousehold(deps: StopCommandDeps): Promise<void> {
     if (!confirmed) throw new HouseholdError(launchRefusal(pid, started, "absent")!);
   } catch (error) {
     if (!(error instanceof UnknownOutcome)) throw error;
-    // Its answer was lost: the first request may have reached it. Asked again only once everything is checked afresh;
-    // a socket gone by then means it is stopping.
+    // Its answer was lost: the first request may have reached it. Asked again only once everything is read afresh; the
+    // lock let go or the socket closed by then means it is exiting (what the wait below tells): not asked again.
     deps.say(`Household (pid ${pid}) didn't answer clearly: the stop is unconfirmed until it is seen to exit`);
     await wait(2_000);
-    const again = await refusal();
-    if (again && "words" in again) throw new HouseholdError(`the first stop request may have reached Household (pid ${pid}), so it may be stopping; it wasn't asked again: ${again.words}`);
+    const mayHave = `the first stop request may have reached Household (pid ${pid}), so it may be exiting`;
+    const again = await refusal("no second request was sent");
+    if (again && "words" in again) throw new HouseholdError(`${mayHave}: ${again.words}`);
     if (!again) {
       try {
         confirmed = (await deps.ask(request)) === "asked";
       } catch (retry) {
-        if (!(retry instanceof UnknownOutcome)) throw new HouseholdError(`the first stop request may have reached Household (pid ${pid}), so it may be stopping: ${(retry as Error).message}`);
+        if (!(retry instanceof UnknownOutcome)) throw new HouseholdError(`${mayHave}; the second request was refused: ${(retry as Error).message}`);
       }
     }
   }
-  deps.say(`Household (pid ${pid}) is stopping: work under way is saved first (a sign-in renewal may take up to two minutes)…`);
+  deps.say(confirmed
+    ? `Household (pid ${pid}) is stopping: work under way is saved first (a sign-in renewal may take up to two minutes)…`
+    : `Waiting to see whether Household (pid ${pid}) exits…`);
   /** The lock still the one of the Household asked (its pid and its start). */
   const holds = () => { const current = deps.holder(); return current?.pid === pid && current.started === started; };
   const gone = () => {
@@ -271,12 +304,12 @@ export async function stopHousehold(deps: StopCommandDeps): Promise<void> {
   while (!gone()) {
     if (now() - began >= limitMs) {
       const what = holds() ? "its lock still names it" : "it let go of its lock, but a process with its pid is still there";
-      deps.say(`! Household (pid ${pid}) is still running ${Math.round((now() - began) / 1000)} s after it was asked to stop: ${what}. `
+      deps.say(`! Household (pid ${pid}) is still running ${Math.round((now() - began) / 1000)} s after ${confirmed ? "it was asked to stop" : "the stop request whose answer was lost"}: ${what}. `
         + (confirmed ? "That is past its own two-minute stop bound, so something holds it up: `house logs --problems` says what it was doing" : "Whether that process is still Household can't be told from here: `house status` says whether one answers"));
       deps.exitCode(1);
       return;
     }
-    if (now() >= tick) { deps.say(`Household is stopping (${Math.round((now() - began) / 1000)} s)…`); tick = now() + PROGRESS_MS; }
+    if (now() >= tick) { deps.say(`${confirmed ? "Household is stopping" : "Still waiting to see whether Household exits"} (${Math.round((now() - began) / 1000)} s)…`); tick = now() + PROGRESS_MS; }
     await wait(250);
   }
   const next = deps.holder();

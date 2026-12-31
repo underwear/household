@@ -14,7 +14,7 @@ A restart of Household does not restart the bots: a bot's VM runs on through it,
 
 **To go back**, the order matters: restore with the release you have now, then go back to the older one.
 
-1. Stop Household, and keep it from being started again meanwhile: `house stop`, or, if it runs as a login service, `house service remove` (an automatic restart would start it in the middle).
+1. Stop Household, and keep it from being started again meanwhile: Ctrl-C where it runs in a terminal, [`house stop`](#stop-household) for one setup started in the background, or, if it runs as a login service, `house service remove` (an automatic restart would start it in the middle).
 2. With the current release, restore the copy:
 
    ```sh
@@ -155,7 +155,7 @@ A service set up from an earlier version of these examples may lack `ExitTimeOut
 house stop
 ```
 
-`house stop` stops a Household that Household itself started in the background: the one `house onboard` starts (and the one `house service install` starts again if the install fails), which has no terminal to press Ctrl-C in. It stops it the same way Ctrl-C does: it takes no new work, lets work under way save (a sign-in being renewed can take up to two minutes to keep its new tokens), and exits. The command waits until Household has really exited and let go of its state folder, and says so. If that takes longer than two and a half minutes, it says what is still running and exits with an error: Household gives itself two minutes, so something holds it up, and its log says what it was doing. With nothing running, it says so, and that is no error.
+`house stop` stops a Household that Household itself started in the background: the one `house onboard` or `house key signin` starts when none runs (and the one `house service install` starts again if the install fails), which has no terminal to press Ctrl-C in. It stops it the same way Ctrl-C does: it takes no new work, lets work under way save (a sign-in being renewed can take up to two minutes to keep its new tokens), and exits. The command waits until Household has really exited and let go of its state folder, and says so. If that takes longer than two and a half minutes, it says what is still running and exits with an error: Household gives itself two minutes, so something holds it up, and its log says what it was doing. With nothing running, it says so, and that is no error.
 
 A stop doesn't stop your bots' VMs: as through a restart, they run on, and Household picks them up again when it starts. While it is stopped they get no messages and reach no network.
 
@@ -165,7 +165,7 @@ A Household started any other way is stopped the way it was started, and `house 
 - **By its [login service](#run-it-in-the-background)**: `house service remove` stops it the same graceful way and keeps it from starting again, until `house service install`; `house service restart` restarts it.
 - **By another service, a script, anything else**: the way that was set up.
 
-`house stop` also refuses while a service for the same Household is set up, even for a Household started in the background: its login service (on or not), any service file of `house start` for the same state folder (yours or the system's), or one whose command it can't read, since such a service may start Household again once it stops. It doesn't guess which process supervises which: it relies on how Household was started, which Household records itself, and on the same look for services as `house service status`.
+`house stop` also refuses while a service it can identify is set up for the same Household, even for a Household started in the background, since such a service may start it again once it stops: its login service for this Household, on or off (turn it off with `house service remove`, then run `house stop` again), a job its service manager says runs it, any service file of `house start` for the same state folder (yours or the system's), or one that runs `house` some way it doesn't read. A service of another Household, with other folders, doesn't count. A file at the login service's own place that can't be read refuses too, saying so; unreadable files elsewhere (some programs install a system service only the administrator may read) don't. It doesn't guess which process supervises which: it relies on how Household was started, which Household records itself when it starts it, and on the same look for services as `house service status`.
 
 A Household from a release before `house stop` (right after an update, say) doesn't say how it was started, so it isn't stopped either: Ctrl-C where it runs in a terminal, or, for one setup started in the background, SIGTERM to its process, which is the same stop. `house stop` never suggests a command to end a process by its number: by then that number may be another process's.
 

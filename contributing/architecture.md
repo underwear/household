@@ -393,22 +393,29 @@ Decisions (refuse rather than track):
   answers 409 before anything stops when they differ (another daemon started since under the same socket, one run with
   other folders).
 - **`house stop`** (`cli/stop.ts`) stops only a daemon Household started in the background itself, and doesn't
-  guess who supervises a process. `startDetached` (onboarding, a failed install's recovery) alone sets the mark
-  (`HOUSEHOLD_BACKGROUND_START` in the spawned `house start`'s environment); the daemon takes it out of its environment
-  and keeps how it was started (`DaemonDeps.launch`: `background`, `terminal`, `other`), said with its pid and lock's
-  start by the control route `/launch`. The CLI asks `/stop` (with the lock's pid and start, the folders and `reason:
-  "house-stop"`) only when `/launch` says `background` for the very pid and start the lock names and the login
-  service's own discovery, unchanged (`status()` and the service folders' scans), finds no service for this state
-  folder: its own file (loaded or not) or job, a service file of `house start` for these folders, the user's or the
-  system's, or one whose command isn't read. Anything else is refused with how to stop it (Ctrl-C, `house service
-  remove`, the way it was started). The daemon refuses `reason: "house-stop"` itself unless it was started in the
-  background (`houseStopRefusal`), and a start it can't check (`stopRefusal`). A lost answer is asked again only
-  after all of that is read afresh. Then it waits until the lock no longer names that pid and start and the process
-  has exited (`STOP_GONE_MS`: the hard stop's 120 s and a margin); past it, what still runs is said, exit 1, never a
-  command to signal a pid. With no lock, "not running" needs proof (`probeSocket`, bounded and aborted). Files it
-  can't read (`unchecked`, a VPN's root-only plist) don't block it: the mark already says how it was started. A
-  daemon from before `/launch` is told apart and not stopped. It is the owner's CLI alone: `/stop` and `/launch` are
-  control routes, never `/api` ones, and the admin doesn't offer it (stopping Household ends the admin).
+  guess who supervises a process. `startDetached` (onboarding, `house key signin`, a failed install's recovery) alone
+  hands its child the mark, bound to that one spawn: descriptor 3, a file of its own already unlinked, holding one line
+  (`BACKGROUND_MARK`). `house start` reads it once and closes it (`takeBackgroundMark`: a regular file only, never a
+  pipe or socket), so nothing it starts has it (an environment value would be inherited by every child whatever deletes
+  it; tested with a real launcher, child and grandchild). A terminal start is `terminal` whatever the mark
+  (`launchOf`). The daemon keeps how it was started (`DaemonDeps.launch`), said with its pid and the start of the lock
+  it holds itself by the control route `/launch`. The CLI asks `/stop` (the lock's pid and start, the folders,
+  `reason: "house-stop"`) only when `/launch` says `background` for the very pid and start the lock names, and the
+  login service's own discovery, unchanged (`status()`, the service folders' scans with binary plists decoded), finds
+  no service it can identify for this state folder (`serviceRefusal`): a job its manager says runs the process
+  (`elsewhere`'s manager entries), a job under Household's name without its file, its own file or any service file of
+  `house start` by the state folder it decodes (other Households' don't count), a file at the service's own place it
+  can't read, or one whose command isn't read. Unreadable files elsewhere don't block. Refusals say how to stop it
+  (Ctrl-C, `house service remove` then `house stop` again, the way it was started). The daemon refuses that reason
+  itself unless it was started in the background, holds its lock of that very start and is given the start as text
+  (`houseStopRefusal`); `/stop` without a reason (`house service install`'s) is main's, unchanged. A lock that goes
+  away before anything is asked means "not running" only with `probeSocket` silent and the pid gone. A lost answer is
+  asked again only after all of that is read afresh ("no second request was sent" otherwise); while unconfirmed it
+  waits "to see whether Household exits". Then it waits until the lock no longer names that pid and start and the
+  process has exited (`STOP_GONE_MS`, from that wait); past it, what still runs is said, exit 1, never a command to
+  signal a pid. With no lock, "not running" needs proof (`probeSocket`, bounded and aborted). A daemon from before
+  `/launch` is told apart and not stopped. It is the owner's CLI alone: `/stop` and `/launch` are control routes,
+  never `/api` ones, and the admin doesn't offer it.
 - **Uncertain is no answer.** `Supervisor.state` tells a confirmed absence (launchd's "could not find service") from a
   query that failed or timed out (`unknown`); `supervisorOf` says `unknown` when it can't tell. Every change refuses on
   an unknown state. A stop re-reads the job's pid after each SIGTERM and stops a process KeepAlive started meanwhile

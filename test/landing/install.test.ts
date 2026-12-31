@@ -136,7 +136,8 @@ test("an upgrade with a workspace: says what it was, notes the restart a running
 
 Note: If Household is running, it keeps the release it started from. Restart it to use ${TAG}:
   \`house service restart\` if it runs as a login service; otherwise stop it (\`house stop\` if setup started
-  it in the background, Ctrl-C where it runs in a terminal), then \`house start\`.
+  it in the background, Ctrl-C where it runs in a terminal), then \`house start\`. One of a release without
+  \`house stop\` isn't stopped by it: Ctrl-C where it runs, or SIGTERM to its process (the same graceful stop).
 
 Next: \`house dashboard\` opens the dashboard (with Household running).
 `);
@@ -271,7 +272,7 @@ test("another house, and ~/.household/bin not on PATH: both notes; the restart n
   expect(text).toContain(`Note: ${run.homeDir}/bin is not on your PATH yet.`);
   expect(text).toContain(`Note: \`house\` runs another copy here: ${join(run.otherDir, "house")}`);
   expect(text).toContain(`\`${run.homeDir}/bin/house service restart\` if it runs as a login service; otherwise stop it (\`${run.homeDir}/bin/house stop\` if setup started`);
-  expect(text).toContain(`then \`${run.homeDir}/bin/house start\`.`);
+  expect(text).toContain(`then \`${run.homeDir}/bin/house start\`. One of a release without`);
   expect(text).toContain(`Next: \`${run.homeDir}/bin/house dashboard\` opens the dashboard`);
 });
 
