@@ -565,8 +565,17 @@ test("doctor lists each harness's standard scout image (what scouts boot) after 
   expect(inspected).toEqual([pin.ref]);
   // A development checkout's: listed too, said as such.
   const plain = await doctor({ paths, config, agents: knownAgents(), run: healthy, msb, scoutImages: async () => ({ kind: "build" }) });
-  expect(plain.filter((finding) => finding.text.startsWith("standard scout image"))).toEqual([
-    { ok: true, text: "standard scout image of claude-code-tmux: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)" },
-    { ok: true, text: "standard scout image of codex-app-server: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)" },
-  ]);
+  // QA m3: not ready until Docker builds it, said as a line to know (never a tick), and Docker looked at for it.
+  const built = (harness: string) => ({ ok: true, warning: true as const, text: `standard scout image of ${harness}: not pinned in this development checkout, so it is built here with Docker on first use (or ahead of a run while some workspace has scouts on); until then it is not ready, and \`house images pull\` does not build it` });
+  expect(plain.filter((finding) => finding.text.startsWith("standard scout image"))).toEqual([built("claude-code-tmux"), built("codex-app-server")]);
+  expect(plain.find((finding) => finding.text.startsWith("docker:"))).toEqual({ ok: true, text: "docker: OrbStack, Docker 29.4.0" });
+  // Docker not running, the harness images pinned (a checkout at a release tag): no scout can start, said; bots run, so
+  // it is no failure.
+  const noDocker: DoctorDeps["run"] = async (argv) => (argv[0] === "docker" ? { ok: false, stdout: "", stderr: "Cannot connect to the Docker daemon" } : healthy(argv));
+  const harnessPinned = async () => ({ kind: "pinned" as const, pin: { ref: `ghcr.io/underwear/household-agent-x@${D("3")}`, manifest: D("3"), config: D("4"), index: D("0") } });
+  const down = await doctor({ paths, config, agents: knownAgents(), run: noDocker, msb, images: harnessPinned, scoutImages: async () => ({ kind: "build" }) });
+  expect(down.find((finding) => finding.text.startsWith("docker:"))).toEqual({ ok: true, warning: true, text: "docker: not reachable (Cannot connect to the Docker daemon): no scout can start until it runs, since this checkout builds the scout images here; start OrbStack (or Docker)" });
+  // Every image pinned: Docker is not looked at.
+  const pinnedAll = await doctor({ paths, config, agents: knownAgents(), run: noDocker, msb, images: harnessPinned, scoutImages: async () => ({ kind: "pinned", pin }) });
+  expect(pinnedAll.some((finding) => finding.text.startsWith("docker:"))).toBe(false);
 });
