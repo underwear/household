@@ -35,6 +35,14 @@ function gate() {
   return { promise, open };
 }
 
+/**
+ * The fixture's harness reading its screen for a dialog as real ones do (through the VM's exec): one it cannot read (no
+ * VM) is unknown, which Household would put to the owner as "waiting for an answer in the terminal" (QA M3).
+ */
+function readsItsScreen(f: HouseholdFixture) {
+  f.agents.get(FAKE_HARNESS)!.dialogVisible = async (exec) => ((await exec(["screen"])).ok ? false : undefined);
+}
+
 test("the card, the decision and the VM use one image identity: the release's pinned standard scout image, never the harness's", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
@@ -158,6 +166,7 @@ test("a stop drains a scout image being downloaded: its download is cancelled an
 test("an image lost after it was made ready ends that run `image-missing`: no VM, no task", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
+  readsItsScreen(f);
   const daemon = await f.start();
   try {
     // Made ready, then gone from microsandbox before its VM is made (removed meanwhile).
@@ -170,6 +179,11 @@ test("an image lost after it was made ready ends that run `image-missing`: no VM
     expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: not started: image-missing`))).toBe(true);
     // Its bot runs on.
     expect(f.runtime.containers.get(`household.${FIXTURE.house}.${FIXTURE.bot}`)?.state).toBe("running");
+    // QA M3 and m2: a scout that never started has no terminal to wait in (no dialog notice, none looked for), and its
+    // closing notice says it never had a VM, in one "Scout".
+    await waitFor(() => f.channel!.calls.some((call) => call.includes("Scout #1 has ended; it never had a VM. Conversation history stays here.")), 5000);
+    expect(f.channel!.calls.some((call) => call.includes("waiting for an answer in the terminal"))).toBe(false);
+    expect(f.lines.some((line) => line.includes(`${scout} dialog open`))).toBe(false);
   } finally {
     await daemon.stop();
   }
@@ -178,6 +192,7 @@ test("an image lost after it was made ready ends that run `image-missing`: no VM
 test("a scout whose VM fails to be made ends `create-failed` alone: a bot placed in the same reload starts", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
+  readsItsScreen(f);
   const daemon = await f.start();
   try {
     // A bot added to the config, not applied yet: the scout's launch is the reload that places it.
@@ -193,6 +208,9 @@ test("a scout whose VM fails to be made ends `create-failed` alone: a bot placed
     expect(f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`)).toBe(false); // what it made of its VM went
     expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: not started: create-failed`))).toBe(true);
     expect(f.lines.some((line) => /reload failed/.test(line))).toBe(false);
+    await waitFor(() => f.channel!.calls.some((call) => call.includes("Scout #1 has ended; it never had a VM.")), 5000);
+    expect(f.channel!.calls.some((call) => call.includes("waiting for an answer in the terminal"))).toBe(false);
+    expect(f.lines.some((line) => line.includes(`${scout} dialog open`))).toBe(false);
   } finally {
     await daemon.stop();
   }
@@ -219,22 +237,45 @@ test("an image made ready that is not the one its card approved (a pin's downloa
   }
 }, 20_000);
 
-test("a running scout whose VM a later reload cannot make again (gone with its image) ends, failed, outside that reload", async () => {
-  const f = await householdFixture();
-  f.runtime.output = () => "READY";
-  const daemon = await f.start();
-  try {
-    const scout = await ownerRun(f);
-    await until(async () => (await runOf(f, scout)).status === "running");
-    await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);
-    // Its VM and its image gone from microsandbox (by hand, say): the next reload would make it again, and can't.
-    f.runtime.containers.delete(`household.${FIXTURE.house}.${scout}`);
-    f.runtime.held.delete(SCOUT_IMAGE);
-    await f.reload();
-    await until(async () => (await runOf(f, scout)).status === "failed");
-    expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: stopped: image-missing`))).toBe(true);
-    expect(f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`)).toBe(false);
-  } finally {
-    await daemon.stop();
-  }
-}, 20_000);
+for (const imageToo of [false, true]) {
+  test(`a running scout whose VM is gone${imageToo ? " (with its image)" : ""} is never made again on a reload: it ends, failed, said why, its allocation freed, no task sent again, no bogus terminal notice`, async () => {
+    const f = await householdFixture();
+    f.runtime.output = () => "READY";
+    readsItsScreen(f);
+    const daemon = await f.start();
+    try {
+      const scout = await ownerRun(f);
+      const vm = `household.${FIXTURE.house}.${scout}`;
+      await until(async () => (await runOf(f, scout)).status === "running");
+      await waitFor(() => f.runtime.containers.has(vm), 5000);
+      const calls = () => f.channel!.calls;
+      await waitFor(() => calls().some((call) => call.includes("starts on the task")), 5000);
+      const budget = async () => JSON.stringify((await f.api("GET", `/api/houses/${FIXTURE.house}/resources`))!.body);
+      expect(await budget()).toContain(scout); // its 2 vCPU and 2 GiB held while it runs
+      const made = f.runtime.specs.filter((each) => each.name === vm).length;
+      const typed = f.runtime.execs.filter((line) => line.startsWith(`${vm}:`)).length;
+      const started = calls().filter((call) => call.includes("Scout #1 started.")).length;
+      // Its VM removed behind Household's back (msb rm, say); its image too, or not: the next reload would have to make it.
+      f.runtime.containers.delete(vm);
+      if (imageToo) f.runtime.held.delete(SCOUT_IMAGE);
+      await f.reload();
+      await until(async () => (await runOf(f, scout)).status === "failed");
+      expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: stopped: vm-gone`))).toBe(true);
+      // Never made again: no new VM, nothing typed into one, no second "started", its allocation back.
+      await waitFor(() => f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout} failed`)), 5000); // its cleanup done
+      expect(f.runtime.specs.filter((each) => each.name === vm)).toHaveLength(made);
+      expect(f.runtime.containers.has(vm)).toBe(false);
+      expect(f.runtime.execs.filter((line) => line.startsWith(`${vm}:`))).toHaveLength(typed);
+      expect(calls().filter((call) => call.includes("Scout #1 started."))).toHaveLength(started);
+      expect(await budget()).not.toContain(scout);
+      // Its card and its thread say why; no "waiting for an answer in the terminal" for a VM that is not there; its
+      // closing notice says its VM was gone already, in one "Scout".
+      expect(calls().some((call) => call.includes("❌ Stopped: its VM is gone, and what it was given and its session with it; a scout's VM is never made again. Run it again if you still need it."))).toBe(true);
+      expect(calls().some((call) => call.includes("waiting for an answer in the terminal"))).toBe(false);
+      await waitFor(() => calls().some((call) => call.includes("Scout #1 has ended; its VM was gone already. Conversation history stays here.")), 5000);
+      expect(calls().some((call) => call.includes("Scout Scout"))).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
+  }, 20_000);
+}

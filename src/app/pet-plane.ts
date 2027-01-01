@@ -353,9 +353,19 @@ export class ScoutCreateFailed extends HouseholdError {
   constructor(readonly cause: unknown) { super(`its VM could not be made (${cause instanceof Error ? cause.message : "an error"})`); }
 }
 
-/** The outcome of a scout's VM that was not made, when it is one of those two: what its run ends with. */
-export const scoutCreateOutcome = (error: unknown): "image-missing" | "create-failed" | undefined =>
-  error instanceof ScoutImageMissing || error instanceof ScoutCreateFailed ? error.outcome : undefined;
+/**
+ * A running scout whose VM a later placement would have to make (it is gone, or would be made anew): never made again,
+ * since the values it was given (in its VM's memory) and its session went with the old one. Its run ends
+ * (`vm-gone`), its allocation freed, its task never sent again (`PetPlane.onScoutMakeGate`).
+ */
+export class ScoutVmGone extends HouseholdError {
+  readonly outcome = "vm-gone" as const;
+  constructor(readonly replaced: boolean) { super(replaced ? "its VM would have to be made anew, without what it was given and its session; a scout's VM is never made again" : "its VM is gone, and what it was given and its session with it; a scout's VM is never made again"); }
+}
+
+/** The outcome of a scout's VM that was not made, when it is one of those: what its run ends with. */
+export const scoutCreateOutcome = (error: unknown): "image-missing" | "create-failed" | "vm-gone" | undefined =>
+  error instanceof ScoutImageMissing || error instanceof ScoutCreateFailed || error instanceof ScoutVmGone ? error.outcome : undefined;
 
 /** Whether `prepared` is the image `approved` names: a pin by its config digest; a build here only as built here. */
 export function sameScoutImage(approved: ScoutImage | undefined, prepared: PreparedImage | undefined, harness: string): boolean {
@@ -479,6 +489,14 @@ export class PetPlane {
    */
   private mayLaunch: (house: string, pet: string) => boolean = () => true;
   onLaunchGate(gate: (house: string, pet: string) => boolean) { this.mayLaunch = gate; }
+
+  /**
+   * Whether scout `house`/`pet` may have a VM made (created, or made anew) now: only by its initial placement, the launch
+   * its start waits for (app/scouts.ts `Scouts.mayMake`). Any later placement that would make one (its VM gone, or to be
+   * replaced) makes nothing and fails it (`ScoutVmGone`): its run ends rather than go on blank.
+   */
+  private mayMakeScout: (house: string, pet: string) => boolean = () => true;
+  onScoutMakeGate(gate: (house: string, pet: string) => boolean) { this.mayMakeScout = gate; }
 
   /**
    * Whether a backup holds VM `name` (it writes a home or skills being copied, app/backup-holds.ts): no lifecycle call
@@ -766,6 +784,12 @@ export class PetPlane {
         this.relaunching(placed.house, placed.pet, change === "recreate" ? { kind: "recreate" } : { kind: "relaunch", ...(changed ? { changed } : {}) });
       }
       if (change === "create" || change === "recreate") {
+        // A scout's VM is made once, by its initial placement: one to be made later (gone, or to be replaced) is not,
+        // nothing of it touched here; its run ends, and its end removes what is left of it.
+        if (placed.scout && !this.mayMakeScout(placed.house, placed.pet)) {
+          failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutVmGone(!!current) });
+          continue;
+        }
         // Asked before anything of the old VM goes: once it is removed, the launch is committed (a bot is never left
         // with no VM and its disk orphaned by a skip after its removal).
         if (current && !still()) { skipped(); continue; }

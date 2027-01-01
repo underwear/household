@@ -2167,9 +2167,16 @@ VM-booting keeper for `SourceValues`' suites.
   removed on its lineage, the reload going on; a bot's create failure is still the reload's. A look that gets no answer
   in time is `unknown` (`create-failed`), never "gone". The daemon hands every scout placement failure to
   `Scouts.placementFailed`: a failure of its initial placement (the launch its start waits for, `placing`) ends it after
-  that launch returns, with no task; any later one (a remake that failed, even while its start still waits, say on its
-  "starts on the task" notice) marks it `lost` at once, so its task is never queued and its gate never opens, and ends
-  it outside the reload job that said so (its cleanup asks for a reload of its own). A scout's VM has
+  that launch returns, with no task; any later one (even while its start still waits, say on its "starts on the task"
+  notice) marks it `lost` at once, so its task is never queued and its gate never opens, and ends it outside the reload
+  job that said so (its cleanup asks for a reload of its own), said on its card, its launch card and in its thread. Only
+  its initial placement makes a scout's VM (`PetPlane.onScoutMakeGate` ← `Scouts.mayMake`, true only while `placing`):
+  a later reload that would create it (gone, removed by hand) or make it anew makes nothing, touches nothing, and fails
+  it with `ScoutVmGone` (`vm-gone`), so a run never goes on in a blank VM without its values and session. A scout whose
+  placement failed is not in the reload's adoption pass (`Delivery.adopt`): it has no screen, so no "waiting in the
+  terminal" notice. The launch card's last word is a failed start or a lost VM even once it links to the thread
+  (`announce(…, linked)`), and an ended run's card never gets "spawned". The closing notice says whether its VM was
+  removed, was gone already, or never was (`closingWords`; the daemon marks each scout a reload made, `vmMade`). A scout's VM has
   no Docker disk (label `household.disk=none`: no disk in monitoring or in `deleteVm`), no guest services and no setup
   or on-start exec (`ContainerSpec.noGuestServices`, `noEnvironmentPhases`; the trust setup and the skill links still
   run); its image carries `/work`. Its environment adds `HTTP_PROXY`/`http_proxy` (bots' stays as it was). Its task goes

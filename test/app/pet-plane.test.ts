@@ -8,7 +8,7 @@ import { tempDir, waitFor } from "../helpers";
 import { expect, test } from "bun:test";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { PlacedPet } from "../../src/app/agents";
-import { identityOf, PetPlane, petChange, petMountPlan, ScoutCreateFailed, scoutCreateOutcome, ScoutImageMissing } from "../../src/app/pet-plane";
+import { identityOf, PetPlane, petChange, petMountPlan, sameScoutImage, ScoutCreateFailed, scoutCreateOutcome, ScoutImageMissing, ScoutVmGone } from "../../src/app/pet-plane";
 import { FakeRuntime } from "./fake-runtime";
 import { existsSync, mkdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1254,6 +1254,59 @@ test("a scout's card and its VM use one image, its harness's standard scout imag
   const made=await plane.reconcile({ wanted: [scoutRun("sc-c",{ image: pinned, prepared: good })] });
   expect(made.failed).toEqual([]);
   expect(runtime.specs.find(spec=>spec.name.endsWith("sc-c"))!.image).toBe(pin.ref);
+});
+
+test("a scout's image is checked by its approved config digest alone: the manifest digest its card shows (QA M1) is never what it is checked by", () => {
+  const config = `sha256:${"4".repeat(64)}`, manifest = `sha256:${"1".repeat(64)}`;
+  const pin = { ref: "registry.example/household-scout-fake-agent@sha256:1", manifest, config, index: `sha256:${"5".repeat(64)}` };
+  const approved: ScoutImage = { label: "standard scout image of Fake", release: "1.0.0", digest: config, manifest };
+  expect(sameScoutImage(approved, { kind: "pinned", ref: pin.ref, id: config, pin }, agent.name)).toBe(true);
+  // Made ready as another config whose id is the digest the card shows: not the image approved.
+  expect(sameScoutImage(approved, { kind: "pinned", ref: pin.ref, id: manifest, pin: { ...pin, config: manifest } }, agent.name)).toBe(false);
+  // Approved by what is shown alone (no config digest): nothing pinned matches it, whatever its id.
+  const shownOnly: ScoutImage = { label: "standard scout image of Fake", release: "1.0.0", manifest };
+  expect(sameScoutImage(shownOnly, { kind: "pinned", ref: pin.ref, id: manifest, pin: { ...pin, config: manifest } }, agent.name)).toBe(false);
+  expect(sameScoutImage(shownOnly, { kind: "pinned", ref: pin.ref, id: config, pin }, agent.name)).toBe(false);
+});
+
+test("a scout's VM is made only while its gate allows (its initial placement): one gone later, or to be made anew, is never made again, nothing of it touched; a bot is not gated (QA M2)", async () => {
+  const {runtime,plane}=setup();
+  runtime.held.set(scoutImageName(agent.name), "verified");
+  let initial = true;
+  const asked: string[] = [];
+  plane.onScoutMakeGate((house, pet) => { asked.push(`${house}/${pet}`); return initial; });
+  // Its initial placement: made.
+  const first = await plane.reconcile({ wanted: [scoutRun("sc-g"), pets[0]!] });
+  expect(first.started.map((each) => each.pet)).toEqual(["sc-g", "sibling"]);
+  expect(asked).toEqual(["work/sc-g"]); // the bot's create never asks it
+  initial = false;
+  // Running: adopted as it is, the gate not even asked.
+  asked.length = 0;
+  const kept = await plane.reconcile({ wanted: [scoutRun("sc-g"), pets[0]!] });
+  expect(kept.failed).toEqual([]);
+  expect(asked).toEqual([]);
+  // Its VM removed behind Household's back: the next placement makes nothing and fails it, said why.
+  runtime.containers.delete("household.work.sc-g");
+  const specs = runtime.specs.length;
+  const gone = await plane.reconcile({ wanted: [scoutRun("sc-g"), pets[0]!] });
+  expect(gone.failed.map((each) => [each.pet, each.what, scoutCreateOutcome(each.error), (each.error as Error).message])).toEqual([["sc-g", "place", "vm-gone", "its VM is gone, and what it was given and its session with it; a scout's VM is never made again"]]);
+  expect(gone.failed[0]!.error).toBeInstanceOf(ScoutVmGone);
+  expect(runtime.specs).toHaveLength(specs);
+  expect(runtime.containers.has("household.work.sc-g")).toBe(false);
+  // One whose VM would be made anew (its mounts changed): not removed, not made; failed the same way.
+  initial = true;
+  await plane.reconcile({ wanted: [scoutRun("sc-h")] });
+  initial = false;
+  const before = runtime.containers.get("household.work.sc-h");
+  runtime.calls = [];
+  const anew = await plane.reconcile({ wanted: [scoutRun("sc-h", { homePath: "/private/sc-h/other" })] });
+  expect(anew.failed.map((each) => [each.pet, scoutCreateOutcome(each.error), (each.error as ScoutVmGone).replaced])).toEqual([["sc-h", "vm-gone", true]]);
+  expect(runtime.containers.get("household.work.sc-h")).toBe(before);
+  expect(runtime.calls.filter((call) => call.startsWith("rm ") || call.startsWith("run "))).toEqual([]);
+  // A bot whose VM is gone is made again, as ever.
+  runtime.containers.delete("household.work.sibling");
+  const bot = await plane.reconcile({ wanted: [pets[0]!] });
+  expect(bot.started.map((each) => each.pet)).toEqual(["sibling"]);
 });
 
 test("a scout whose image is lost before its VM is made ends `image-missing`; one whose create fails ends `create-failed`, cleaned up; a sibling bot starts either way", async () => {

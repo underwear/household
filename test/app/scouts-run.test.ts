@@ -785,3 +785,174 @@ test("a message its human passed that its send gate cannot keep (too many wait w
   expect(f.sent.some((each) => each.pet === "parent" && each.text.includes(`your message to scout ${id} was passed by your human but not delivered: too many messages wait for it while it starts`))).toBe(true);
   await f.scouts.stop();
 });
+
+/*
+ * QA of the released v0.29.0 (qa290vm): a running scout whose VM is gone ends rather than being made again blank (M2);
+ * the launch card's last word after a failed start (m1); the closing notice's words (m2); an owner's run card (m3);
+ * secret cards that keep which scout got which secret (m5); and what the service forgets as a run ends.
+ */
+
+test("a run's VM may be made only by its initial placement (QA M2): during the launch its start waits for, never before or after, never once it ended", async () => {
+  const seen: boolean[] = [];
+  let f: ReturnType<typeof fixture> | undefined;
+  f = fixture({ extra: { launch: async () => { const placed = placedScout(f!.scouts, f!.config); if (placed) seen.push(f!.scouts.mayMake("work", placed.name)); } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("running");
+  expect(seen).toEqual([true]); // its own launch
+  expect(f.scouts.mayMake("work", id)).toBe(false); // any later reload: never made again
+  expect(f.scouts.mayMake("work", "scout-unknown")).toBe(false);
+  await f.scouts.cancel(parent, id); await settle();
+  expect(f.scouts.mayMake("work", id)).toBe(false);
+  await f.scouts.stop();
+});
+
+test("a running scout whose VM is gone (QA M2) ends failed at once, outside the reload: said on its card, its launch card (over its \"spawned\") and in its thread; allocation freed, no task again", async () => {
+  const rewrites: { text: string; link: boolean }[] = [];
+  const statuses: string[] = [];
+  const f = fixture({ extra: {
+    choose: async (_caller, card) => { if (card.text.includes("wants to run a scout")) { card.posted?.({ place: "pet:parent@telegram:x" as never, ref: "post-1" as never }); return "yes"; } return undefined; },
+    rewrite: async (_r, _notice, text, link) => { rewrites.push({ text, link }); },
+    status: async (_r, text) => { statuses.push(text); return "card"; },
+  } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(rewrites.at(-1)).toMatchObject({ link: true }); // its thread is there: "spawned", linked
+  expect(rewrites.at(-1)!.text).toContain("✅ Spawned new scout");
+  const tasks = f.sent.filter((each) => each.pet === id).length;
+  const reason = "its VM is gone, and what it was given and its session with it; a scout's VM is never made again";
+  f.scouts.placementFailed("work", id, "vm-gone", reason);
+  expect(f.scouts.run("work", id)!.status).toBe("running"); // never inside the reload's own call
+  await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("failed");
+  expect(placedScout(f.scouts, f.config)).toBeUndefined(); // placed no more: its allocation freed
+  expect(f.logs).toContain(`scout work/${id}: stopped: vm-gone (${reason})`);
+  const line = `❌ Stopped: ${reason}. Run it again if you still need it.`;
+  expect(statuses.at(-1)).toContain(line);
+  expect(f.notices).toContain(line);
+  expect(rewrites.at(-1)).toEqual({ text: expect.stringContaining(line), link: true });
+  expect(rewrites.at(-1)!.text).not.toContain("Spawned new scout");
+  expect(f.sent.filter((each) => each.pet === id)).toHaveLength(tasks);
+  await f.scouts.stop();
+});
+
+test("the launch card's last word is a failed start even once it links to the thread (QA m1): never left saying \"Spawned new scout\"", async () => {
+  const rewrites: { text: string; link: boolean }[] = [];
+  let f: ReturnType<typeof fixture> | undefined;
+  f = fixture({ extra: {
+    choose: async (_caller, card) => { card.posted?.({ place: "pet:parent@telegram:x" as never, ref: "post-1" as never }); return "yes"; },
+    rewrite: async (_r, _notice, text, link) => { rewrites.push({ text, link }); },
+    // The thread is there as the reload lays it out: its card posted (and the launch card linked) before the failure.
+    status: async () => "card",
+    launch: async () => { await settle(); const placed = placedScout(f!.scouts, f!.config); if (placed) f!.scouts.placementFailed("work", placed.name, "image-missing", "its image is gone; run it again"); },
+  } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle(); await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("failed");
+  expect(rewrites.some((each) => each.text.includes("✅ Spawned new scout"))).toBe(true);
+  expect(rewrites.at(-1)!.text).toContain("❌ Could not start: its image is gone; run it again");
+  expect(rewrites.at(-1)!.link).toBe(true); // the button to its thread stays
+  await f.scouts.stop();
+});
+
+test("a run's closing notice says whether it had a VM (QA m2): removed, gone already, or never had one; one \"Scout\", its title given", async () => {
+  const words: string[] = [];
+  let f: ReturnType<typeof fixture> | undefined;
+  let outcome: "made" | "image-missing" = "made";
+  f = fixture({ extra: {
+    closedNotice: () => async (say) => { words.push(say("🧭 Scout #1")); },
+    launch: async () => {
+      const placed = placedScout(f!.scouts, f!.config);
+      if (!placed) return;
+      if (outcome === "made") f!.scouts.vmMade("work", placed.name); else f!.scouts.placementFailed("work", placed.name, outcome, "its image is gone; run it again");
+    },
+  } });
+  const made = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  await f.scouts.cancel(parent, made.id); await settle();
+  expect(words.at(-1)).toBe("🧭 Scout #1 has ended; its VM was removed. Conversation history stays here.");
+  outcome = "image-missing";
+  const never = await f.scouts.spawn(parent, { task: "Find more", network: "open" }); await settle();
+  expect(f.scouts.run("work", never.id)!.status).toBe("failed");
+  expect(words.at(-1)).toBe("🧭 Scout #1 has ended; it never had a VM. Conversation history stays here.");
+  outcome = "made";
+  const lost = await f.scouts.spawn(parent, { task: "Find again", network: "open" }); await settle();
+  f.scouts.placementFailed("work", lost.id, "vm-gone", "its VM is gone"); await settle();
+  expect(words.at(-1)).toBe("🧭 Scout #1 has ended; its VM was gone already. Conversation history stays here.");
+  await f.scouts.stop();
+});
+
+test("an owner's own run's card names no bot (QA m3): started by you, reports to you, nothing about a status some bot gets", async () => {
+  const statuses: string[] = [];
+  const f = fixture({ extra: { status: async (_r, text) => { statuses.push(text); return "card"; } } });
+  await f.scouts.ownerSpawn("work", { task: "Look", network: "open", values: { city: "Paris" } }); await settle();
+  const card = statuses.at(-1)!;
+  expect(card).toContain("🧭 Scout #1 · started by you");
+  expect(card).toContain("\nReports: to you in its own thread\n");
+  expect(card).not.toContain("gets only its status");
+  expect(card).not.toContain("called by");
+  expect(card).toContain("Data from you: <code>city</code>");
+  // A bot's run still says what its bot gets.
+  const bot = runCard({ pet: "parent", decision: { task: "x", network: { mode: "open", entries: [] }, providers: [], secrets: [], values: [], valuesDigest: "", agent: { agent: "a", key: "k" }, resources: { cpus: 1, memoryMiB: 512 }, image, report: "owner", channel: "c", origin: "o", publicOrigin: "p", place: "p", placement: "thread" }, here: "🧭 Scout #2" });
+  expect(bot).toContain("🧭 Scout #2 · called by parent");
+  expect(bot).toContain("Reports: to you in its own thread; parent gets only its status");
+  await f.scouts.stop();
+});
+
+test("a secret card, once answered, still says which scout gets which secret (QA m5)", async () => {
+  const answered: string[] = [];
+  const f = fixture({ extra: { choose: async (_caller, card) => {
+    if (card.text.includes("wants to run a scout")) return "yes";
+    answered.push(card.view("yes").text ?? "", card.view("no").text ?? "");
+    return "yes";
+  } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open" }); await settle();
+  await f.scouts.askSecret({ house: "work", pet: id }, "passport_number");
+  await f.scouts.giveSecret(parent, id, "passport_number", "X1234567Z"); await settle();
+  expect(answered[0]).toContain("parent gives 🧭 Scout #1 a secret");
+  expect(answered[0]).toContain("Secret: <code>passport_number</code>");
+  expect(answered[0]).toContain("<b>Allowed.</b>");
+  expect(answered[1]).toContain("Secret: <code>passport_number</code>");
+  expect(answered[1]).toContain("<b>Denied.</b>");
+  for (const text of answered) expect(text).not.toContain("X1234567Z");
+  // The owner's own card for one it gives (an escalation, or its own run's): the same.
+  const owner = await f.scouts.ownerSpawn("work", { task: "Look", network: "open" }); await settle();
+  await f.scouts.askSecret({ house: "work", pet: owner.id }, "city");
+  await f.scouts.ownerSecret({ house: "work", pet: owner.id }, "city", "Paris");
+  expect(answered.at(-2)).toContain("Give 🧭 Scout #2 a secret for this run?");
+  expect(answered.at(-2)).toContain("Secret: <code>city</code>");
+  expect(answered.at(-2)).toContain("<b>Allowed.</b>");
+  await f.scouts.stop();
+});
+
+test("as a run ends, the service forgets that it was lost and that its launch card said its last word, even when its cleanup fails (its end written)", async () => {
+  const f = fixture({ extra: {
+    choose: async (_caller, card) => { card.posted?.({ place: "pet:parent@telegram:x" as never, ref: "post-1" as never }); return "yes"; },
+    rewrite: async () => {},
+    remove: async () => { throw new Error("its storage could not be removed"); },
+  } });
+  const held = f.scouts as unknown as { lost: Set<string>; cardsFinal: Set<string> };
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  f.scouts.placementFailed("work", id, "vm-gone", "its VM is gone");
+  expect(held.lost.has(id)).toBe(true);
+  await settle();
+  expect(f.scouts.run("work", id)).toMatchObject({ status: "failed", cleanupPending: true }); // its cleanup failed
+  expect(held.lost.has(id)).toBe(false);
+  expect(held.cardsFinal.has(id)).toBe(false);
+  await f.scouts.stop();
+});
+
+test("a run that ended while its thread's first card was still going up keeps its launch card's last word: no \"spawned\" once it has ended", async () => {
+  const rewrites: string[] = [];
+  let post!: () => void;
+  const posted = new Promise<void>((resolve) => { post = resolve; });
+  const f = fixture({ extra: {
+    choose: async (_caller, card) => { if (card.text.includes("wants to run a scout")) { card.posted?.({ place: "pet:parent@telegram:x" as never, ref: "post-1" as never }); return "yes"; } return undefined; },
+    rewrite: async (_r, _notice, text) => { rewrites.push(text); },
+    // Its thread's first card held on the messenger (a slow chat); edits after it go through at once.
+    status: async (_r, _text, handle) => { if (handle === undefined) await posted; return "card"; },
+  } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  await f.scouts.cancel(parent, id); await settle();
+  expect(rewrites.at(-1)).toContain("⏹ Stopped");
+  post(); await settle();
+  expect(rewrites.at(-1)).toContain("⏹ Stopped");
+  expect(rewrites.some((text) => text.includes("Spawned new scout"))).toBe(false);
+  await f.scouts.stop();
+});
