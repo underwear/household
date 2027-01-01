@@ -1285,6 +1285,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       const live = records.incarnations.current(house, pet);
       return live?.role === "bot" ? live.id : undefined;
     },
+    // A bot turned off is the same bot: its incarnation as it is, whether on or off (a replacement has another).
+    incarnationAny: (house, pet) => { const live = records.incarnations.current(house, pet); return live?.role === "bot" ? live.id : undefined; },
     configured: () => config.load(),
     title: (house, pet) => { const found = appliedHousehold?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet); return found ? petDisplay(found) : pet; },
     // A Save card goes to the bot's private place only (its private chat, else the web chat): never a group.

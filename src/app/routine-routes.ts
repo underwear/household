@@ -42,7 +42,7 @@ const renderBody = z.strictObject({ params: z.record(z.string(), z.unknown()).op
  * the routine's (still in the private place). No place of its own: a routine's scout works privately.
  */
 const startBody = z.strictObject({
-  id: z.string(), revision: revisionOf, destination: z.string().optional(), params: z.record(z.string(), z.unknown()).optional(),
+  id: z.string(), revision: revisionOf, destination: z.string(), params: z.record(z.string(), z.unknown()).optional(),
   values: z.record(z.string(), z.string()).optional(), secrets: z.array(z.string()).max(16).optional(),
   pet: z.string().optional(), cpus: z.number().optional(), memoryMiB: z.number().optional(),
 });
@@ -71,9 +71,10 @@ export const ROUTINE_ROUTES: readonly RouteEntry[] = ([
  */
 function rendered(house: string, routine: Routine, params: unknown, values: Record<string, string>, today: string, secretsOf: (name: string) => ScoutEligibility) {
   // The one rendering: hidden characters out, the data masked anywhere in it, as the run itself makes it (`maskedTask`).
-  const { task, taskMasked, hidden } = previewTask(renderTask(routine.task, parseParams(routine.params, params, today)), values);
+  const { task, taskMasked, hidden, botTooLong } = previewTask(renderTask(routine.task, parseParams(routine.params, params, today)), values);
   const problems = routine.secrets.flatMap((name) => { const verdict = secretsOf(name); return verdict.ok ? [] : [verdict.reason]; });
-  const tooLong = task.length > ROUTINE_TASK_MAX || task.split("\n").length > ROUTINE_TASK_LINES;
+  // Spawn's own measure, on the task before any value is masked in it (what a bot's run would be refused for).
+  const tooLong = botTooLong;
   return { house, routine: { id: routine.id, name: routine.name, revision: routine.revision } satisfies RoutineRef, task, ...(taskMasked ? { masked: true } : {}), ...(hidden ? { hidden } : {}), network: routine.network, secrets: routine.secrets, placement: routine.placement, ...(routine.size ? { size: routine.size } : {}),
     ...(problems.length ? { secretProblems: problems } : {}), ...(tooLong ? { botProblem: `rendered, the task is longer than a bot's run takes (${ROUTINE_TASK_LINES} lines, ${ROUTINE_TASK_MAX} characters): your own start takes it, a bot's would be refused` } : {}) };
 }
@@ -82,8 +83,13 @@ function rendered(house: string, routine: Routine, params: unknown, values: Reco
  * What the owner's "Save as routine" starts from, for run `run`: its task, network, secret names, where it reported and
  * its size, as a form to finish (name, title, purpose, slots). What can't be a routine's is left out and said.
  */
-export function prefill(run: ScoutRun): { form: Record<string, unknown>; notes: string[] } {
+export function prefill(run: ScoutRun, live?: (pet: string) => string | undefined): { form: Record<string, unknown>; notes: string[] } {
   const notes: string[] = [];
+  // Its bot is offered only while it is the very bot that ran it (its incarnation then and now): a bot made again under
+  // its name, or one that can't be told, is left off, and the owner chooses who may use the routine.
+  const sameBot = !run.byOwner && run.parentIncarnation !== undefined && live?.(run.parent) === run.parentIncarnation;
+  if (run.byOwner) notes.push("You started that run yourself: choose which bots may use the routine.");
+  else if (!sameBot) notes.push(`Bot ${run.parent} is not the one that ran it any more (deleted and made again, turned off, or from before bots were told apart): it is not listed; choose which bots may use the routine.`);
   let network: "open" | string[] | undefined;
   if (run.network?.mode === "open") network = "open";
   else if (run.network?.mode === "limited" && run.network.entries.length) network = [...run.network.entries];
@@ -93,7 +99,7 @@ export function prefill(run: ScoutRun): { form: Record<string, unknown>; notes: 
   if (run.task.length > ROUTINE_TASK_MAX || run.task.split("\n").length > ROUTINE_TASK_LINES) notes.push(`Its task is longer than a routine's (${ROUTINE_TASK_LINES} lines, ${ROUTINE_TASK_MAX} characters): shorten it.`);
   if (/[{}]/.test(run.task)) notes.push("Its task has braces: in a routine they stand only around a slot's name, as {date}.");
   if (run.values?.length) notes.push("Its data is not copied: a bot passes data with each run.");
-  return { form: { task: run.task, ...(network ? { network } : {}), secrets: [...secrets], report: run.byOwner ? "owner" : run.report, placement: run.placement ?? "thread", size: { ...run.definition.resources }, ...(run.byOwner ? {} : { bots: [run.parent] }) }, notes };
+  return { form: { task: run.task, ...(network ? { network } : {}), secrets: [...secrets], report: run.byOwner ? "owner" : run.report, placement: run.placement ?? "thread", size: { ...run.definition.resources }, bots: sameBot ? [run.parent] : [] }, notes };
 }
 
 /** Mounted behind the owner authentication (and on the owner's private CLI socket); gated by `ROUTINE_ROUTES`. */
@@ -121,7 +127,7 @@ export function routineRoutes(deps: RoutineRoutesDeps): Router & { routes: reado
         // Save as routine on a run's page: the run as a form to finish (never written here).
         const run = runs().find((each) => each.id === name);
         if (!run || tail !== "routine-prefill") throw new NotFoundError("Unknown scout run");
-        return json(prefill(run));
+        return json(prefill(run, (pet) => routines.liveIncarnation(houseName, pet)));
       }
       if (area === "routine-drafts") {
         if (!name) return json(routines.drafts(houseName).map((draft) => routines.draftView(houseName, draft)));
@@ -165,14 +171,15 @@ export function routineRoutes(deps: RoutineRoutesDeps): Router & { routes: reado
         if (routine.id !== given.id) throw new HouseholdError(`routine ${routine.name} is not the one you looked at (it was deleted and made again since): look at it again before you start it`);
         if (given.revision !== routine.revision) throw new HouseholdError(`routine ${routine.name} changed since (revision ${routine.revision} now, not ${given.revision}): look at it again before you start it`);
         const destination = await deps.scouts.routineDestination(houseName, given.pet);
-        if (given.destination !== undefined && given.destination !== destination.publicOrigin) throw new HouseholdError(`where it would work changed since you looked (now ${destination.place}): look at it again before you start it`);
+        if (given.destination !== destination.publicOrigin) throw new HouseholdError(`where it would work changed since you looked (now ${destination.place}): look at it again before you start it`);
         const task = renderTask(routine.task, parseParams(routine.params, given.params ?? {}, deps.scouts.today()));
         const secrets = given.secrets ?? [...routine.secrets];
         const cpus = given.cpus ?? routine.size?.cpus, memoryMiB = given.memoryMiB ?? routine.size?.memoryMiB;
         // Its secrets or size changed: the owner's own manual run of that task, not the routine's (no provenance).
         const manual = JSON.stringify([...secrets].sort()) !== JSON.stringify([...routine.secrets].sort()) || cpus !== routine.size?.cpus || memoryMiB !== routine.size?.memoryMiB;
         const ref = { id: routine.id, name: routine.name, revision: routine.revision };
-        const started = await deps.scouts.ownerSpawn(houseName, { task, network: structuredClone(routine.network), secrets, values: given.values, pet: destination.bot, placement: routine.placement, cpus, memoryMiB }, manual ? undefined : ref, true);
+        // Bound to the place previewed all the way into the run: a spawn that finds another private place refuses.
+        const started = await deps.scouts.ownerSpawn(houseName, { task, network: structuredClone(routine.network), secrets, values: given.values, pet: destination.bot, placement: routine.placement, cpus, memoryMiB }, manual ? undefined : ref, true, given.destination);
         return json({ ...started, destination, ...(manual ? { manual: true } : { routine: ref }) }, 201);
       }
       return json({ error: "Not found" }, 404);

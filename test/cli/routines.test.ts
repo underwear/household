@@ -128,7 +128,7 @@ test("GPT 13 / Opus minor 6: add --from-run with a file says what the run could 
   const errors: string[] = [];
   const error = spyOn(console, "error").mockImplementation((text: string) => void errors.push(text));
   stops.push(async () => error.mockRestore());
-  f.runs.push({ id: "scout-old", house: "work", scout: "scout", parent: "assistant", task: "Old errand", report: "owner", status: "done", outcome: "success", createdAt: 1, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], secretNames: Array.from({ length: 9 }, (_, i) => `s${i}`), definition: { name: "scout", description: "", instructions: "", capabilities: [], agent: "a", key: "k", resources: { cpus: 2, memoryMiB: 2048 } } } as never);
+  f.runs.push({ id: "scout-old", house: "work", scout: "scout", parent: "assistant", parentIncarnation: "i-a-1", task: "Old errand", report: "owner", status: "done", outcome: "success", createdAt: 1, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], secretNames: Array.from({ length: 9 }, (_, i) => `s${i}`), definition: { name: "scout", description: "", instructions: "", capabilities: [], agent: "a", key: "k", resources: { cpus: 2, memoryMiB: 2048 } } } as never);
   const file = join(dir, "from.yaml");
   writeFileSync(file, "name: old-errand\ntitle: Old\npurpose: Again.\nnetwork: open\n");
   await runRoutines(paths, "routine", ["add", "work"], { file, "from-run": "scout-old" });
@@ -140,4 +140,19 @@ test("GPT 13 / Opus minor 6: add --from-run with a file says what the run could 
   expect(said.join("\n")).toContain("# bot assistant was replaced since it was listed: it is left out below");
   expect(said.at(-1)).toMatch(/bots:\n\s+- helper|bots: \[\]|bots:\n  - helper/);
   expect(said.at(-1)).not.toMatch(/- assistant/);
+});
+
+test("C: a data name given twice is refused before anything is rendered or started, for a routine's start and a manual run alike", async () => {
+  const { f, paths, dir, calls } = await both();
+  const file = join(dir, "find.yaml"), one = join(dir, "one.txt"), two = join(dir, "two.txt");
+  writeFileSync(file, "name: find\ntitle: Find\npurpose: Find a thing.\ntask: Find {note}.\nparams:\n  note: { type: text, maxLength: 40 }\nnetwork: open\nbots: [assistant]\n");
+  writeFileSync(one, "demo123\n"); writeFileSync(two, "demo456\n");
+  await runRoutines(paths, "routine", ["add", "work"], { file });
+  const before = calls.length;
+  const refused = await runRoutines(paths, "routine", ["start", "work", "find"], { param: ["note=demo123"], "value-file": [`ref=${one}`, `ref=${two}`] }).catch((error: Error) => error.message);
+  expect(refused).toBe("--value-file: the name ref is given twice");
+  expect(calls.slice(before).map((call) => call.path)).toEqual(["/api/houses/work/routines/find"]); // read, never rendered or started
+  expect(f.started).toEqual([]);
+  const { runScouts } = await import("../../src/cli/scouts");
+  await expect(runScouts(paths, "scout", ["run", "work"], { open: true, task: "x", "value-file": [`ref=${one}`, `ref=${two}`] })).rejects.toThrow("--value-file: the name ref is given twice");
 });

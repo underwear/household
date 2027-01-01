@@ -15,7 +15,7 @@ test("every slot type takes only its domain; each value as the task shows it", (
   expect(renderTask(base.task, values)).toBe("Find bus tickets for 2027-01-05 (Tuesday), in the morning, under 0.29 euros; baggage: yes. Note: window seat");
   const ok = { date: "2027-01-05", time_of_day: "morning", price: 1, bag: false, note: "x" };
   for (const [slot, value, words] of [
-    ["time_of_day", "night", "params.time_of_day: one of: morning, evening"],
+    ["time_of_day", "night", 'params.time_of_day: one of: "morning", "evening"'],
     ["time_of_day", 1, "params.time_of_day: one of"],
     ["price", 0.295, "params.price: a number from 0.00 to 100.00 (at most 2 decimals)"],
     ["price", 101, "params.price"], ["price", "1", "params.price"], ["price", Number.NaN, "params.price"],

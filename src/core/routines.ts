@@ -190,7 +190,8 @@ function realDate(text: string): string | undefined {
 
 /** A slot's domain in words, for a bot (the `scouts` tool), an error and a card: "a date from today to 30 days ahead". */
 export function slotWords(slot: Slot): string {
-  if (slot.type === "choice") return `one of: ${slot.values.join(", ")}`;
+  // Each choice quoted: one holding a comma never reads as two.
+  if (slot.type === "choice") return `one of: ${slot.values.map((value) => JSON.stringify(value)).join(", ")}`;
   if (slot.type === "number") return `a number from ${slot.min.toFixed(slot.decimals)} to ${slot.max.toFixed(slot.decimals)}${slot.decimals ? ` (at most ${slot.decimals} decimals)` : " (whole)"}`;
   if (slot.type === "date") {
     const day = (n: number) => (n === 0 ? "today" : n > 0 ? `${n} day${n === 1 ? "" : "s"} ahead` : `${-n} day${n === -1 ? "" : "s"} ago`);

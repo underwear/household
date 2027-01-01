@@ -39,7 +39,7 @@ export const ROUTINE_USAGE = `  house routine list <workspace>     its routines:
 
 export interface RoutineValues { json?: boolean; file?: string; "from-run"?: string; param?: string[]; "value-file"?: string[]; secret?: string; pet?: string; place?: string; placement?: string; cpus?: string; memory?: string }
 
-interface RoutineView extends RoutineFields { id: string; revision: number; bots: { name: string; current: boolean }[]; runs: number; lastRun?: string; secretProblems?: string[] }
+interface RoutineView extends RoutineFields { id: string; revision: number; bots: { name: string; current: boolean; state?: "current" | "disabled" | "replaced" }[]; runs: number; lastRun?: string; secretProblems?: string[] }
 interface DraftView extends RoutineFields { id: string; bot: string; at: string; bots: string[]; from?: string; copied?: string[]; target: { name: string | null; revision: number; stale: boolean } | { new: string; stale: boolean } }
 interface Rendered { routine: { id: string; name: string; revision: number }; task: string; masked?: true; hidden?: number; network: RoutineFields["network"]; secrets: string[]; placement: string; secretProblems?: string[]; botProblem?: string; destination?: { bot: string; title: string; place: string; publicOrigin: string } | { problem: string } }
 
@@ -52,7 +52,7 @@ const base = (house: string) => `/api/houses/${enc(house)}`;
  */
 function form(view: RoutineView | DraftView): Record<string, unknown> {
   const { name, title, emoji, purpose, task, params, network, secrets, report, placement, size } = view;
-  return { name, title, ...(emoji ? { emoji } : {}), purpose, task, params, network, secrets, report, placement, ...(size ? { size } : {}), bots: view.bots.flatMap((each) => (typeof each === "string" ? [each] : each.current ? [each.name] : [])) };
+  return { name, title, ...(emoji ? { emoji } : {}), purpose, task, params, network, secrets, report, placement, ...(size ? { size } : {}), bots: view.bots.flatMap((each) => (typeof each === "string" ? [each] : each.current || each.state === "disabled" ? [each.name] : [])) };
 }
 
 /** A YAML form read from `file` (stdin without one): an object, or refused in words. */
@@ -96,14 +96,15 @@ export async function runRoutines(paths: Paths, command: string | undefined, arg
     const list = await api<RoutineView[]>(paths, "GET", `${base(h)}/routines`);
     return out(list, () => {
       if (!list.length) { say("no routines: house routine add, or Save as routine on a run"); return; }
-      for (const r of list) say(`${inline(r.name).padEnd(20)} ${inline(`${r.emoji ? `${r.emoji} ` : ""}${r.title}`)}  r${r.revision}  bots: ${r.bots.map((b) => `${inline(b.name)}${b.current ? "" : " (replaced since)"}`).join(", ") || "none"}  runs: ${r.runs}${r.secretProblems ? "  (needs attention: a secret)" : ""}`);
+      for (const r of list) say(`${inline(r.name).padEnd(20)} ${inline(`${r.emoji ? `${r.emoji} ` : ""}${r.title}`)}  r${r.revision}  bots: ${r.bots.map((b) => `${inline(b.name)}${b.current ? "" : b.state === "disabled" ? " (turned off)" : " (replaced since)"}`).join(", ") || "none"}  runs: ${r.runs}${r.secretProblems ? "  (needs attention: a secret)" : ""}`);
     });
   }
   if (verb === "show" && name && !rest.length) {
     const r = await api<RoutineView>(paths, "GET", one(name));
     return out(r, () => {
       say(`# routine ${inline(r.name)}, revision ${r.revision} (${r.id}); runs: ${r.runs}${r.lastRun ? `, last ${r.lastRun}` : ""}`);
-      for (const bot of r.bots.filter((b) => !b.current)) say(`# bot ${inline(bot.name)} was replaced since it was listed: it is left out below; write it back into bots to list the one there is now`);
+      for (const bot of r.bots.filter((b) => b.state === "disabled")) say(`# bot ${inline(bot.name)} is turned off for now: it stays listed`);
+      for (const bot of r.bots.filter((b) => !b.current && b.state !== "disabled")) say(`# bot ${inline(bot.name)} was replaced since it was listed: it is left out below; write it back into bots to list the one there is now`);
       for (const problem of r.secretProblems ?? []) say(`# needs attention: ${inline(problem)}`);
       say(stringify(form(r)).trimEnd());
     });
@@ -151,11 +152,13 @@ export async function runRoutines(paths: Paths, command: string | undefined, arg
     for (const given of values["value-file"] ?? []) {
       const at = given.indexOf("=");
       if (at < 1) throw new UsageError("--value-file <name>=<file>: the value's name, then the file it is read from");
+      // A name given twice would keep one value and show the other unmasked: refused, never merged.
+      if (Object.hasOwn(files, given.slice(0, at))) throw new UsageError(`--value-file: the name ${inline(given.slice(0, at))} is given twice`);
       files[given.slice(0, at)] = (await textFrom(given.slice(at + 1))).replace(/\n$/, "");
     }
     const data = Object.keys(files).length ? { values: files } : {};
     const shown = await api<Rendered>(paths, "POST", `${one(name)}/render`, { params, ...data, ...(values.pet ? { pet: values.pet } : {}) });
-    if (shown.routine.id !== routine.id) throw new HouseholdError(`routine ${name} changed while it was read: run the command again`);
+    if (shown.routine.id !== routine.id || shown.routine.revision !== routine.revision) throw new HouseholdError(`routine ${name} changed while it was read: run the command again`);
     if (!shown.destination || "problem" in shown.destination) throw new HouseholdError(shown.destination && "problem" in shown.destination ? shown.destination.problem : "where it would work can't be told now");
     const secrets = values.secret === undefined ? undefined : values.secret.split(",").map((each) => each.trim()).filter(Boolean);
     const size = { ...(values.cpus !== undefined ? { cpus: number("--cpus", values.cpus) } : {}), ...(values.memory !== undefined ? { memoryMiB: Math.round(number("--memory", values.memory) * 1024) } : {}) };

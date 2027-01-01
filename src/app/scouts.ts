@@ -289,10 +289,13 @@ export function maskedTask(written:string,values:Record<string,string>):{task:st
   return {task,taskMasked:task!==written};
 }
 /** A task as a preview shows it (its hidden characters removed, data masked, `maskedTask`), and how many went. */
-export function previewTask(text:string,values:Record<string,string>):{task:string;taskMasked:boolean;hidden:number}{
+export function previewTask(text:string,values:Record<string,string>):{task:string;taskMasked:boolean;hidden:number;botTooLong:boolean}{
   const stripped=withoutHidden(text);
-  return {...maskedTask(stripped.text,values),hidden:stripped.removed};
+  // Measured as spawn measures a bot's task: the cleaned text, before any value is masked in it.
+  return {...maskedTask(stripped.text,values),hidden:stripped.removed,botTooLong:botTaskTooLong(stripped.text)};
 }
+/** Whether a bot's task (cleaned of hidden characters) is past what its human reads on a Run card: spawn's measure. */
+export const botTaskTooLong=(written:string)=>written.length>1000||written.split("\n").length>10;
 
 /** The bot an owner's own run opens its thread beside when none is named: the first enabled bot in a configured channel, else the first enabled bot. */
 export const ownerRunBot = (house: Pick<House, "pets" | "channels">): string | undefined => {
@@ -585,7 +588,7 @@ export class Scouts {
    * which goes to the bot's private place only, and its record keeps which routine and revision). Kept apart from the
    * arguments a bot passes: nothing in them can say it came from a routine.
    */
-  private async spawnAs(c:PetIdentity,input:Record<string,unknown>,how:{byOwner:boolean;routine?:RoutineRef;private?:boolean}) {
+  private async spawnAs(c:PetIdentity,input:Record<string,unknown>,how:{byOwner:boolean;routine?:RoutineRef;private?:boolean;expectedPlace?:string}) {
     const byOwner=how.byOwner,routine=how.routine,privateRun=!!routine||how.private===true;
     // Earlier releases' arguments, refused with what to do instead; any other unknown one as the tool server would.
     for(const [name,instead] of Object.entries(OLD_ARGUMENTS))if(input[name]!==undefined)throw new HouseholdError(`${name}: ${instead}`);
@@ -600,6 +603,9 @@ export class Scouts {
     // A private run (a routine's) works and reports in the bot's private place alone, whatever was asked.
     if (privateRun && input.place !== undefined) throw new HouseholdError("place: a routine's scout works only in the private chat with your human (or the web chat)");
     const destination = privateRun ? this.privateDestination(c.house, c.pet) : this.deps.place(c.house, c.pet, input.place as string | undefined, byOwner);
+    // The owner's start runs exactly in the private place they were shown (its channel and place), never another one
+    // that became the bot's private place meanwhile; every later step compares with this one (`authority`).
+    if (how.expectedPlace !== undefined && destination.publicOrigin !== how.expectedPlace) throw new HouseholdError(`where it would work changed since you looked (now ${"title" in destination ? destination.title : "another place"}): look at it again before you start it`);
     const admittedUnder = this.deps.parentIdentity?.(c.house, c.pet);
     if (this.deps.parentIdentity && admittedUnder === undefined) throw new HouseholdError("The calling bot is being deleted: no scout is started");
     // A bot's own call is fenced by its admission as it asks; the owner's own run is theirs.
@@ -611,7 +617,7 @@ export class Scouts {
       const stripped=withoutHidden(input.task),written=stripped.text;
       if(!written.trim())throw new HouseholdError("A task is required: this one holds only characters no one can see");
       // A pet's task is read on the Run card before anything starts; the owner's own is theirs already.
-      if(byOwner?written.length>16000:written.length>1000||written.split("\n").length>10)throw new HouseholdError(byOwner?"Task is too long: at most 16000 characters":"Task is too long: at most 10 lines and 1000 characters (your human reads it before the scout starts)");
+      if(byOwner?written.length>16000:botTaskTooLong(written))throw new HouseholdError(byOwner?"Task is too long: at most 16000 characters":"Task is too long: at most 10 lines and 1000 characters (your human reads it before the scout starts)");
       // A value never reaches a card, a row or the chat: masked in the task before anything is made of it (the card
       // the owner reads, and keeps, is the brief the scout gets), and never a host (a destination is no place for data).
       const {task,taskMasked}=maskedTask(written,values);
@@ -698,7 +704,7 @@ export class Scouts {
    * enabled bot in a configured channel, else the first enabled bot (its thread then in the web chat, which every bot
    * is in); that bot hears nothing of it.
    */
-  async ownerSpawn(house:string,input:{task:unknown;network?:unknown;secrets?:unknown;values?:unknown;cpus?:unknown;memoryMiB?:unknown;pet?:unknown;place?:unknown;placement?:unknown},routine?:RoutineRef,privately=false) {
+  async ownerSpawn(house:string,input:{task:unknown;network?:unknown;secrets?:unknown;values?:unknown;cpus?:unknown;memoryMiB?:unknown;pet?:unknown;place?:unknown;placement?:unknown},routine?:RoutineRef,privately=false,expectedPlace?:string) {
     const configured=await this.deps.configured(),h=configured.houses.find(each=>each.name===house);
     if(!h)throw new HouseholdError("Unknown workspace");
     const paused=this.deps.paused?.(h,configured);
@@ -707,7 +713,14 @@ export class Scouts {
     const pet=(input.pet as string|undefined)??ownerRunBot(h);
     if(!pet)throw new HouseholdError("A scout's thread opens beside a bot: this workspace has no enabled bot");
     const {pet:_pet,...rest}=input;
-    return this.spawnAs({house,pet},Object.fromEntries(Object.entries(rest).filter(([,value])=>value!==undefined)),{byOwner:true,...(routine?{routine}:{}),...(privately?{private:true}:{})});
+    return this.spawnAs({house,pet},Object.fromEntries(Object.entries(rest).filter(([,value])=>value!==undefined)),{byOwner:true,...(routine?{routine}:{}),...(privately?{private:true}:{}),...(expectedPlace!==undefined?{expectedPlace}:{})});
+  }
+  /** Whether run `r` (a private one) still has its bot's private place as approved; any other run: yes. */
+  private stillPrivate(r:ScoutRun):boolean{
+    // A routine's run whose start this process no longer holds: nothing of it is posted as if it were another run.
+    if(!this.privateRuns.has(r.id))return !r.fromRoutine;
+    const d=this.decisions.get(r.id);if(!d)return false;
+    try{return this.privateDestination(r.house,r.parent).publicOrigin===d.publicOrigin;}catch{return false;}
   }
   /** Where bot `pet`'s private runs work (`ScoutDeps.privatePlace`); none wired: refused, never a shared place instead. */
   private privateDestination(house:string,pet:string){
@@ -809,7 +822,7 @@ export class Scouts {
     if(this.deps.parentIdentity&&this.deps.parentIdentity(r.house,r.parent)!==d.parentIncarnation)return "its bot was replaced";
     if(!r.byOwner&&!this.stillThere({house:r.house,pet:r.parent},{channel:d.channel,publicOrigin:d.publicOrigin,...(d.ownPlace?{ownPlace:true as const}:{})},h))return "its conversation";
     // A private run's place is still its bot's private place (never one that became shared, or another one).
-    if(this.privateRuns.has(r.id)){try{if(this.privateDestination(r.house,r.parent).publicOrigin!==d.publicOrigin)return "its private conversation";}catch{return "its private conversation";}}
+    if(!this.stillPrivate(r))return "its private conversation";
     const launch=this.launches.get(r.id);
     if(launch&&(!sameEntries(launch.network.allow,d.network.entries)||JSON.stringify(launch.gatewaySecrets??[])!==JSON.stringify(placedOf(d.secrets))))return "what it is placed with";
     return undefined;
@@ -1390,6 +1403,9 @@ export class Scouts {
   private refresh(r:ScoutRun){void this.show(r).catch(()=>this.log(`scout ${r.house}/${r.id}: its card could not be updated`));}
   private async show(r:ScoutRun){
     const card=this.cards.get(r.id);if(!card||!this.deps.status||card.posting)return;
+    // A private run's card quotes its task: posted only while its bot's private place is still the one it was approved
+    // for. One that moved meanwhile gets no post (its start is ended by `authority`), never one in the old place.
+    if(!this.stillPrivate(r))return;
     const ticking=!!card.timer;
     // While it starts: booting its VM, with the time since.
     const line=ticking?`🖥 Booting its VM… ${since(this.now()-card.since)}`:html(card.line);

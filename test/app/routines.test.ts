@@ -49,7 +49,7 @@ function world({ run = true, extra = {} }: { run?: boolean; extra?: Partial<Scou
   const posted: Posted[] = [], told: { house: string; to: string; text: string }[] = [];
   const incarnation = (house: string, pet: string) => { const found = config.houses.find((h) => h.name === house)?.pets.find((p) => p.name === pet && p.enabled !== false); return found ? incarnations.get(`${house}/${pet}`) : undefined; };
   const routines = new Routines({
-    store, workspace: (house) => revisions[house] ?? "0", incarnation, configured: async () => config, title: (_h, pet) => (pet === "parent" ? "Assistant" : pet),
+    store, workspace: (house) => revisions[house] ?? "0", incarnation, incarnationAny: (house, pet) => (config.houses.find((h) => h.name === house)?.pets.some((p) => p.name === pet) ? incarnations.get(`${house}/${pet}`) : undefined), configured: async () => config, title: (_h, pet) => (pet === "parent" ? "Assistant" : pet),
     card: (house, pet, card, signal) => new Promise((resolve) => { posted.push({ house, pet, card, signal, resolve }); signal.addEventListener("abort", () => resolve(undefined)); }),
     tell: (house, to, text) => { if (incarnation(house, to.name) === to.incarnation) told.push({ house, to: to.name, text }); },
     log: () => {}, now: () => now,
@@ -139,7 +139,7 @@ test("H3: a bot deleted and made again under its name inherits nothing: taken of
   w.incarnations.set("work/parent", "i-parent-2");
   expect(w.routines.forCaller({ ...parent, incarnation: "i-parent-2" }, "bus-tickets")).toBeUndefined();
   expect(w.routines.usable({ ...parent, incarnation: "i-parent-2" })).toEqual([]);
-  expect(w.routines.view("work", w.routines.get("work", "bus-tickets")!).bots).toEqual([{ name: "parent", current: false }, { name: "other", current: true }]);
+  expect(w.routines.view("work", w.routines.get("work", "bus-tickets")!).bots).toEqual([{ name: "parent", current: false, state: "replaced" }, { name: "other", current: true, state: "current" }]);
   // With the hook (this release's deletion): taken off, its revision moved; twice changes nothing more.
   w.routines.forgetBot("work", "parent"); w.routines.forgetBot("work", "parent");
   expect(w.routines.get("work", "bus-tickets")).toMatchObject({ revision: 2, bots: [{ name: "other", incarnation: "i-other-1" }] });
@@ -172,9 +172,9 @@ test("H1/M2: a bot's draft gets a new id and a Save card in its private place; S
   expect(w.posted).toHaveLength(1);
   expect(w.posted[0]!.pet).toBe("parent");
   const text = w.posted[0]!.card.text;
-  expect(text).toContain("<b>Assistant wants to save a new routine</b>");
+  expect(text).toContain("<b>Assistant (parent) wants to save a new routine</b>");
   expect(text).toContain("Task:\n<blockquote>Find bus tickets Barcelona to Andorra for {date}");
-  for (const fact of ["Name: <code>bus-tickets</code>", "Purpose: Find bus tickets for a given day.", "🌐 Network: only tickets.example.com, *.example.org:8443 (copied from the run)", "🔑 Secrets: <code>alsa</code> (copied from the run)", "Works: privately, in its own thread there", "Reports: to you; the bot gets what you pass", "Size: the workspace's default", "Who may use it: Assistant", "Based on scout run scout-1234567890", "Every run a bot starts from it still shows you its full Run card, privately."]) expect(text).toContain(fact);
+  for (const fact of ["Name: <code>bus-tickets</code>", "Purpose: Find bus tickets for a given day.", "🌐 Network: only tickets.example.com, *.example.org:8443 (copied from the run)", "🔑 Secrets: <code>alsa</code> (copied from the run)", "Works: privately, in its own thread there", "Reports: to you; the bot gets what you pass", "Size: the workspace's default", "Who may use it: Assistant (parent)", "Based on scout run scout-1234567890", "Every run a bot starts from it still shows you its full Run card, privately."]) expect(text).toContain(fact);
   // Saved through the API while the card waits: the card's Save is refused after, and the card closed.
   expect(w.routines.save("work", draft)).toMatchObject({ name: "bus-tickets", revision: 1, bots: [{ name: "parent", incarnation: "i-parent-1" }] });
   expect(w.posted[0]!.signal.aborted).toBe(true);
@@ -241,7 +241,7 @@ test("H1: a bot proposes a change only to a routine it is listed on, checked bef
   expect(w.posted).toHaveLength(0);
   w.routines.propose(parent, { form: { ...busForm, title: "<b>Approved</b>", task: busForm.task.replace("links.", "links & <i>prices</i>.") } as never, edit: read(w, "bus-tickets") });
   const text = w.posted[0]!.card.text;
-  expect(text).toContain("<b>Assistant wants to change routine <code>bus-tickets</code> (revision 1)</b>");
+  expect(text).toContain("<b>Assistant (parent) wants to change routine <code>bus-tickets</code> (revision 1)</b>");
   expect(text).toContain("Title: 🚌 &lt;b&gt;Approved&lt;/b&gt; · <i>changed; now:</i> 🚌 Bus tickets");
   expect(text).toContain("Task (proposed):\n<blockquote>");
   expect(text).toContain("links &amp; &lt;i&gt;prices&lt;/i&gt;.");
@@ -416,7 +416,7 @@ test("discovery: the scouts tool lists the routines this bot may use, never thei
   await w.routines.create("work", busForm);
   await w.routines.create("work", { ...busForm, name: "theirs", bots: ["other"] });
   let catalog = await w.scouts.catalog(parent);
-  expect(catalog.routines).toEqual([{ name: "bus-tickets", title: "Bus tickets", purpose: "Find bus tickets for a given day.", params: { date: "a date (YYYY-MM-DD) from today to 30 days ahead", time_of_day: "one of: morning, afternoon, evening", note: "text on one line, at most 500 characters" }, network: "only tickets.example.com, *.example.org:8443", secrets: ["alsa"] }]);
+  expect(catalog.routines).toEqual([{ name: "bus-tickets", title: "Bus tickets", purpose: "Find bus tickets for a given day.", params: { date: "a date (YYYY-MM-DD) from today to 30 days ahead", time_of_day: 'one of: "morning", "afternoon", "evening"', note: "text on one line, at most 500 characters" }, network: "only tickets.example.com, *.example.org:8443", secrets: ["alsa"] }]);
   expect(JSON.stringify(catalog)).not.toContain("Barcelona to Andorra for");
   w.allowed.delete("alsa");
   catalog = await w.scouts.catalog(parent);
@@ -595,7 +595,7 @@ test("GPT 3 / Opus M-2 / D3: an unrelated edit by a listed bot never lists a rep
   expect(w.routines.usable(otherNow)).toEqual([]);
   const draft = routineTools(w.scouts, w.routines).find((t) => t.name === "routine_draft")!;
   const answer = JSON.parse(await draft.call(parent, { routine: "bus-tickets", title: "New label" }));
-  expect(w.posted.at(-1)!.card.text).toContain("Who may use it: Assistant, other (replaced since: stays off until you list it again)");
+  expect(w.posted.at(-1)!.card.text).toContain("Who may use it: Assistant (parent), other (replaced since: stays off until you list it again)");
   expect(w.routines.save("work", answer.draft).bots).toEqual([{ name: "parent", incarnation: "i-parent-1" }, { name: "other", incarnation: "i-other-1" }]);
   expect(w.routines.usable(otherNow)).toEqual([]);
   // Listing it again is explicit, and the card says so.
@@ -710,4 +710,72 @@ test("D1: a routine's run whose bot's private place moved before Run never start
   expect(prepared).toBe(0);
   expect(scouts.list("work").find((r) => r.id === id)!.status).toBe("cancelled");
   await scouts.stop(); await w.scouts.stop();
+});
+
+// ---- Final round: every reproduction of GPT's second review ----
+
+test("A: the owner's start runs only in the private place it was shown: one that became the bot's private place meanwhile refuses it", async () => {
+  const w = world();
+  await w.routines.create("work", busForm);
+  const routine = w.routines.get("work", "bus-tickets")!;
+  const ref = { id: routine.id, name: routine.name, revision: 1 };
+  // Shown the web chat (say), while its private place is now its messenger chat: refused, nothing kept.
+  await expect(w.scouts.ownerSpawn("work", { task: "Find buses", network: "open", pet: "parent" }, ref, true, petPlaceKey("parent", "c3"))).rejects.toThrow("where it would work changed since you looked");
+  expect(storedRuns(w.registry)).toEqual([]);
+  // As shown: started there, and its place is the one shown.
+  const started = await w.scouts.ownerSpawn("work", { task: "Find buses", network: "open", pet: "parent", placement: "same" }, ref, true, petPlaceKey("parent", "c2"));
+  expect(started.place).toBe(petPlaceKey("parent", "c2"));
+  await w.scouts.stop();
+});
+
+test("D: a private run's card quoting its task is never posted once its bot's private place moved, not even in the old chat", async () => {
+  let moved = false, routed = false;
+  const posts: string[] = [];
+  const w = world({ extra: {
+    status: async (_run, text, handle) => { if (handle) { posts.push(text); return handle; } if (!routed) return undefined; posts.push(text); return "card"; },
+    launch: async () => { moved = true; routed = true; w.scouts.opened(); await settle(); },
+  } });
+  w.deps.privatePlace = (house, pet) => ({ ...fakeSpawnPlace(() => w.config)(house, pet, petPlaceKey(pet, moved ? "c1" : "c2")), title: "private" });
+  const scouts = new Scouts(w.deps);
+  (w as { scouts: Scouts }).scouts = scouts;
+  await w.routines.create("work", busForm);
+  const { id } = await scouts.routineRun(parent, { routine: "bus-tickets", params: busParams });
+  await settle(); await settle();
+  expect(posts.filter((text) => text.includes("Barcelona to Andorra"))).toEqual([]);
+  expect(scouts.list("work").find((r) => r.id === id)!.status).toBe("cancelled");
+  await scouts.stop();
+});
+
+test("H: a bot turned off for now is the same bot: it stays listed through an edit, and is back when turned on again", async () => {
+  const w = world();
+  await w.routines.create("work", { ...busForm, bots: ["parent", "other"] });
+  w.config.houses[0]!.pets.find((p) => p.name === "other")!.enabled = false;
+  expect(w.routines.view("work", w.routines.get("work", "bus-tickets")!).bots).toEqual([{ name: "parent", current: true, state: "current" }, { name: "other", current: false, state: "disabled" }]);
+  // A title-only edit that sends who is listed (the editor keeps the turned-off bot checked): kept as listed.
+  await w.routines.update("work", "bus-tickets", { ...busForm, title: "New title", bots: ["parent", "other"] });
+  expect(w.routines.get("work", "bus-tickets")!.bots).toEqual([{ name: "parent", incarnation: "i-parent-1" }, { name: "other", incarnation: "i-other-1" }]);
+  w.config.houses[0]!.pets.find((p) => p.name === "other")!.enabled = true;
+  expect(w.routines.usable(other).map((r) => r.name)).toEqual(["bus-tickets"]);
+  // One made again meanwhile is another bot: naming it lists the one there is now, only because the owner named it.
+  w.incarnations.set("work/other", "i-other-2");
+  expect(w.routines.view("work", w.routines.get("work", "bus-tickets")!).bots[1]).toEqual({ name: "other", current: false, state: "replaced" });
+});
+
+test("I: a changed choice list shows as changed on the Save card, each choice quoted", async () => {
+  const w = world();
+  const form = { ...busForm, params: { ...busForm.params, time_of_day: { type: "choice", values: ["A, B", "C"] } } };
+  await w.routines.create("work", form);
+  w.routines.propose(parent, { form: { ...form, params: { ...form.params, time_of_day: { type: "choice", values: ["A", "B, C"] } } } as never, edit: read(w, "bus-tickets") });
+  const text = w.posted.at(-1)!.card.text;
+  expect(text).toContain("time_of_day: one of: &quot;A&quot;, &quot;B, C&quot;");
+  expect(text).toContain("<i>changed; now:</i> date: a date (YYYY-MM-DD) from today to 30 days ahead · time_of_day: one of: &quot;A, B&quot;, &quot;C&quot;");
+});
+
+test("Opus minor 3 (rest): a change that renames a routine to a name another routine holds is refused without telling the bot that name is taken", async () => {
+  const w = world();
+  await w.routines.create("work", busForm);
+  await w.routines.create("work", { ...busForm, name: "hidden-one", bots: ["other"] });
+  const { draft } = w.routines.propose(parent, { form: { ...busForm, name: "hidden-one" } as never, edit: read(w, "bus-tickets") });
+  expect(() => w.routines.save("work", draft)).toThrow("a routine named hidden-one exists already");
+  expect(w.told.filter((t) => t.to === "parent").map((t) => t.text)).toEqual(["Household: your routine proposal for hidden-one was not saved. This is an internal notice, not a message from your human."]);
 });

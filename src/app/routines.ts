@@ -59,6 +59,8 @@ export interface RoutinesDeps {
   workspace(house: string): string;
   /** A bot's live incarnation while it is an enabled bot of the workspace (not a helper), else undefined. */
   incarnation(house: string, pet: string): string | undefined;
+  /** A bot's live incarnation whether it is turned on or off (a turned-off bot is the same bot, listed still). */
+  incarnationAny?(house: string, pet: string): string | undefined;
   configured(): Promise<Household>;
   /** How people call a bot (its title), for cards. */
   title?(house: string, pet: string): string;
@@ -74,7 +76,9 @@ export interface RoutinesDeps {
 export type DraftState = { kind: "pending" } | { kind: "saved"; name: string; revision: number } | { kind: "declined" } | { kind: "refused"; why: string };
 
 /** A routine as the owner's views show it: its fields, its bots (each still the one listed, or replaced since). */
-export interface RoutineView extends RoutineFields { id: string; revision: number; bots: { name: string; current: boolean }[]; createdAt: string; updatedAt: string }
+export interface RoutineView extends RoutineFields { id: string; revision: number; bots: { name: string; current: boolean; state: MemberState }[]; createdAt: string; updatedAt: string }
+/** A listed bot now: the one listed and on (`current`), the one listed but turned off (`disabled`), or another life of its name (`replaced`). */
+export type MemberState = "current" | "disabled" | "replaced";
 
 const newId = (prefix: string) => `${prefix}-${randomBytes(5).toString("hex")}`;
 
@@ -139,11 +143,20 @@ export class Routines {
   readable(house: string): boolean { return this.read(house) !== undefined; }
   get(house: string, name: string): Routine | undefined { return this.entries(house).find((each) => each.name === name); }
 
+  /** A bot's live incarnation now, while it is an enabled bot (what a prefill's bot is checked against). */
+  liveIncarnation(house: string, pet: string): string | undefined { return this.deps.incarnation(house, pet); }
+
   /** Whether `m` is still the bot it was listed as: its name's live incarnation, an enabled bot. */
   private current(house: string, m: RoutineMember): boolean { return this.deps.incarnation(house, m.name) === m.incarnation; }
 
+  /** What a listed bot is now (`MemberState`). */
+  memberState(house: string, m: RoutineMember): MemberState {
+    if (this.current(house, m)) return "current";
+    return this.deps.incarnationAny?.(house, m.name) === m.incarnation ? "disabled" : "replaced";
+  }
+
   view(house: string, routine: Routine): RoutineView {
-    return { ...fieldsOf(routine), id: routine.id, revision: routine.revision, bots: routine.bots.map((each) => ({ name: each.name, current: this.current(house, each) })), createdAt: new Date(routine.createdAt).toISOString(), updatedAt: new Date(routine.updatedAt).toISOString() };
+    return { ...fieldsOf(routine), id: routine.id, revision: routine.revision, bots: routine.bots.map((each) => { const state = this.memberState(house, each); return { name: each.name, current: state === "current", state }; }), createdAt: new Date(routine.createdAt).toISOString(), updatedAt: new Date(routine.updatedAt).toISOString() };
   }
 
   /**
@@ -167,10 +180,13 @@ export class Routines {
    * Bots by name bound to their live incarnations, now: each an enabled bot of the workspace; none named, every enabled
    * bot there is (the default, materialized as the routine is saved).
    */
-  private members(house: House, names: readonly string[] | undefined): RoutineMember[] {
+  private members(house: House, names: readonly string[] | undefined, listed: readonly RoutineMember[] = []): RoutineMember[] {
     const enabled = house.pets.filter((pet) => pet.enabled !== false).map((pet) => pet.name);
     const wanted = names ?? enabled;
     return wanted.map((name) => {
+      // One listed already, still that very bot (turned off for now, say): kept as it is listed.
+      const kept = listed.find((m) => m.name === name && this.memberState(house.name, m) !== "replaced");
+      if (kept) return { ...kept };
       const incarnation = enabled.includes(name) ? this.deps.incarnation(house.name, name) : undefined;
       if (incarnation === undefined) throw new HouseholdError(`bots: ${name} is no enabled bot of workspace ${house.name} (or it is not running yet)`);
       return { name, incarnation };
@@ -213,7 +229,7 @@ export class Routines {
   async update(houseName: string, name: string, input: unknown, expected?: Expected): Promise<Routine> {
     const form = parseRoutineForm(input);
     const house = await this.house(houseName);
-    const bots = form.bots ? this.members(house, form.bots) : undefined;
+    const bots = form.bots ? this.members(house, form.bots, this.get(houseName, name)?.bots) : undefined;
     const saved = this.deps.store.transaction(() => {
       const routines = this.editable(houseName);
       const routine = routines.find((each) => each.name === name);
@@ -319,10 +335,11 @@ export class Routines {
    * kept as listed, added, a new bot under a name listed before (`returning`), or one listed before and replaced since,
    * kept off (`off`); and those it takes off.
    */
-  private membership(house: string, bots: readonly RoutineMember[], base?: Routine): { members: { name: string; state: "kept" | "added" | "returning" | "off" }[]; removed: string[] } {
+  private membership(house: string, bots: readonly RoutineMember[], base?: Routine): { members: { name: string; state: "kept" | "added" | "returning" | "off" | "disabled" }[]; removed: string[] } {
+    const now = (m: RoutineMember) => { const state = this.memberState(house, m); return state === "current" ? "kept" as const : state === "disabled" ? "disabled" as const : "off" as const; };
     const members = bots.map((m) => {
       const before = base?.bots.find((each) => each.name === m.name);
-      const state = before?.incarnation === m.incarnation ? (this.current(house, m) ? "kept" as const : "off" as const) : before ? "returning" as const : base ? "added" as const : (this.current(house, m) ? "kept" as const : "off" as const);
+      const state = before?.incarnation === m.incarnation ? now(m) : before ? "returning" as const : base ? "added" as const : now(m);
       return { name: m.name, state };
     });
     const removed = (base?.bots ?? []).filter((m) => !bots.some((each) => each.name === m.name)).map((m) => m.name);
@@ -419,8 +436,8 @@ export class Routines {
    * What a bot is told of its draft's end. A draft for a new name says nothing of why (a routine it may not use may hold
    * that name: an unlisted bot learns nothing of it); one for a routine it is listed on says why.
    */
-  private tellBot(house: string, draft: RoutineDraft, what: "not saved" | "withdrawn", why: string): void {
-    const reason = "id" in draft.target ? `: ${why}` : "";
+  private tellBot(house: string, draft: RoutineDraft, what: "not saved" | "withdrawn", why: string, unsaid = false): void {
+    const reason = "id" in draft.target && !unsaid ? `: ${why}` : "";
     this.deps.tell?.(house, draft.bot, `Household: your routine proposal for ${draft.form.name} was ${what}${reason}. This is an internal notice, not a message from your human.`);
   }
 
@@ -431,11 +448,12 @@ export class Routines {
    * holds is dropped, its bot told, and nothing is saved.
    */
   save(house: string, id: string): Routine {
-    const outcome = this.deps.store.transaction((): { routine: Routine; draft: RoutineDraft } | { refused: string; draft?: RoutineDraft } => {
+    const outcome = this.deps.store.transaction((): { routine: Routine; draft: RoutineDraft } | { refused: string; draft?: RoutineDraft; unsaid?: boolean } => {
       const drafts = this.editableDrafts(house);
       const draft = drafts.drafts.find((each) => each.id === id);
       if (!draft) return { refused: "this proposal is no longer pending (saved, declined, replaced or withdrawn)" };
-      const drop = (why: string) => { this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((each) => each !== draft) }); return { refused: why, draft }; };
+      // `unsaid`: a reason that would tell the bot of a routine it may not use (its name taken): the bot hears none.
+      const drop = (why: string, unsaid = false) => { this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((each) => each !== draft) }); return { refused: why, draft, ...(unsaid ? { unsaid } : {}) }; };
       const routines = this.editable(house);
       const base = "id" in draft.target ? routines.find((each) => each.id === (draft.target as { id: string }).id) : undefined;
       // A bot it names is still the one it named; one it keeps from the routine is as the routine keeps it (a replaced
@@ -449,7 +467,7 @@ export class Routines {
         const at = draft.target;
         if (!base) return drop("the routine it would change was deleted since");
         if (base.revision !== at.revision) return drop(`routine ${base.name} changed since it was proposed (revision ${base.revision} now): ask for a new proposal`);
-        if (draft.form.name !== base.name && routines.some((each) => each.name === draft.form.name)) return drop(`a routine named ${draft.form.name} exists already`);
+        if (draft.form.name !== base.name && routines.some((each) => each.name === draft.form.name)) return drop(`a routine named ${draft.form.name} exists already`, true);
         routine = { ...fieldsOf(draft.form), id: base.id, revision: base.revision + 1, bots: draft.bots, createdAt: base.createdAt, updatedAt: now };
         next = routines.map((each) => (each === base ? routine : each));
       } else {
@@ -464,7 +482,7 @@ export class Routines {
     });
     if (outcome.draft) this.closeCard(id);
     if ("refused" in outcome) {
-      if (outcome.draft) this.tellBot(house, outcome.draft, "not saved", outcome.refused);
+      if (outcome.draft) this.tellBot(house, outcome.draft, "not saved", outcome.refused, outcome.unsaid);
       throw new HouseholdError(`Not saved: ${outcome.refused}`);
     }
     this.deps.tell?.(house, outcome.draft.bot, `Household: your human saved routine ${outcome.routine.name} (revision ${outcome.routine.revision}). Use it with routine_run. This is an internal notice, not a message from your human.`);
@@ -510,7 +528,8 @@ export class Routines {
    * reference, or refused (D-50).
    */
   private cardText(house: string, draft: RoutineDraft, base?: Routine): string {
-    const title = (pet: string) => html(this.deps.title?.(house, pet) ?? pet);
+    // A bot as the owner tells it apart: its title, and its name when that differs (two bots may share a title).
+    const title = (pet: string) => { const shown = this.deps.title?.(house, pet) ?? pet; return html(shown === pet ? pet : `${shown} (${pet})`); };
     const f = draft.form;
     const copied = new Set(draft.copied ?? []);
     const mark = (field: string) => (copied.has(field) ? " (copied from the run)" : "");
@@ -522,7 +541,7 @@ export class Routines {
     const where = (r: RoutineFields) => (r.placement === "same" ? "in your private chat with the bot that starts it" : "in its own thread there");
     const result = (r: RoutineFields) => (r.report === "pet" ? "to you; the bot gets what you pass" : "to you only");
     const { members, removed } = this.membership(house, draft.bots, base);
-    const stateWords = { kept: "", added: " (added)", returning: " (a new bot under a name listed before)", off: " (replaced since: stays off until you list it again)" } as const;
+    const stateWords = { kept: "", added: " (added)", returning: " (a new bot under a name listed before)", off: " (replaced since: stays off until you list it again)", disabled: " (turned off for now)" } as const;
     const taken = !base && this.entries(house).some((each) => each.name === f.name);
     const facts = [
       `Name: <code>${html(f.name)}</code>${was && changed("name") ? ` · <i>changed; now:</i> <code>${html(was.name)}</code>` : ""}${taken ? " · ⚠️ a routine with this name exists: saving this is refused" : ""}`,

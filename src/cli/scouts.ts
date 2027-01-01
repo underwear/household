@@ -310,6 +310,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     for (const given of values["value-file"] ?? []) {
       const at = given.indexOf("=");
       if (at < 1) throw new UsageError("--value-file <name>=<file>: the value's name, then the file it is read from");
+      if (Object.hasOwn(valueFiles, given.slice(0, at))) throw new UsageError(`--value-file: the name ${inline(given.slice(0, at))} is given twice`);
       valueFiles[given.slice(0, at)] = (await textFrom(given.slice(at + 1))).replace(/\n$/, "");
     }
     const task = values.task ?? (await textFrom(undefined));
