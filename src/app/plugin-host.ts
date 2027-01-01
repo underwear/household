@@ -192,14 +192,25 @@ export class Generation {
   private live = true;
   private done = false;
   /**
-   * Its requests dispatched through `ctx.net` whose transport has not let them go yet (P5.7 re-check M1): the bots' locks
-   * it holds are kept, by the host, until these settle, even when it ends at once (a failure).
+   * How many of its requests dispatched through `ctx.net` its transport has not let go yet (P5.7 re-check M1), each
+   * from its dial to its answer's end (its body read, cancelled or closed): the bots' locks it holds are kept, by the
+   * host, until none is left, even when it ends at once (a failure). A count, not the promises: one whose transport
+   * never lets go is not kept alive by it.
    */
-  readonly dispatching = new Set<Promise<unknown>>();
-  /** Keeps `settling` among `dispatching` until it settles. */
+  private pendingRequests = 0;
+  private readonly requestsIdle: (() => void)[] = [];
+  get dispatching(): number { return this.pendingRequests; }
+  /** Counts `settling` among `dispatching` until it settles. */
   track(settling: Promise<unknown>): void {
-    this.dispatching.add(settling);
-    void settling.finally(() => this.dispatching.delete(settling));
+    this.pendingRequests++;
+    void settling.finally(() => {
+      if (--this.pendingRequests > 0) return;
+      for (const idle of this.requestsIdle.splice(0)) idle();
+    });
+  }
+  /** Resolves once none of its dispatched requests is left (at once when none is). */
+  requestsSettled(): Promise<void> {
+    return this.pendingRequests === 0 ? Promise.resolve() : new Promise<void>((resolve) => { this.requestsIdle.push(resolve); });
   }
   /** Calls into the plugin's code under this generation, still running. */
   inFlight = 0;
@@ -3749,13 +3760,14 @@ export class PluginHost {
    */
   private finishedAndSettled(gen: Generation): Promise<void> {
     return new Promise<void>((resolve) => {
-      gen.onFinish(() => {
-        const pending = [...gen.dispatching];
-        if (pending.length === 0) return resolve();
+      // Looked at once every finisher has run (a microtask after them, whichever of them called this): `ctx.net`'s own
+      // closes the bodies still open then. Nothing is admitted after the finish, so none left means none to come.
+      gen.onFinish(() => queueMicrotask(() => {
+        if (gen.dispatching === 0) return resolve();
         let bound: ReturnType<typeof setTimeout> | undefined;
         const capped = new Promise<void>((done) => { bound = setTimeout(done, NET_TIMEOUT_MAX_MS); bound.unref?.(); });
-        void Promise.race([Promise.allSettled(pending), capped]).then(() => { clearTimeout(bound); resolve(); });
-      });
+        void Promise.race([gen.requestsSettled(), capped]).then(() => { clearTimeout(bound); resolve(); });
+      }));
     });
   }
 

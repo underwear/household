@@ -475,7 +475,7 @@ describe("the generation's end", () => {
     expect(dials).toHaveLength(1);
   });
 
-  test("a body's cancellation counts among the requests in flight until its transport let it go: the finish's, and the plugin's own", async () => {
+  test("a dial counts among the requests in flight until its transport let it go: its answer's body read, or its cancellation done (the finish's, the plugin's)", async () => {
     /** A response whose first chunk comes at once, then nothing; its cancellation done only once `done` is called. */
     const slowly = () => {
       const cancel = Promise.withResolvers<void>();
@@ -486,32 +486,65 @@ describe("the generation's end", () => {
       }));
       return { fetch, cancelled, done: () => cancel.resolve() };
     };
-    // The generation's finish closes a body being read: its lock-holder's wait covers that cancellation to its end.
+    // The generation's finish closes a body being read: the dial counts until that cancellation is done.
     const finish = slowly();
     const ending = net({ fetch: finish.fetch });
     const reader = (await ending.fetch("https://api.example.org/stream")).body!.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
-    await waitFor(() => ending.gen.dispatching.size === 0); // the exchange's head settled
+    expect(ending.gen.dispatching).toBe(1); // its head came, its body is still open
     ending.gen.end();
     await waitFor(() => finish.cancelled.asked === 1);
     await Bun.sleep(50);
-    expect(ending.gen.dispatching.size).toBe(1);
+    expect(ending.gen.dispatching).toBe(1);
     finish.done();
-    await waitFor(() => ending.gen.dispatching.size === 0);
+    await waitFor(() => ending.gen.dispatching === 0);
 
     // The plugin cancelling a body itself, its generation alive: the same until the transport let it go.
     const own = slowly();
     const live = net({ fetch: own.fetch });
     const response = await live.fetch("https://api.example.org/stream");
-    await waitFor(() => live.gen.dispatching.size === 0);
     const cancelling = response.body!.cancel();
     await waitFor(() => own.cancelled.asked === 1);
     await Bun.sleep(50);
-    expect(live.gen.dispatching.size).toBe(1);
+    expect(live.gen.dispatching).toBe(1);
     own.done();
     await cancelling;
-    await waitFor(() => live.gen.dispatching.size === 0);
+    await waitFor(() => live.gen.dispatching === 0);
     live.gen.end();
+
+    // A body read to its end, and a failed dial: over at once.
+    const read = net();
+    expect(await (await read.fetch("https://api.example.org/echo")).json()).toMatchObject({ method: "GET" });
+    await waitFor(() => read.gen.dispatching === 0);
+    const failed = net({ fetch: () => Promise.reject(new Error("reset")) });
+    await rejection(failed.fetch("https://api.example.org/echo"));
+    expect(failed.gen.dispatching).toBe(0);
+    read.gen.end(); failed.gen.end();
+  });
+
+  test("an answer that comes after the finish closed its dial (a dialer that ignored the abort) counts until its body is let go", async () => {
+    const head = Promise.withResolvers<void>();
+    const cancel = Promise.withResolvers<void>();
+    const cancelled = { asked: 0 };
+    let dialed = false;
+    const late = net({
+      fetch: async () => {
+        dialed = true;
+        await head.promise; // its abort ignored
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(encoder.encode("late")); }, cancel() { cancelled.asked++; return cancel.promise; } }));
+      },
+    });
+    const fetching = late.fetch("https://api.example.org/stream");
+    await waitFor(() => dialed);
+    late.gen.end();
+    expect(late.gen.dispatching).toBe(1); // the dial, still on its way
+    head.resolve();
+    expect(await rejection(fetching)).toBe("plugin Fixture is turned off"); // the plugin never gets it
+    await waitFor(() => cancelled.asked === 1); // its body let go at once
+    await Bun.sleep(50);
+    expect(late.gen.dispatching).toBe(1);
+    cancel.resolve();
+    await waitFor(() => late.gen.dispatching === 0);
   });
 
   test("closes an open socket, and tells its listeners nothing after", async () => {

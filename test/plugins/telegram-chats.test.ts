@@ -106,6 +106,8 @@ test("a watch ends at its time or once it read as many updates as it may; one no
   let seen: string[] = [];
   expect(await watch(TOKEN, { signal: new AbortController().signal, timeoutMs: 5000, maxUpdates: 3, seen: (chats) => (seen = chats.map((chat) => chat.title)) })).toBe("full");
   expect(seen).toEqual(["G2", "G1", "G0"]);
+  // Not told when its reads settle (no `settled`): confirmed before it returned.
+  expect(api.sent("getUpdates").at(-1)).toMatchObject({ timeout: 0, limit: 1 });
   expect(api.sent("getUpdates").filter((call) => call.timeout !== 0).at(-1)).toMatchObject({ limit: 3 });
 });
 

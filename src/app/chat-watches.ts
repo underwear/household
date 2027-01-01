@@ -16,6 +16,11 @@ const KEPT_MS = 5 * 60_000;
 /** How many lists are kept at once (the oldest goes for a new one), and how many chats one shows. */
 const MAX_WATCHES = 8;
 const MAX_LISTED = 50;
+/**
+ * At a stop, the most it waits for the watches that ended to be let go (their last confirmation to the messenger among
+ * it: Telegram's takes 5 s at most) before the plugins stop: past it, a confirmation still on its way is given up.
+ */
+export const STOP_SETTLE_MS = 6_000;
 
 /**
  * Where a list's chats come from, and whether it goes on: `watching`, its own reads of the bot's updates (nothing
@@ -62,6 +67,8 @@ export interface ChatWatchDeps {
   releaseCapMs?: number;
   /** How often what nobody asks about is swept (tests: shorter). */
   sweepMs?: number;
+  /** The most a stop waits for ended watches to be let go (`STOP_SETTLE_MS` unless given: a test's). */
+  stopSettleMs?: number;
 }
 
 /** A bot to list the chats of: its token (kept only while it is read), its bot (`channelBotKey`), its messenger, how its kind watches one. */
@@ -100,6 +107,12 @@ interface Watch {
  */
 export class ChatWatches {
   private readonly watches = new Map<string, Watch>();
+  /**
+   * The hand-offs of watches that ended, until their bot goes (their reads let go by their transport, or the cap): a
+   * stop waits for them, bounded (`STOP_SETTLE_MS`), so a last confirmation still on its way reaches the messenger
+   * while its plugin still runs.
+   */
+  private readonly releasing = new Set<Promise<void>>();
   private readonly now: () => number;
   private readonly sweeper: ReturnType<typeof setInterval>;
 
@@ -158,9 +171,19 @@ export class ChatWatches {
     if (this.watches.get(id)?.house === house) await this.end(id);
   }
 
+  /**
+   * Ends every list, then waits for the watches that ended (these and those before) to be let go, for at most
+   * `STOP_SETTLE_MS`: what a plugin still sends as its watch ends (Telegram's last confirmation) goes out before the
+   * plugins stop, and a transport that never lets go holds the stop no longer than that.
+   */
   async stopAll(): Promise<void> {
     clearInterval(this.sweeper);
     await Promise.all([...this.watches.keys()].map((id) => this.end(id)));
+    if (this.releasing.size === 0) return;
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    const capped = new Promise<void>((resolve) => { bound = setTimeout(resolve, this.deps.stopSettleMs ?? STOP_SETTLE_MS); bound.unref?.(); });
+    await Promise.race([Promise.all([...this.releasing]), capped]);
+    clearTimeout(bound);
   }
 
   private read(watch: Watch, watcher: WatchChats, release: () => void): void {
@@ -187,7 +210,8 @@ export class ChatWatches {
       const capMs = this.deps.releaseCapMs ?? NET_TIMEOUT_MAX_MS;
       let bound: ReturnType<typeof setTimeout> | undefined;
       const capped = new Promise<void>((resolve) => { bound = setTimeout(resolve, capMs); bound.unref?.(); });
-      void Promise.race([(settling ?? Promise.resolve()).then(() => undefined, () => undefined), capped]).then(() => { clearTimeout(bound); release(); });
+      const handedOn: Promise<void> = Promise.race([(settling ?? Promise.resolve()).then(() => undefined, () => undefined), capped]).then(() => { clearTimeout(bound); release(); this.releasing.delete(handedOn); });
+      this.releasing.add(handedOn);
     });
   }
 

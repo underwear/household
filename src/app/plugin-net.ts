@@ -137,14 +137,24 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     try { return scope.redact(text); } catch { return `plugin ${scope.label} could not reach a host`; }
   };
   /**
-   * `cancelling`, a response body's cancellation under way (the plugin's, a redirect's, a cap's or the generation's
-   * finish), told to the host among the requests in flight (`inFlight`) until the transport has let it go: a bot's lock
-   * never goes while the body's connection may still be read.
+   * One dial's lifetime, told to the host among the requests in flight (`inFlight`) from the dial on: over once its
+   * transport let it go, whatever came first (its failure, its answer's body read to its end, or cancelled, by the
+   * plugin, a redirect, the size cap or the generation's finish, and that cancellation done). A bot's lock never goes
+   * while a connection of it may still be read, a late answer to a dial the finish already gave up on included.
    */
-  const letGo = (cancelling: Promise<unknown>): Promise<void> => {
-    const settling = cancelling.then(() => undefined, () => undefined);
-    scope.inFlight?.(settling);
-    return settling;
+  const lifetime = () => {
+    const over = Promise.withResolvers<void>();
+    scope.inFlight?.(over.promise);
+    let done = false;
+    return {
+      /** Over now, or once `cancelling` settles. */
+      end(cancelling?: Promise<unknown>): Promise<void> {
+        if (done) return cancelling ? cancelling.then(() => undefined, () => undefined) : Promise.resolve();
+        done = true;
+        if (!cancelling) { over.resolve(); return Promise.resolve(); }
+        return cancelling.then(() => undefined, () => undefined).then(() => over.resolve());
+      },
+    };
   };
   const fail = (text: string) => new HouseholdError(words(`plugin ${scope.label} ${text}`));
   const refuse = (text: string) => { scope.ledger.refused++; return fail(text); };
@@ -269,6 +279,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         let response: Response;
         /** The failure a retry is for: told as it is when the retry is not dialed after all (too little time left). */
         let first: unknown;
+        let answerLife!: ReturnType<typeof lifetime>;
         for (;;) {
           // Every attempt, its retry too, checked as the first was: the host declared, its addresses screened now (an
           // address that has become this machine's own, or private, since the first is refused), within the time.
@@ -285,12 +296,12 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
           scope.dispatched?.();
           const before = progress.reached;
           progress.reached = true;
+          const life = lifetime();
           const dialing = io.dialer.fetch(pinned, request);
-          scope.inFlight?.(dialing.then(() => undefined, () => undefined));
           try {
             response = await dialing;
-            break;
           } catch (error) {
+            void life.end();
             const unsent = unsentDial(error);
             if (unsent) progress.reached = before;
             // Once, and only for what cannot do harm twice: nothing of it was written, or its plugin says it may go twice.
@@ -301,15 +312,24 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
             retried = true;
             first = error;
             try { await pause(Math.random() * NET_RETRY_JITTER_MS, controller.signal); } catch { throw stopped(undefined); }
+            continue;
           }
+          // An answer to a dial the generation's finish has already closed (a dialer that ignored its abort): its body let
+          // go at once, the dial's lifetime over only once that cancellation is done.
+          if (ended) {
+            void life.end(response.body ? response.body.cancel() : undefined);
+            throw off();
+          }
+          answerLife = life;
+          break;
         }
         const location = response.headers.get("location");
         const next = redirectedMethod(response.status, method);
         // A stream is never sent twice: a redirect that would send it again is given back, as one past `follow` is.
         if (hop >= follow || !isRedirectStatus(response.status) || location === null || (next.keepBody && body instanceof ReadableStream)) {
-          return tracked(response, target, controller, release, stopped, maxBytes, (fn) => { closeBody = fn; });
+          return tracked(response, target, controller, release, stopped, maxBytes, (fn) => { closeBody = fn; }, answerLife);
         }
-        if (response.body) await letGo(response.body.cancel());
+        await answerLife.end(response.body ? response.body.cancel() : undefined);
         const to = checked(outboundTarget(location, "https:", target.url));
         method = next.method;
         if (!next.keepBody) { body = null; dropBodyHeaders(headers); }
@@ -327,12 +347,12 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
    * The response as the plugin gets it: its body read through the host, so the generation's end closes it (a read under
    * way fails with the off words), and the request is let go once the body is read, cancelled or failed.
    */
-  function tracked(response: Response, target: OutboundTarget, abort: AbortController, release: () => void, stopped: (error: unknown) => unknown, maxBytes: number, onClose: (close: () => void) => void): Response {
+  function tracked(response: Response, target: OutboundTarget, abort: AbortController, release: () => void, stopped: (error: unknown) => unknown, maxBytes: number, onClose: (close: () => void) => void, life: ReturnType<typeof lifetime>): Response {
     const init = { status: response.status, statusText: response.statusText, headers: response.headers };
     const source = response.body;
     let out: Response;
     if (!source || NULL_BODY.has(response.status)) {
-      if (source) void letGo(source.cancel());
+      void life.end(source ? source.cancel() : undefined);
       release();
       out = new Response(null, init);
     } else {
@@ -344,31 +364,32 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         async pull(controller) {
           try {
             const { done, value } = await reader.read();
-            if (done) { release(); controller.close(); return; }
+            if (done) { release(); void life.end(); controller.close(); return; }
             read += value.byteLength;
             if (read > maxBytes) {
               // Counted as the plugin reads it, decompressed: what it would hold in memory.
               release();
               controller.error(fail(`could not read ${target.authority}: its answer is larger than ${maxBytes} bytes`));
               abort.abort();
-              void letGo(reader.cancel());
+              void life.end(reader.cancel());
               return;
             }
             controller.enqueue(value);
           } catch (error) {
             release();
+            void life.end();
             controller.error(stopped(error));
           }
         },
         cancel(reason) {
           release();
           abort.abort();
-          return letGo(reader.cancel(reason));
+          return life.end(reader.cancel(reason));
         },
       });
       onClose(() => {
         try { sink?.error(new HouseholdError(scope.offWords())); } catch { /* already closed */ }
-        void letGo(reader.cancel());
+        void life.end(reader.cancel());
       });
       out = new Response(stream, init);
     }

@@ -1272,15 +1272,17 @@ bot the registry can't tell (an id over 20 digits) is unavailable with words, an
 source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). With the disable protocol of P6.3b, the provider
 goes at step 1 (`disabling`: its generation ends, `inboxSourcesChanged` fires from `markOrigins("hold")` there), so the
 kind gate and the administrative stop act at step 1; its bots' locks are let go at the finish (step 6, outside the reload
-queue), and only once the requests it dispatched have settled (`Generation.dispatching`: each exchange with the dialer,
-and each cancellation of a response's body until it is done, the finish's own included); an async timer's failure
+queue), and only once the requests it dispatched have settled (`Generation.dispatching`, a count: each dial from its start to
+its answer's end, its body read or its cancellation done, the finish's own and a late answer's included; looked at once
+every finisher has run, so the order of the host's cleanup does not matter); an async timer's failure
 counts only for the live run it came from. A lock's letting go the plugin calls is honoured only while its generation
 lives; from its end on the host's release at the finish is the only one. Every reader of a Telegram bot (its channels'
 poller, the setup's wait, a list of its groups) hands the bot on through one helper (`src/plugins/telegram/release.ts`):
 once its requests have been let go by their transport (`BotApi.settled`, the answer's body included) or at the cap
 (`NET_TIMEOUT_MAX_MS`), never earlier, in the background, off the reload and stop paths. A list of its groups confirms
 its last read as it ends in that background wait too (the cap counting from its end), so a confirmation slow to let go
-never holds up the form's close or a stop. A list of chats tells core when
+never holds up the form's close; a stop waits for those hand-offs before the plugins stop, at most `STOP_SETTLE_MS`
+(`ChatWatches.stopAll`), so the confirmation still goes out. A list of chats tells core when
 (`WatchChats` option `settled`), and core hands the lock it held for the list on then (`ChatWatches`, bounded by the
 same cap); should the plugin's run end first, the host's word counts (its finish, then what it dispatched settled). Its skill `household-telegram-widgets` (with its
 `assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
