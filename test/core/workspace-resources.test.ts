@@ -8,6 +8,9 @@ test("pet reservations survive pause, helpers share both dimensions, runtime pet
   expect(() => assertWorkspaceCapacity(house, helpers, { cpus: 3, memoryMiB: 1024 })).not.toThrow();
   expect(() => assertWorkspaceCapacity(house, helpers, { cpus: 4, memoryMiB: 512 })).toThrow("available 3 vCPU");
   expect(() => assertWorkspaceCapacity(house, helpers, { cpus: 1, memoryMiB: 2048 })).toThrow("Workspace resource budget exceeded");
+  // A bot is pointed at its tool; the owner (their own start) at the Resources page, never at a bot's tool (QA m4).
+  expect(() => assertWorkspaceCapacity(house, helpers, { cpus: 1, memoryMiB: 2048 })).toThrow("close a sideworker or scout; use workspace_resources for allocations.");
+  expect(() => assertWorkspaceCapacity(house, helpers, { cpus: 1, memoryMiB: 2048 }, true)).toThrow("close a sideworker or scout; the workspace's Resources page shows what holds it.");
   expect(() => assertWorkspaceCapacity(house, [], { cpus: 0, memoryMiB: 1024 })).toThrow();
 });
 

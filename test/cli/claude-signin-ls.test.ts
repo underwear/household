@@ -15,6 +15,10 @@ test("a sign-in's words: whose and until when, or why withheld with its repair",
   expect(signinWords(base, now)).toStartWith("signed in: owner@example.org · Example Org · max, token until ");
   expect(signinWords({ ...base, endsAt: now - 1 }, now)).toEndWith("its sign-in has ended: sign in again");
   expect(signinWords({ ...base, withheld: "mismatch", problem: "its sign-in data doesn't match the key: sign in again (x)" }, now)).toBe("! its sign-in data doesn't match the key: sign in again (x)");
+  // In English, its date and zone (QA m6): «sign in again by 20 Jan 2027» (a day in the CLI's zone, never «2027-01-20»).
+  expect(signinWords(base, now)).toMatch(/, sign in again by \d{1,2} Jan 2027$/);
+  // A finite expiry past what a Date holds (GPT 6): `house ls` still lists it, with the fallback, never a RangeError.
+  expect(signinWords({ ...base, expiresAt: 8_640_000_000_000_001, endsAt: null }, now)).toBe("signed in: owner@example.org · Example Org · max, token until an unknown time");
 });
 
 test("house ls with Household running: a v0.26 key's generated note shows as the fixed note, its sign-in's line from the daemon; a mismatched one says why", async () => {

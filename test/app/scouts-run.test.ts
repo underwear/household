@@ -45,7 +45,7 @@ function fixture({ run = true, extra = {} }: { run?: boolean; extra?: Partial<Sc
       if (card.text.includes("wants to run a scout")) { launches.push(card.text); if (run) { resolve("yes"); return; } }
       cards.push({ text: card.text, resolve }); signal.addEventListener("abort", () => resolve(undefined));
     }),
-    harness: () => harness, access: { eligible: (h, name, s) => access.eligible(h, name, s), allowed: (h, s) => access.allowed(h, s) },
+    harness: () => harness, access: { eligible: (h, name, s, owner) => access.eligible(h, name, s, owner), allowed: (h, s) => access.allowed(h, s) },
     prepare: async (r, decision) => { prepared.push({ decision }); return { definition: r.scout, parent: r.parent, homePath: "/tmp/run", skillsPath: "/tmp/skills", instructions: "", image: decision.image, network: { kind: "allowlist", allow: decision.network.entries.map((entry) => ({ ...entry })) }, gatewaySecrets: decision.secrets.filter((grant) => grant.hosts.length).map((grant) => ({ name: grant.name, hosts: grant.hosts, header: grant.header, env: grant.env, placeholder: `household-secret-${grant.name}`, binding: grant.binding })) }; },
     launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {},
     notice: async (_r, text) => { notices.push(text); }, send: (_h, pet, text) => { sent.push({ pet, text }); },
@@ -113,7 +113,16 @@ test("secrets: only names the owner allowed for scouts, with the binding they al
   access.set("work", house.secrets!.at(-1)!, true);
   await expect(scouts.spawn(parent, { task: "x", network: "open", secrets: ["github", "other"] })).rejects.toThrow("github and other use the same variable GITHUB_TOKEN");
   // The owner's own start goes through the same checks.
-  await expect(scouts.ownerSpawn("work", { task: "x", network: "open", secrets: ["stripe"] })).rejects.toThrow("has not allowed scouts to use stripe");
+  // The owner's own start goes through the same checks, said to the owner (QA m4): never "your human".
+  await expect(scouts.ownerSpawn("work", { task: "x", network: "open", secrets: ["stripe"] })).rejects.toThrow("secrets: scouts may not use stripe: allow it in Secrets → Scouts may use (house secret scouts work stripe on)");
+  await expect(scouts.ownerSpawn("work", { task: "x", network: "open", secrets: ["stripe"] })).rejects.not.toThrow("your human");
+  // Its data in its network, or no harness chosen: in the owner's words too; a bot's own start keeps its words.
+  await expect(scouts.ownerSpawn("work", { task: "x", network: ["andorra.example.com"], values: { city: "andorra" } })).rejects.toThrow("data: value 1 is also in the network: the run's record keeps its hosts, never its data; leave it out of one of them");
+  const agent = house.scoutAgent;
+  delete house.scoutAgent;
+  await expect(scouts.ownerSpawn("work", { task: "x", network: "open" })).rejects.toThrow("No harness is chosen for scouts yet: choose one in Scouts → Settings (house scout settings)");
+  await expect(scouts.spawn(parent, { task: "x", network: "open" })).rejects.toThrow("Your human has not chosen a harness for scouts yet");
+  house.scoutAgent = agent;
   await scouts.stop();
 });
 
@@ -177,7 +186,7 @@ test("the Run card (amendment 2): network entries with port and reach, the provi
     [
       "🔒 Network: only <code>api.github.com:443 (public)</code>",
       "Also always, its harness's provider: <code>api.anthropic.com:443 (public)</code>, <code>statsig.anthropic.com:443 (public)</code>",
-      "🧰 Image: Claude Code image (v0.29.0 · <code>sha256:0123456789ab</code>) · runs on opus · 2 vCPU · 2 GiB",
+      "🧰 Image: Claude Code image (v0.29.0 · <code>sha256:0123456789ab</code>) · runs on Claude Code · opus · 2 vCPU · 2 GiB",
       "🔑 Secrets, filled in on their hosts: <code>github</code> → <code>api.github.com:443</code> (authorization); <code>anthropic-extra</code> → <code>api.anthropic.com:443</code> (x-extra)",
       "⚠️ <code>github</code> won't be filled in on <code>uploads.github.com:443</code>: not in its network",
       "Data from parent: <code>ticket</code> (5 characters) · total 5 characters",
@@ -225,6 +234,17 @@ test("the card's conditional lines: real secrets on the open internet, long data
   expect(scouts.list("work").length - before).toBeLessThanOrEqual(1);
   const card = (task: string) => runCard({ pet: "parent", decision: { task, network: { mode: "open", entries: [] }, providers: [], secrets: [], values: [], valuesDigest: "", agent: { agent: "a", key: "k" }, resources: { cpus: 1, memoryMiB: 512 }, image, report: "owner", channel: "c", origin: "o", publicOrigin: "p", place: "p", placement: "thread" } });
   expect(() => card("x".repeat(70_000))).toThrow("Too long to review here; nothing was done.");
+  // QA m1: data alone has no hosts: warned as data that can go anywhere, never as secrets on their hosts.
+  const decision = (over: Partial<ScoutDecision>): ScoutDecision => ({ task: "t", network: { mode: "open", entries: [] }, providers: [], secrets: [], values: [], valuesDigest: "", agent: { agent: "codex-app-server", key: "k" }, resources: { cpus: 2, memoryMiB: 2048 }, image, report: "owner", channel: "c", origin: "o", publicOrigin: "p", place: "p", placement: "thread", ...over });
+  const dataOnly = runCard({ pet: "parent", decision: decision({ values: [{ name: "passport", size: 9 }] }) });
+  expect(dataOnly).toContain("⚠️ Data from parent on the open internet: a tricked scout can send it anywhere.");
+  expect(dataOnly).not.toContain("Real secrets");
+  expect(runCard({ pet: "parent", decision: decision({ network: { mode: "limited", entries: [] }, values: [{ name: "passport", size: 9 }] }) })).not.toContain("on the open internet");
+  expect(runCard({ pet: "parent", decision: decision({}) })).not.toContain("on the open internet");
+  expect(scouts.list("work")[0]!.runtime).toBe("Claude Code · opus · 2 vCPU · 2 GiB"); // `house scout status`'s "runs on"
+  // QA m12: the harness as people call it, never its id; its id only when no name is known.
+  expect(runCard({ pet: "parent", decision: decision({}), harness: "Codex" })).toContain("runs on Codex · 2 vCPU · 2 GiB");
+  expect(runCard({ pet: "parent", decision: decision({}) })).toContain("runs on codex-app-server · 2 vCPU · 2 GiB");
   await scouts.stop();
 });
 
@@ -400,7 +420,8 @@ test("values go into the VM after it is ready and before anything else reaches i
   const order: string[] = [];
   const f = fixture({ extra: { ready: async () => { order.push("ready"); return true; }, secret: async (_r, key) => { order.push(`value ${key}`); }, notice: async (_r, text) => { if (text.includes("is ready")) order.push("ready notice"); }, send: (_h, pet) => { order.push(pet === "parent" ? "to its bot" : "task"); } } });
   await f.scouts.spawn(parent, { task: "Find a route", network: "open", values: { city: "Andorra", date: "tomorrow" } }); await settle();
-  expect(order).toEqual(["ready", "value city", "value date", "ready notice", "task"]);
+  // Its bot is told it is starting as Run is pressed (QA m2), before anything of it is made.
+  expect(order).toEqual(["to its bot", "ready", "value city", "value date", "ready notice", "task"]);
   await f.scouts.stop();
 });
 
@@ -644,6 +665,10 @@ test("an approved run getting its image ready reads as preparing (its record sti
   expect(f.scouts.live("work", id)).toEqual({ stage: "preparing" });
   expect(runView(r, f.scouts.live("work", id))).toMatchObject({ status: "waiting_approval", stage: "preparing" });
   expect((f.scouts.status(parent, id) as { stage?: string }).stage).toBe("preparing");
+  // QA m2: its bot reads it as preparing too, never as waiting for its human's Run; and is told it is starting.
+  expect(f.scouts.status(parent, id).status).toBe("preparing");
+  expect(f.scouts.running(parent).map((each) => each.status)).toEqual(["preparing"]);
+  expect(f.sent.filter((each) => each.pet === "parent").map((each) => each.text)).toEqual([`Household: scout ${id} is starting: your human pressed Run, and it is getting ready. You hear when it ends; scout_status says how it goes meanwhile. This is an internal notice, not a message from your human.`]);
   await expect(f.scouts.send(parent, id, "one more thing")).rejects.toThrow("Scout is still starting: your human pressed Run and it is getting ready");
   expect(rewrites.at(-1)).toContain("⏳ Getting its image ready…");
   waits[0]!.reject(new Error("could not download the standard scout image")); await settle();
@@ -656,6 +681,8 @@ test("an approved run getting its image ready reads as preparing (its record sti
   const pending = await g.scouts.spawn(parent, { task: "Wait", network: "open" }); await settle();
   expect(g.scouts.live("work", pending.id)).toEqual({});
   await expect(g.scouts.send(parent, pending.id, "x")).rejects.toThrow("your human has not pressed Run");
+  expect(g.scouts.status(parent, pending.id).status).toBe("waiting_approval");
+  expect(g.sent.filter((each) => each.pet === "parent")).toEqual([]); // not told it is starting before its Run
   await f.scouts.stop(); await g.scouts.stop();
 });
 

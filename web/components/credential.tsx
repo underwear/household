@@ -1,6 +1,7 @@
 import { credentialDates as datesIn, credentialWords, type CredentialView } from "../../src/core/credentials";
+import { dayWords } from "../../src/core/when";
 
-const day = (at: number) => new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+const day = (at: number) => dayWords(at);
 
 /** When a value was added and last replaced, in words («added 3 Dec 2026 · replaced 10 Dec 2026»); empty when not known. */
 export function credentialDates(createdAt: number | null, updatedAt: number | null): string {

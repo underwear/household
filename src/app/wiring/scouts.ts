@@ -78,7 +78,7 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
     ...(wiring.image?{image:wiring.image}:{}),
     ...(wiring.imageReady?{imageReady:wiring.imageReady}:{}),
     ...(wiring.gate?{gate:wiring.gate}:{}),...(wiring.open?{open:wiring.open}:{}),...(wiring.drop?{drop:wiring.drop}:{}),
-    access: { eligible: (house,name,secret)=>wiring.access.eligible(house,name,secret), allowed: (house,secret)=>wiring.access.allowed(house,secret) },
+    access: { eligible: (house,name,secret,owner)=>wiring.access.eligible(house,name,secret,owner), allowed: (house,secret)=>wiring.access.allowed(house,secret) },
     prepare: async (run,decision,prepared)=>{
       // A workspace paused, or one its config as read now would pause, gets nothing prepared.
       const current=await config.load();

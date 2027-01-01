@@ -123,10 +123,12 @@ export async function publishedScoutLock(version: string, downloads: string, fet
 const short = (digest: string) => `${digest.slice(0, 19)}…`;
 
 /** One scout image in words: whether it is fine (`ok`) and what to know. */
-export function scoutImageStatusLine({ harness, source, state }: ImageStatus<ScoutImageSource>): { ok: boolean; text: string } {
+export function scoutImageStatusLine({ harness, source, state }: ImageStatus<ScoutImageSource>): { ok: boolean; text: string; warning?: true } {
   const what = `standard scout image of ${harness}`;
   if (source.kind === "unavailable") return { ok: false, text: `${what}: ${source.reason}` };
-  if (source.kind === "build") return { ok: true, text: `${what}: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)` };
+  // A checkout's: nothing to download or verify, and whether it can be built is Docker's to say when it is: a line to
+  // know, never a tick (`house images pull` does not build it).
+  if (source.kind === "build") return { ok: true, warning: true, text: `${what}: not pinned in this development checkout, so it is built here with Docker on first use (or ahead of a run while some workspace has scouts on); until then it is not ready, and \`house images pull\` does not build it` };
   const pinned = `${what}: pinned ${short(source.pin.manifest)}, built ${source.pin.builtAt.slice(0, 10)} on ${short(source.pin.parent.slice(source.pin.parent.indexOf("@") + 1))}`;
   if (state === "verified") return { ok: true, text: `${pinned}, downloaded and verified` };
   if (state === "absent") return { ok: true, text: `${pinned}, not downloaded yet: downloaded and verified ahead of a run while some workspace has scouts on, or when a scout needs it (or now: \`house images pull\`)` };

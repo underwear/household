@@ -8,6 +8,7 @@ import type { ChatAgent } from "./chat-list";
 import { ChatMessage, LocalMessage } from "./chat-message";
 import { ChatSession, isSecretCommand, isSecretDraft, type ChatSessionState, type LocalBubble } from "./chat-session";
 import { Link } from "./link";
+import { ChatScroll, domScrollBox } from "./chat-scroll";
 import { secretCommandShape } from "../../src/core/secret-command";
 
 /**
@@ -169,6 +170,36 @@ export function attachSession(session: ChatSession, around: SessionSurroundings)
   };
 }
 
+/** What `followContent` needs of the page's observers (the real ones in the page; fakes in a test). */
+export interface ContentObservers {
+  resize: (changed: () => void) => { observe(target: Element): void; disconnect(): void };
+  children: (changed: () => void) => { observe(target: Node, options: { childList: true }): void; disconnect(): void };
+}
+
+/**
+ * Calls `grew` whenever what `box` (the chat's log) holds may have changed its height after it was laid out: a
+ * message's markdown rendered later (the renderer's worker), a card's buttons, an image. Each child of the box is
+ * watched for its size, and children added or removed are watched from then on. Returns what stops it.
+ */
+export function followContent(box: Pick<HTMLElement, "children">, grew: () => void, observers: ContentObservers): () => void {
+  const sizes = observers.resize(grew);
+  const watch = () => {
+    sizes.disconnect();
+    for (const child of Array.from(box.children)) sizes.observe(child);
+    grew();
+  };
+  const children = observers.children(watch);
+  children.observe(box as unknown as Node, { childList: true });
+  watch();
+  return () => { sizes.disconnect(); children.disconnect(); };
+}
+
+/** The page's own observers, when it has them. */
+const PAGE_OBSERVERS = (): ContentObservers | undefined => typeof ResizeObserver === "undefined" || typeof MutationObserver === "undefined" ? undefined : {
+  resize: (changed) => new ResizeObserver(changed),
+  children: (changed) => new MutationObserver(changed),
+};
+
 /** One session per bot, opened while its chat is shown and closed when it goes or another bot opens. */
 function useChatSession(house: string, bot: string, notify: (text: string, warning?: boolean) => void): { session?: ChatSession; state?: ChatSessionState } {
   const [session, setSession] = useState<ChatSession>();
@@ -224,19 +255,20 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
   const { session, state } = useChatSession(house, agent.name, notify);
   const after = <T,>(done: Promise<T> | undefined) => { void done?.finally(() => onChanged?.()); return done; };
   const log = useRef<HTMLDivElement>(null);
-  const atBottom = useRef(true);
   const count = state?.entries.length ?? 0;
   const newest = state?.entries.at(-1)?.id;
+  const oldest = state?.entries[0]?.id;
   const local = state?.local.length ?? 0;
-  // Keep to the newest while the owner is there; an earlier page loaded above keeps what is on screen in place.
-  const height = useRef(0);
-  useLayoutEffect(() => {
-    const box = log.current;
-    if (!box) return;
-    if (atBottom.current) box.scrollTop = box.scrollHeight;
-    else if (box.scrollHeight > height.current && box.scrollTop < 40) box.scrollTop += box.scrollHeight - height.current;
-    height.current = box.scrollHeight;
-  }, [count, newest, local, state?.live?.typing, state?.live?.status?.ref]);
+  // Its scrolling (`ChatScroll`): at the newest message while the owner is there; never moved once they read back.
+  const scroll = useRef<ChatScroll>(undefined);
+  const scrolling = () => (scroll.current ??= log.current ? new ChatScroll(domScrollBox(log.current)) : undefined);
+  useLayoutEffect(() => { scrolling()?.changed(); }, [count, newest, oldest, local, state?.live?.typing, state?.live?.status?.ref]);
+  // Messages grow after they are first laid out (their markdown renders later): told as any change of the content.
+  useEffect(() => {
+    const box = log.current, observers = PAGE_OBSERVERS();
+    if (!box || !observers) return;
+    return followContent(box, () => scrolling()?.changed(), observers);
+  }, []);
   const notice = botNotice(pet);
   const working = state?.live?.status?.view.state === "working" ? state.live.status : undefined;
   const stop = working?.view.state === "working" ? working.view.stop : undefined;
@@ -262,7 +294,7 @@ export function ChatThread({ house, agent, pet, emoji, emojiOf, renderer, notify
         </div>
       )}
       <div ref={log} className="chat-log" role="log" aria-live="polite" aria-label={`Messages with ${agent.title}`}
-        onScroll={(event) => { const box = event.currentTarget; atBottom.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40; }}>
+        onScroll={() => scrolling()?.scrolled()}>
         {state?.more && (
           <button type="button" className="btn small chat-earlier" disabled={state.loadingEarlier} onClick={() => void session?.loadEarlier()}>
             {state.loadingEarlier ? "Loading…" : "Load earlier"}

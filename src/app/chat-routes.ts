@@ -8,6 +8,7 @@ import { HouseholdError } from "../core/errors";
 import { petTitle, type House } from "../core/household";
 import { parseId } from "../core/ids";
 import type { ChatRecord } from "../core/message";
+import type { ScoutRun } from "../core/scouts";
 import { NotFoundError } from "../infra/config-store";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ChatIds, ChatRecords } from "../infra/sqlite-store";
@@ -33,6 +34,12 @@ const MAX_TEXT = 32768;
 
 /** A scout run that has ended: its web chat stays readable, never writable. */
 export interface EndedRun { name: string; title: string; emoji: string; parent: string }
+
+/** A workspace's scout runs that ended, as the web chat names them: each by its title and number, under the bot that called it. */
+export function endedRunsOf(runs: readonly Pick<ScoutRun, "id" | "status" | "scout" | "number" | "parent" | "definition">[]): EndedRun[] {
+  return runs.filter((run) => ["done", "failed", "cancelled"].includes(run.status))
+    .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent }));
+}
 
 export interface ChatRoutesDeps {
   chat: Pick<Chat, "chatAgents" | "hostWrite" | "hostPress" | "hostLive" | "liveCard" | "trustOf" | "builtinChannel" | "homeIsBuiltin">;
@@ -191,7 +198,15 @@ export function chatRoutes(deps: ChatRoutesDeps) {
       const role = roleOf(pet), { parent } = profileOf(pet);
       return { name: pet.name, title: text(petTitle(pet)), emoji: text(pet.emoji ?? DEFAULT_PET_EMOJI), role, ...(parent !== undefined ? { parent } : {}), incarnation: deps.records.incarnations.current(house, pet.name)?.id ?? null };
     });
-    const ended = endedRuns.map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
+    // Listed only when its thread opened here: it has history in the web chat (its card is the first of it). A run that
+    // ended before its thread opened (Run refused, its image or VM never made) has nothing to read; one whose thread
+    // opened before a later failure stays readable.
+    const web = deps.chat.builtinChannel(house);
+    const opened = (name: string) => {
+      const floor = deps.records.incarnations.historyFloor(house, name);
+      return !!web && floor !== undefined && deps.records.botRecords(house, name, web.id, { floor, limit: 1 }).records.length > 0;
+    };
+    const ended = endedRuns.filter((run) => opened(run.name)).map((run) => ({ name: run.name, title: text(run.title), emoji: text(run.emoji), role: "scout" as const, parent: run.parent, incarnation: null, ended: true as const }));
     return { agents: [...agents, ...ended] };
   }
 

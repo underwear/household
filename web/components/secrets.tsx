@@ -6,7 +6,7 @@ import { DEFAULT_SECRET_HEADER, SECRET_MOVED, SECRET_PRESETS, envProblem, secret
 import { covers, parseAllowEntry } from "../../src/core/network-policy";
 import { workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
-import { SwitchList, TextField } from "./fields";
+import { Switch, SwitchList, TextField } from "./fields";
 import { CredentialLine, credentialDates } from "./credential";
 import { credentialWords } from "../../src/core/credentials";
 import { oldScoutSecretWords } from "../../src/core/scouts";
@@ -57,14 +57,17 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
     api.secretSources(house).then((list) => { setSources(list); setSourcesError(undefined); }, (e: Error) => setSourcesError(e.message)),
   ]), [house]);
   useEffect(() => void load(), [load]);
-  const save = async (write: Promise<unknown>, done: string) => {
-    try {
-      const warning = await written(write);
-      notify(warning ?? done, warning !== undefined);
-    } finally {
-      await load();
-    }
-  };
+  /**
+   * A write, then what it came to said once, before the list is read again (a slow read never holds it back): its
+   * warning (a paused workspace, saved but not applied) or `done`, with what `more` adds of its answer.
+   */
+  const save = (write: Promise<unknown>, done: string, more?: (answer: unknown) => string | undefined) => saveAndSay(write, done, { notify, load, ...(more ? { more } : {}) });
+  /**
+   * An edit saved: a change of its hosts, header or variable turns "Scouts may use" off (the server says `scoutsOff`;
+   * saved but not applied, its warning says so), said in the same notice as any other warning.
+   */
+  const saveEdit = (name: string, fields: SecretFields) =>
+    save(api.updateSecret(house, name, fields), `Secret ${name} saved`, (answer) => ((answer as { scoutsOff?: unknown }).scoutsOff === true ? SCOUTS_OFF : undefined));
   /** A switch pressed (hide from bots, scouts may use): said when done, the list read again. */
   const toggle = (write: Promise<unknown>, done: string) => save(write, done).catch((e: Error) => notify(e.message, true));
   // The account as the list showed it when the dialog opened (its workspace's revision, its version): fixed through the
@@ -144,9 +147,10 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
               <ListRow
                 key={secret.name}
                 actions={<>
-                  <button type="button" className="btn small" aria-pressed={secret.hiddenFromBots} onClick={() => secret.hiddenFromBots ? showToBots(secret) : void toggle(api.setSecretBots(house, secret.name, false), `${secret.name} hidden from bots`)}>{secret.hiddenFromBots ? "Show to bots" : "Hide from bots"}</button>
-                  {secret.scouts !== "unavailable" && <button type="button" className="btn small" aria-pressed={secret.scouts === "on"} onClick={() => void toggle(api.setSecretScouts(house, secret.name, secret.scouts !== "on"), secret.scouts === "on" ? `Scouts may no longer use ${secret.name}` : `Scouts may use ${secret.name}`)}>{secret.scouts === "on" ? "Scouts: off" : "Scouts may use"}</button>}
-                  <RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} />
+                  <SecretSwitches secret={secret}
+                    onHidden={(on) => on ? void toggle(api.setSecretBots(house, secret.name, false), `${secret.name} hidden from bots`) : showToBots(secret)}
+                    onScouts={(on) => void toggle(api.setSecretScouts(house, secret.name, on), on ? `Scouts may use ${secret.name}` : `Scouts may no longer use ${secret.name}`)} />
+                  <span className="row-edit"><RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} /></span>
                 </>}
               >
                 <Cell lines>
@@ -209,12 +213,51 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
           secret={editing.secret}
           preset={editing.preset}
           onClose={() => setEditing(undefined)}
-          save={(name, fields) => (editing.secret ? save(api.updateSecret(house, name, fields), `Secret ${name} saved`) : save(api.addSecret(house, name, fields), `Secret ${name} added`))}
+          save={(name, fields) => (editing.secret ? saveEdit(name, fields) : save(api.addSecret(house, name, fields), `Secret ${name} added`))}
         />
       )}
       {dialog.element}
     </Page>
   );
+}
+
+/**
+ * A secret's two switches on its row, each named for what it is on, its state its `aria-checked`: the words never say
+ * the opposite of the state (QA M2). "Scouts may use" only where scouts can use secrets at all.
+ */
+export function SecretSwitches({ secret, onHidden, onScouts }: { secret: Pick<SecretView, "hiddenFromBots" | "scouts">; onHidden: (on: boolean) => void; onScouts: (on: boolean) => void }) {
+  return (
+    <span className="secret-switches">
+      <Switch label="Hidden from bots" on={secret.hiddenFromBots} onChange={onHidden} />
+      {secret.scouts !== "unavailable" && <Switch label="Scouts may use" on={secret.scouts === "on"} onChange={onScouts} />}
+    </span>
+  );
+}
+
+/**
+ * A write, then what it came to said once (`savedWords`), before `load` reads the list again (a slow read never holds
+ * it back): its warning or `done`, with what `more` adds of its answer. A refusal (nothing saved) throws, after the read.
+ */
+export async function saveAndSay(write: Promise<unknown>, done: string, { notify, load, more }: { notify: Notify; load: () => Promise<unknown>; more?: (answer: unknown) => string | undefined }): Promise<void> {
+  try {
+    let extra: string | undefined;
+    const warning = await written(write.then((answer) => { extra = more?.(answer); return answer; }));
+    notify(...savedWords(warning, done, extra));
+  } finally {
+    await load();
+  }
+}
+
+/** What an edit that turned "Scouts may use" off adds to what its save says. */
+export const SCOUTS_OFF = "Scouts may no longer use it: its hosts, header or variable changed, which turns “Scouts may use” off. Turn it on again if they should.";
+
+/**
+ * What a save says, once: its warning (a paused workspace, saved but not applied) or `done`, then `extra` (Scouts may
+ * use turned off); a warning when either is there.
+ */
+export function savedWords(warning: string | undefined, done: string, extra?: string): [string, boolean] {
+  const first = warning ?? done;
+  return [extra ? `${/[.!?]$/.test(first) ? first : `${first}.`} ${extra}` : first, warning !== undefined || extra !== undefined];
 }
 
 /** What removing `account` of `source` carries: the workspace's revision and the account's version, as `source` lists them. */

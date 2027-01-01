@@ -73,8 +73,8 @@ export async function reportImages({ statuses, scouts, pull, pullPinned, say: pr
         continue;
       }
     }
-    const { ok, text } = scoutImageStatusLine(status);
-    print(`${ok ? "✓" : "✗"} ${text}`);
+    const { ok, text, warning } = scoutImageStatusLine(status);
+    print(`${!ok ? "✗" : warning ? "!" : "✓"} ${text}`);
     if (!ok) failed = true;
   }
   return failed;
