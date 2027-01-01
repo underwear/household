@@ -8,9 +8,10 @@
 //  - every launch of a browser goes through Household's proxy for http:// and https:// alike, with the proxy's
 //    credentials from HTTPS_PROXY/HTTP_PROXY (Chromium takes none from the environment), unless it names its own proxy;
 //  - Chromium keeps its own sandbox on (Playwright's default is off), unless a launch turns it off: QA saw it start with
-//    the sandbox inside the scout's guest on both harnesses. Should a launch with the sandbox on fail all the same, the
-//    shim says so on stderr, where the scout sees it, and launches again without it, as do the process's later launches:
-//    no scout breaks on it, and the microVM stays the boundary (contributing/architecture.md, "Standard scout images").
+//    the sandbox inside the scout's guest on both harnesses. Should a launch fail as the sandbox failing all the same,
+//    the shim says so on stderr (fixed words, where the scout sees it) and launches once more without it; once that
+//    starts, the process's later launches go without it too. No scout breaks on it, and the microVM stays the boundary
+//    (contributing/architecture.md, "Standard scout images").
 // A launch's own options always win: these are defaults only. They are set on Playwright's browser types themselves
 // (their launchers, once), so every way into the package (the library, its test runner, its command) gets them.
 
@@ -48,12 +49,26 @@ function withDefaults(options, env) {
   return out;
 }
 
-/** The first line of a failed launch's error, for the note that it is tried again. */
-const firstLine = (error) => String((error && error.message) || error).split("\n")[0];
+/** Lines of Chromium's own words when its sandbox cannot start ("No usable sandbox!", its zygote, setuid helper, namespaces). */
+const SANDBOX_WORDS = /sandbox|zygote|setuid|namespace/i;
+/**
+ * Whether a failed launch reads as Chromium's sandbox failing: its words in the error, whose browser logs Playwright
+ * adds, the command line it launched (`<launching> …`) apart. Anything else (a timeout, a bad option, a server that
+ * could not listen after its browser started) is the launch's own failure, never retried.
+ */
+function sandboxFailure(error) {
+  const text = String((error && error.message) || error);
+  return text.split("\n").some((line) => !line.trimStart().startsWith("<launching>") && SANDBOX_WORDS.test(line));
+}
+/** Fixed words only: a launch's error can quote what the launch was given (a storage state, say), never repeated. */
+const RETRYING = "household-playwright: Chromium did not start with its sandbox on; starting it again with the sandbox off. The scout's VM stays the boundary.\n";
+const STARTED = "household-playwright: Chromium started with its sandbox off; this process's later launches go without it too.\n";
 
 /**
- * Chromium's launch `original` with the sandbox on, unless the launch chose (`chosen`): should it fail, once on stderr
- * and again without the sandbox, and `sandbox.off` from then on. A launch's own choice is never retried.
+ * Chromium's launch `original` with the sandbox on, unless the launch chose (`chosen`). Should it fail as the sandbox
+ * failing, it is said on stderr (fixed words) and made once more without it; only a launch that then starts turns the
+ * sandbox off for the process's later ones (`sandbox.off`). The retry's own error, if it fails too, is the caller's;
+ * any other failure is passed on as it is, untried. A launch's own choice is never retried.
  */
 function withSandbox(original, self, args, at, chosen, sandbox, stderr) {
   if (chosen) return original.apply(self, args);
@@ -63,10 +78,16 @@ function withSandbox(original, self, args, at, chosen, sandbox, stderr) {
     return original.apply(self, again);
   };
   if (sandbox.off) return unsandboxed();
-  const failed = (error) => {
+  const started = (value) => {
+    if (!sandbox.off) stderr.write(STARTED);
     sandbox.off = true;
-    stderr.write(`household-playwright: Chromium did not start with its sandbox on (${firstLine(error)}); starting it again with the sandbox off, as this process's later launches will. The scout's VM stays the boundary.\n`);
-    return unsandboxed();
+    return value;
+  };
+  const failed = (error) => {
+    if (!sandboxFailure(error)) throw error;
+    stderr.write(RETRYING);
+    const retried = unsandboxed();
+    return retried && typeof retried.then === "function" ? retried.then(started) : started(retried);
   };
   const sandboxed = args.slice();
   sandboxed[at] = Object.assign({}, args[at], { chromiumSandbox: true });
@@ -82,7 +103,7 @@ function withSandbox(original, self, args, at, chosen, sandbox, stderr) {
 function patchType(type, env, chromium, stderr) {
   const proto = Object.getPrototypeOf(type);
   const target = proto && proto !== Object.prototype && typeof proto.launch === "function" ? proto : type;
-  /** Whether a launch with the sandbox on failed in this process: later ones go without it. */
+  /** Whether a launch started without the sandbox after it failed with it, in this process: later ones go without it. */
   const sandbox = { off: false };
   for (const [name, at] of Object.entries(LAUNCHERS)) {
     const original = target[name];

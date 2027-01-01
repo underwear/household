@@ -543,10 +543,14 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   Chromium start with it inside the scout guest on both harnesses, so the guest kernel gives it what it needs. It adds isolation between pages and the rest of the agent's work inside the guest; the host boundary is still
   the microVM alone (a renderer escape lands as the agent's user, which the scout's own agent already is, untrusted by
   design with sudo in its VM, and the proxy and gateway hold for both). Because Household doesn't control the guest
-  kernel, a launch the shim made with the sandbox on that fails is retried once without it, with a note on stderr
-  (where the scout reads it), and the process's later launches go without it: a guest that loses the sandbox degrades
-  to the old default instead of failing every scout. A launch that chose `chromiumSandbox` itself is never retried,
-  and only Chromium gets the option. `tools.sh --check` opens a
+  kernel, a launch the shim made with the sandbox on that fails as the sandbox failing (Chromium's own words in the
+  browser logs Playwright's error carries: sandbox, zygote, setuid, namespace; the `<launching>` command line apart) is
+  retried once without it, with a note on stderr in fixed words (the error can quote what the launch was given, a
+  storage state say, so it is never repeated), and only a retry that starts turns it off for the process's later
+  launches: a guest that loses the sandbox degrades to the old default instead of failing every scout. Any other
+  failure (a timeout, a bad option, a server that could not listen after its browser started) is passed on untried,
+  so nothing is launched twice for it. A launch that chose `chromiumSandbox` itself is never retried, and only
+  Chromium gets the option. `tools.sh --check` opens a
   page with no `PLAYWRIGHT_BROWSERS_PATH` and an empty home too. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
   `playwright/`, then `browsers.lock` from the new playwright-core's `browsers.json` and download paths, each archive
   hashed) and keep `tools.sh` and `test/scripts/scout-image.test.ts` in step.
