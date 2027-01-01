@@ -156,7 +156,7 @@ describe("reserved connector kinds and credential sources, at add and at load (D
     host.discover();
     await expect(installs.preview(source(connector("squat", ["todo"])))).rejects.toThrow("refused: the connector kind todo is plugin tasks's: Household keeps its accounts or waiting changes");
     const again = await installs.preview(source(connector("tasks", ["todo"])));
-    const record = installs.confirm(again.nonce, again.digest);
+    const { record } = installs.confirm(again.nonce, again.digest);
     expect(record.connectors).toEqual(["todo"]);
     // Recorded in the row (inside its grants, which v0.21 reads as strings only), so a later start knows its owner.
     expect(store.plugins.get("tasks")).toMatchObject({ grants: ["connector"], connectors: ["todo"] });

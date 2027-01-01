@@ -74,7 +74,24 @@ web (own package) ──► /api of the daemon; types from src/
   the plugin's `keepHeaders` go, never a credential), resolving inside the request's time, response bodies (counted
   decompressed) and socket messages capped, errors naming the host only, bodies and sockets closed at the generation's
   end. A local plugin's approved hosts are kept in its record (inside `grants`' JSON, which v0.21 reads as its grants
-  alone), so a replacement's new hosts are shown at `house plugin add`. The seam is `OutboundIO`'s resolver and dialer,
+  alone), so a replacement's new hosts are shown at `house plugin add`.
+  **Adding, replacing, removing a local plugin** (`app/plugin-installs.ts`): a staged copy is shown, then confirmed by
+  its digest. Replacing or removing one turned on is refused, so an add installs off and no new code starts at a later
+  reload (P8.0d). Turned on is judged from household.yaml as written (`enabled: true`, or a section `pluginSection`
+  refuses) and from the host (running, turning off, `isTurnedOn`: wanted or failed for a broken section as last
+  reconciled, so an off written but not applied; for Household's own of the id, failed while wanted or holding work
+  its failure left, unless an older local copy blocks it), and from the route's `busy` set (an enable, a retry or a disable
+  from its write until its reload is queued, the pending-rows finish's retry included). `retry` and `pendingDecided`
+  keep the wish (`wanted`), so it never reads as off. The confirmation and the removal run on the reload queue, with
+  household.yaml read in the same hold of its lock (`ConfigStore.withCurrent`) as the install. The one exception,
+  `restores`, puts back the approved code: the copy's digest and `--override` are the record's, the host failed it as
+  code missing (`Entry.codeMissing`, set by discovery, cleared by any other failure) and the folder is still absent,
+  written on. It starts at the next reload (the owner's `enable` starts it now); the client must send `restore: true`,
+  so an older house command, which would print "off", is refused. The confirmation checks the record (digest,
+  `addedAt`), the outcome and `inherits` against the preview's. An add never acts on waiting connector changes: put
+  back, they wait pinned to the same build; turned off first, they were cancelled. The preview lists what the code
+  takes over (`inherits`, from the file as written: settings, data, owners on its platforms) and a replacement's new
+  hosts and variables. The seam is `OutboundIO`'s resolver and dialer,
   below every rule; `HOUSEHOLD_OUTBOUND_ORIGINS` sends a named host to a local test server. A socket's close waits
   `NET_CLOSE_WAIT_MS` for the server's answer, then is cut; `ping`, `onPong` and `terminate` let a messenger tell a dead
   connection. No connection is kept (Bun pools kept ones process-wide, never per plugin, and nothing can empty its
@@ -1572,15 +1589,19 @@ call into the plugin through its `run`, async ones under a deadline):
   blobs there, equal rebuilt digest: its pin moved, logged); a legacy row without a pin pinned under a bundled plugin,
   cancelled under a local one; anything else cancelled with `data.cause`, so its card says why.
 - **Across a restart**: `claimStart` keeps records of any kind core doesn't run; once the config is read
-  (`settlePluginApprovals`, before `activateAll`), those whose plugin is off or not installed end `no-provider`. The
+  (`settlePluginApprovals`, before `activateAll`), those whose plugin is off or not installed end `no-provider` (a
+  pinned record judged by its pin's plugin when that one provides the kind, so another row naming it can't end it). The
   first reload's `adopt` defers (its `defer`, `PluginConnectors.undecided`) the records of a kind not carried over in
   this run: they wait undecidable (409, "isn't working now") with an expiry but no fresh card, until the plugin counts as
   on (`PluginHostDeps.connectors.active` → `carried` → `adoptDeferred`, the same `restoredCheck`, then `repost`).
 - **The lifecycle** (`PluginHostDeps.connectors.ended`, at the start of the host's disable or failure, before its
   executors go): turned off by the owner, every waiting record of its kinds is cancelled with the off words
   (`ApprovalService.cancelGone`; one under the deciding lock by its decision's own check, `withdrawnWith`); failed, what
-  it was preparing is cancelled and what waits stays (its executor `unavailable`). A broken `plugins.<id>` section is a
-  failure, not a turning off (`Entry.sectionProblem`; `connectorProvider` counts it as wanted at the start). A durable record's withdrawal
+  it was preparing is cancelled and what waits stays (its executor `unavailable`). A local plugin whose code can't be
+  read (its copy missing) has no kinds in `connectorKinds`: its owner's off passes the record's kinds (`ended`'s
+  `recorded`), so what waits on them is cancelled then too and never carried to code added later: a change pinned to
+  that plugin, or one with no pin where no other plugin (installed, or a removed row) names the kind (`sole`). A broken `plugins.<id>` section is a
+  failure, not a turning off (`Entry.sectionProblem`, set at `prepare` even for an entry discovery already failed, its copy missing; `connectorProvider` counts it as wanted at the start). A durable record's withdrawal
   signals are its call's and the narrowing controller's, never the plugin's generation. A claimed `execute` runs
   through `PluginConnectorKind.execute`: it drains up to `EXECUTE_DRAIN_MS` (30 s) after a disable, and if it is still
   unsettled when the run is let go (`Generation.released`, with why: `RunEnd`), or fails once the generation finished,

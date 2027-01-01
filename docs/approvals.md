@@ -93,10 +93,13 @@ However many cards it takes, the first decision counts and the change runs at mo
 - **A connector from a plugin.** A change waiting on a [plugin's](../plugins/) connector is tied to the plugin's code
   as it was when you were asked, and to exactly what that code would send. Approving it sends exactly that; if what the
   plugin would send now differs in any way, nothing is sent and the card says the plugin changed: ask again.
-  - **The plugin is updated** while the change waits (a new Household version, or a new copy of a local plugin): the
-    change keeps waiting only if the new code would send exactly the same thing; otherwise it is cancelled, and its card
-    says Household updated the plugin. A change asked before its connector became a plugin keeps waiting when the
-    plugin is one Household ships; under a local copy of it nothing proves what it would send, so it is cancelled.
+  - **The plugin is updated** while the change waits: a new Household version updates a plugin it ships, and the change
+    keeps waiting only if the new code would send exactly the same thing; otherwise it is cancelled, and its card says
+    Household updated the plugin. A local plugin is replaced only once it is turned off, which cancels its waiting
+    changes, so a new version of it never inherits them; putting back the very code you approved, when its copy went
+    missing without a restore (a restore cancels what waited), keeps them waiting, decided as before. A change asked before its connector became a plugin keeps
+    waiting when the plugin is one Household ships; under a local copy of it nothing proves what it would send, so it
+    is cancelled.
   - **You turn the plugin off, or remove it:** its waiting changes are cancelled, saying so on their cards, even one
     you are deciding at that moment.
   - **The plugin isn't working** (it failed, or failed to start): its changes keep waiting but can't be decided until

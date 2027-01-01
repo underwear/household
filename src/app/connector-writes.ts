@@ -798,12 +798,13 @@ export class ConnectorWrites {
   /**
    * A kind's provider gone for good (its plugin turned off or removed by the owner): every change of it being prepared
    * or waiting (in this run, kept from the run before, or undecidable for now) is cancelled with `detail` on its record,
-   * its card and to its bot; one being decided by its decision's own check, with the same words. Returns how many.
+   * its card and to its bot; one being decided by its decision's own check, with the same words. `only`: just the ones
+   * it accepts. Returns how many.
    */
-  providerGone(provider: ConnectorProvider, detail: (record: StoredApproval) => string): number {
+  providerGone(provider: ConnectorProvider, detail: (record: StoredApproval) => string, only?: (record: StoredApproval) => boolean): number {
     let count = 0;
     for (const record of this.store.list()) {
-      if (record.provider !== providerOf(provider) || !isWaiting(record)) continue;
+      if (record.provider !== providerOf(provider) || !isWaiting(record) || (only && !only(record))) continue;
       if (this.service.cancelGone(record.id, detail(record))) count++;
     }
     return count;

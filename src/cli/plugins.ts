@@ -23,7 +23,9 @@ import { bundledManifest, bundledPlugins } from "../app/plugins";
 export const PLUGIN_USAGE = `  house plugin ls [--json]       the plugins: built in and local, on or off, why one is not working, what each may do
   house plugin add <folder> [--override] [--yes]
                                  add a local plugin: its folder is copied once, shown (what it may do, its digest),
-                                 and installed off once you confirm; --override replaces a built-in one of its id
+                                 and installed off once you confirm; --override replaces a built-in one of its id.
+                                 A local plugin turned on is replaced only by its own approved code where that is
+                                 missing (after a restore): it then starts at the next reload
   house plugin enable <id>       turn a plugin on (one that failed, or that the crash-loop breaker keeps off: try again)
   house plugin disable <id>      turn a plugin off (with Household stopped too: household.yaml is edited)
   house plugin settings <id> [--json]
@@ -202,6 +204,10 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     const added = await request<PluginAddView>("POST", "/api/plugins", { folder, ...(values.override ? { override: true } : {}) });
     if (!("preview" in added)) throw new HouseholdError("the daemon did not show the plugin");
     const { preview } = added;
+    // A replacement shown by an older Household (no variables compared): it would install it on its own older terms.
+    if (preview.replaces && !Array.isArray((preview.replaces as { newEnvNames?: unknown }).newEnvNames)) {
+      throw new HouseholdError("the running Household is older than this `house` command and replaces plugins on older terms: restart Household on this version (`house service restart`), or use the `house` command of its version");
+    }
     say(`${inline(preview.manifest.label)} (${preview.manifest.id} ${preview.manifest.version}): ${inline(preview.manifest.description)}`);
     say(`made for Household ${inline(preview.manifest.engines)}`);
     say(preview.grants.length ? "it may:" : "it asks for nothing beyond running in Household");
@@ -211,13 +217,31 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
       const added = preview.grants.map((grant) => grant.grant).filter((grant) => !preview.replaces!.grants.includes(grant));
       if (added.length) say(`  new grants: ${added.join(", ")}`);
       if (preview.replaces.newHosts.length) say(`  new hosts: ${preview.replaces.newHosts.join(", ")}`);
+      if (preview.replaces.newEnvNames.length) say(`  new variables it sets in bots: ${preview.replaces.newEnvNames.join(", ")}`);
     }
+    if (preview.inherits) {
+      // Its own approved code back: it goes on with what it had; other code takes it over.
+      say(preview.restores ? "it goes on with:" : "it takes over:");
+      if (preview.inherits.settings.length) say(`  its settings in household.yaml: ${preview.inherits.settings.map(inline).join(", ")}`);
+      if (preview.inherits.data) say(`  what Household keeps for it (${inline(preview.inherits.data)}): it reads it and may change it`);
+      for (const each of preview.inherits.ownerPlatforms) say(`  ${each.owners} owner${each.owners === 1 ? "" : "s"} on ${inline(each.platform)}: who they are is its to say`);
+    }
+    if (preview.restores) say("its approved code is put back where it is missing; it is turned on, so it starts at the next reload");
     for (const warning of preview.warnings) say(`warning: ${warning}`);
     say(`digest: ${preview.digest}`);
-    if (!values.yes && !(await confirm("Add it (it starts off)? [y/N] "))) throw new HouseholdError("not added (add --yes to add without being asked)");
-    const installed = await request<PluginAddView>("POST", "/api/plugins", { nonce: preview.nonce, confirm: preview.digest });
-    if (!("installed" in installed)) throw new HouseholdError("the daemon did not install the plugin");
-    say(`plugin ${installed.installed.id} ${installed.installed.version} added, off: \`house plugin enable ${installed.installed.id}\` turns it on`);
+    if (!values.yes && !(await confirm(preview.restores ? "Put it back (it starts at the next reload)? [y/N] " : "Add it (it starts off)? [y/N] "))) throw new HouseholdError("not added (add --yes to add without being asked)");
+    const answer = await request<PluginAddView>("POST", "/api/plugins", { nonce: preview.nonce, confirm: preview.digest, ...(preview.restores ? { restore: true } : {}) });
+    if (!("installed" in answer)) throw new HouseholdError("the daemon did not install the plugin");
+    const { installed, plugin } = answer;
+    if (!installed.restored) {
+      say(`plugin ${installed.id} ${installed.version} added, off: \`house plugin enable ${installed.id}\` turns it on`);
+      return true;
+    }
+    // Its approved code back while it is turned on: it starts at the next reload, or now by the owner's own enable.
+    const running = plugin?.state === "active" || plugin?.state === "degraded";
+    say(running
+      ? `plugin ${installed.id} ${installed.version} added: its approved code is back, and it is on`
+      : `plugin ${installed.id} ${installed.version} added: its approved code is back; it is turned on, so it starts at the next reload: \`house plugin enable ${installed.id}\` starts it now`);
     return true;
   }
   if (verb === "disable" && id && rest.length === 0) {

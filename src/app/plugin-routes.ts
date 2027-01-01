@@ -102,14 +102,18 @@ export interface PluginSettingsRefusal {
   field?: string;
 }
 
-/** What adding gave: a preview to confirm, or the plugin installed (off). */
-export type PluginAddView = { preview: PluginPreview } | { installed: Pick<PluginRecord, "id" | "version" | "digest"> };
+/**
+ * `house plugin add`'s two answers: the preview, then what was installed. Installed off, or (`restored`) its approved
+ * code put back while it is turned on, which starts at the next reload: `plugin` is what it is now.
+ */
+export type PluginAddView = { preview: PluginPreview } | { installed: Pick<PluginRecord, "id" | "version" | "digest"> & { restored?: true }; plugin?: PluginView };
 
 export const ADD_COMMAND = "house plugin add <folder>";
 
 const addBody = z.union([
   z.strictObject({ folder: z.string().min(1).max(4096), override: z.boolean().optional() }),
-  z.strictObject({ nonce: z.string().max(64), confirm: z.string().max(100) }),
+  // `restore`: the client knows a put-back copy starts at the next reload, and says so (an older one doesn't send it).
+  z.strictObject({ nonce: z.string().max(64), confirm: z.string().max(100), restore: z.literal(true).optional() }),
 ]);
 /** Settings given typed (a whole number as a number); null removes one, back to its default. `merge`: the others stay as written. */
 const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.unknown()), merge: z.boolean().optional() });
@@ -131,7 +135,7 @@ export interface PluginRoutesDeps {
   /** Runs a job on the reload queue (the daemon's): the owner's choice is recorded there, as deciding on pending rows is (§6.5). */
   queued?<T>(job: () => Promise<T>): Promise<T>;
   now?: () => number;
-  config: Pick<ConfigStore, "setPlugin" | "load">;
+  config: Pick<ConfigStore, "setPlugin" | "load" | "withCurrent">;
   /** The reload that applies a change (on the queue); waited for `applyWaitMs` at most. */
   apply(): Promise<unknown>;
   applyWaitMs?: number;
@@ -157,6 +161,21 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
     if (!deps.host.knows(id)) throw new NotFound(id);
     return id;
   };
+  const queued = deps.queued ?? (<T>(job: () => Promise<T>) => job());
+  /**
+   * The plugins an enable, a retry or a disable is under way for (its write, then its reload queued), by id: an add's
+   * preview or confirmation, or a removal, of one of them is refused until it settled (P8.0d).
+   */
+  const busy = new Map<string, number>();
+  const during = async <T>(id: string, work: () => Promise<T>): Promise<T> => {
+    busy.set(id, (busy.get(id) ?? 0) + 1);
+    try { return await work(); } finally {
+      const left = (busy.get(id) ?? 1) - 1;
+      if (left > 0) busy.set(id, left);
+      else busy.delete(id);
+    }
+  };
+  const isBusy = (id: string) => busy.has(id);
   const answer = (surface: "admin" | "cli") => tabled(PLUGIN_ROUTES, async (request: Request): Promise<Response | undefined> => {
     try {
       const [, , , rawId, action, step] = new URL(request.url).pathname.split("/");
@@ -168,17 +187,34 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         if (surface !== "cli") return json({ error: `a plugin is added on this computer, with \`${ADD_COMMAND}\`` }, 403);
         const body = addBody.safeParse(await request.json().catch(() => undefined));
         if (!body.success) return json({ error: "give the plugin's folder (and override), or the preview's nonce and the digest you confirm" }, 400);
-        if ("folder" in body.data) return json({ preview: await deps.installs.preview(body.data.folder, body.data.override ?? false) } satisfies PluginAddView);
-        const record = deps.installs.confirm(body.data.nonce, body.data.confirm);
-        deps.log(`plugin ${record.id} ${record.version} added (${record.digest}), off`);
-        return json({ installed: { id: record.id, version: record.version, digest: record.digest } } satisfies PluginAddView);
+        // Judged by household.yaml as written (read under its lock) and the host (P8.0d).
+        if ("folder" in body.data) {
+          const { folder, override } = body.data;
+          const written = await deps.config.load();
+          return json({ preview: await deps.installs.preview(folder, override ?? false, { written, busy: isBusy }) } satisfies PluginAddView);
+        }
+        const { nonce, confirm, restore } = body.data;
+        // On the reload queue (behind any reload an enable or a disable asked for), with household.yaml read in the same
+        // hold of its lock as the install: no enable, retry, disable or edit of the file comes between the check and it.
+        const { record, restored } = await queued(async () => deps.config.withCurrent((written) => deps.installs.confirm(nonce, confirm, { written, busy: isBusy }, restore === true)));
+        const installed = { id: record.id, version: record.version, digest: record.digest };
+        if (!restored) {
+          deps.log(`plugin ${record.id} ${record.version} added (${record.digest}), off`);
+          return json({ installed } satisfies PluginAddView);
+        }
+        // Its approved code put back while it is turned on: it starts at the next reload, as household.yaml says (the
+        // owner's `house plugin enable` starts it now). Nothing else is applied by an add.
+        deps.log(`plugin ${record.id} ${record.version} added (${record.digest}): its approved code back; turned on, it starts at the next reload`);
+        const now = viewOf(record.id);
+        return json({ installed: { ...installed, restored: true }, ...(now ? { plugin: now } : {}) } satisfies PluginAddView);
       }
       const id = known(rawId);
       if (request.method === "DELETE") {
         if (surface !== "cli") return json({ error: `a plugin's code is removed on this computer, with \`house plugin remove ${id}\`` }, 403);
         // An older Household's copy of a bundled plugin's id kept that one from starting: tried at once, by a reload.
         const blocked = deps.host.legacyBlocked?.(id);
-        deps.installs.remove(id);
+        // As a confirmation is: on the reload queue, household.yaml read in the same hold of its lock as the removal.
+        await queued(async () => deps.config.withCurrent((written) => deps.installs.remove(id, { written, busy: isBusy })));
         deps.log(`plugin ${id}: its code removed (its data and record kept)`);
         return json({ removed: id, ...(blocked ? await applied() : {}) });
       }
@@ -192,26 +228,31 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         // and only while it is off (on, it would serve that data to a bot of the same name at once).
         // Read on the reload queue, where the drains run: what the plugin is then decides.
         let unclearable = false;
-        const recorded = await (deps.queued ?? ((job) => job()))(async (): Promise<number | "on"> => {
-          unclearable = viewOf(id)?.pendingUnclearable === true;
-          if (unclearable && deps.host.isOn(id)) return "on";
-          const shown = new Set(body.data.rows);
-          const chosen = deps.host.pending(id).filter((row) => shown.has(row.id) && (unclearable || !row.withoutArchive));
-          if (chosen.length === 0) return 0;
-          let count: number;
-          if (unclearable) {
-            for (const row of chosen) deps.records?.removePending?.(row.id);
-            count = chosen.length;
-          } else count = deps.records?.finishWithoutArchive?.(id, body.data.rows, surface, (deps.now ?? Date.now)()) ?? 0;
-          deps.host.pendingDecided(id);
-          return count;
+        // A retry under way from here to its reload queued (`pendingDecided`): no add or removal of it let in meanwhile.
+        const finished = await during(id, async () => {
+          const recorded = await queued(async (): Promise<number | "on"> => {
+            unclearable = viewOf(id)?.pendingUnclearable === true;
+            if (unclearable && deps.host.isOn(id)) return "on";
+            const shown = new Set(body.data.rows);
+            const chosen = deps.host.pending(id).filter((row) => shown.has(row.id) && (unclearable || !row.withoutArchive));
+            if (chosen.length === 0) return 0;
+            let count: number;
+            if (unclearable) {
+              for (const row of chosen) deps.records?.removePending?.(row.id);
+              count = chosen.length;
+            } else count = deps.records?.finishWithoutArchive?.(id, body.data.rows, surface, (deps.now ?? Date.now)()) ?? 0;
+            deps.host.pendingDecided(id);
+            return count;
+          });
+          if (recorded === "on" || recorded === 0) return { recorded };
+          deps.log(unclearable
+            ? `plugin ${id}: the owner chose to forget ${recorded} pending deletion(s); what the plugin kept of those bots stays in its tables (${surface})`
+            : `plugin ${id}: the owner chose to finish ${recorded} deleted bot's data without the archive (${surface})`);
+          return { recorded, state: await applied() };
         });
+        const { recorded, state } = finished;
         if (recorded === "on") return json({ error: `plugin ${deps.host.label(id)} gives no way to clear a bot's data: turn it off first; finishing then forgets those deletions, and what it kept stays in its tables` }, 409);
         if (recorded === 0) return json({ error: `none of those is waiting for plugin ${deps.host.label(id)} any more: \`house plugin pending ${id}\` shows what is` }, 409);
-        deps.log(unclearable
-          ? `plugin ${id}: the owner chose to forget ${recorded} pending deletion(s); what the plugin kept of those bots stays in its tables (${surface})`
-          : `plugin ${id}: the owner chose to finish ${recorded} deleted bot's data without the archive (${surface})`);
-        const state = await applied();
         return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...(unclearable ? { forgotten: true as const } : {}), ...state } satisfies PluginFinishView);
       }
       // A bundled plugin an older Household's local copy of its id keeps from starting (still installed, or no telling):
@@ -270,11 +311,14 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         return json({ plugin: viewOf(id)!, fields, values, written: wanted, ...(dropped.length ? { dropped: dropped.map((name) => name.slice(0, 40)) } : {}), ...state } satisfies PluginSettingsView);
       }
       if (action === "enable") {
-        // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again.
-        const failed = viewOf(id)?.state === "failed";
-        const breaker = deps.host.retry(id);
-        await deps.config.setPlugin(id, { enabled: true });
-        const state = await applied();
+        // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again. Under way (its
+        // retry, its write, its reload queued) no add or removal of it is let in.
+        const { failed, breaker, state } = await during(id, async () => {
+          const failed = viewOf(id)?.state === "failed";
+          const breaker = deps.host.retry(id);
+          await deps.config.setPlugin(id, { enabled: true });
+          return { failed, breaker, state: await applied() };
+        });
         deps.log(`plugin ${id}: turned on${failed ? " (tried again)" : ""}`);
         const now = viewOf(id)!;
         // On in household.yaml, but not running: said so, never as if it were (a restart to load its new code, its
@@ -290,8 +334,10 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       }
       // One answer deadline for the whole request (the reload, then the plugin's finish): never a fresh wait per step.
       const answerBy = Date.now() + TURN_OFF_ANSWER_WAIT_MS;
-      await deps.config.setPlugin(id, { enabled: false });
-      const state = await applied(answerBy);
+      const state = await during(id, async () => {
+        await deps.config.setPlugin(id, { enabled: false });
+        return applied(answerBy);
+      });
       deps.log(`plugin ${id}: turning off`);
       // Its finish runs outside the reload queue (p6-design.md §4.7): waited for here (its calls' drain and its
       // deactivate) within what is left of the deadline, never in the queue; answered early once it says it waits for a
