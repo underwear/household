@@ -349,7 +349,7 @@ test("a reload queued ahead of a scout's own that fails to place it: its own rel
   }
 }, 20_000);
 
-test("a lost scout ends at once, its allocation freed, while its thread notice is still on its way; a second reload's report says nothing again (review 2)", async () => {
+test("a lost scout ends at once and its allocation is freed once its cleanup is done, while its thread notice is still on its way; a second reload's report says nothing again (review 2)", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
   const daemon = await f.start();
@@ -364,13 +364,18 @@ test("a lost scout ends at once, its allocation freed, while its thread notice i
     f.runtime.containers.delete(vm);
     await f.reload();
     await waitFor(() => stopped === 1, 5000);
-    // Ended with its notice still held on the messenger: its allocation back.
+    // Ended with its notice still held on the messenger. Its allocation is held, as "cleanup" only, until its end's
+    // cleanup (its VM's deletion through a reload, its storage) is done, then freed: all while the notice is still held.
+    const allocation = async () => ((await f.api("GET", `/api/houses/${FIXTURE.house}/resources`))!.body as { allocations: { name: string; state?: string }[] }).allocations.find((each) => each.name === scout);
     await until(async () => (await runOf(f, scout)).status === "failed");
-    expect(JSON.stringify((await f.api("GET", `/api/houses/${FIXTURE.house}/resources`))!.body)).not.toContain(scout);
+    expect([undefined, "cleanup"]).toContain((await allocation())?.state);
+    await waitFor(() => f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout} failed`)), 10_000); // its cleanup done
+    expect(await allocation()).toBeUndefined();
+    expect(stopped).toBe(1);
+    expect(channel.calls.some((call) => call.includes("Stopped: its VM is gone"))).toBe(false); // still held
     await f.reload();
     held.open();
     await waitFor(() => channel.calls.some((call) => call.includes("Stopped: its VM is gone")), 5000);
-    await Bun.sleep(100);
     expect(stopped).toBe(1);
     expect(channel.calls.filter((call) => call.includes("Stopped: its VM is gone") && !call.startsWith("edit"))).toHaveLength(1);
   } finally {
