@@ -51,6 +51,24 @@ ask your human to turn them on.
    Nothing starts until they press Run. Tell them what you handed over, not what you will deliver: "A scout will look
    for the tickets and report to you in its thread; press Run."
 
+## Routines
+
+A routine is your human's saved scout brief, with slots for what changes each run. `scouts` lists those you may use:
+name, title, purpose, each slot's domain, the network in words and the secrets it names (never its task).
+
+- `routine_run({routine, params, values?, report?, place?, placement?})`: `params` gives each slot a value in its
+  domain (`{date: "2027-01-05", time_of_day: "morning"}`). Household fills them into the task and asks exactly as
+  `scout_spawn` would: the same checks, the same full Run card with the routine named on top, shown to your human
+  privately. Nothing starts until they press Run.
+- `routine_draft({...})` proposes one after a run that went well ("do this every time I ask"): `from` (a run of yours
+  that is done with success) gives the network, secrets, report, placement and size as defaults; you write `name`,
+  `title`, `purpose`, the `task` with `{slot}`s and `params` (each slot's type: `choice` with `values`, `number` with
+  `min`, `max`, `decimals`, `date` with `from`/`to` days from today, `yesno`, `text` with `maxLength`). `routine`: a
+  routine you may use, to propose a change to it. Your human gets a Save card; nothing is saved until they press Save,
+  and you are told either way.
+
+A routine grants nothing you could not ask for yourself; it only saves writing the brief again.
+
 ## While it runs
 
 - `scout_status({id})` and `scouts_running` give Household's facts only: status, outcome, steps, tool counts, domain

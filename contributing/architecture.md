@@ -2196,6 +2196,27 @@ VM-booting keeper for `SourceValues`' suites.
   reader (`infra/legacy-scout-config.ts`) parses their sections and `House.legacyScouts` carries names and counts only;
   `app/old-scouts.ts` lists them (`/api/scouts-legacy`) and keeps the one-time notice (KV `scouts.legacy-notice.v1`);
   run rows from before are kept as read, and new rows carry a v0.28-readable `definition` and `capabilities: []`.
+- **Routines** (`core/routines.ts`, `app/routines.ts`, `app/routine-routes.ts`, `cli/routines.ts`, scouts phase 2): saved
+  scout briefs. A routine grants nothing: `Scouts.routineRun` resolves it in the caller's workspace, only for a caller
+  listed on it as its current incarnation (`Routines.forCaller`), parses the slot values strictly (`parseParams`: exact
+  keys, typed domains, exact decimals, dates counted from `todayIn` the Household timezone, text refused with a line
+  break before anything is cleaned), renders the task in one pass and calls `spawnAs` with the very arguments a
+  `scout_spawn` would take (the routine reference kept apart from them): every refusal, the Run card, its freeze and
+  rechecks are the spawn's. Its Run card gains `routineLine` (Household's fixed label, the name and revision only), is
+  checked whole as composed before the run is kept, says where the run works (`ScoutDeps.where`, `runCard`'s `away`)
+  and goes to the bot's private place only (`privateCards` → `ask(…, privately)` → `Chat.privateAdmission`). The run
+  records `fromRoutine` (id, name, revision: no slot values), never the legacy `routine` flag. Records: KV
+  `scouts.routines.v1.<workspace>` and `scouts.routine-drafts.v1.<workspace>`, strict zod, each bound to the workspace's
+  revision (`SourceAccounts.revision`; another revision reads as none and `follow` removes it, on every config write,
+  reload and stopped CLI edit), bots listed by incarnation; an unreadable record offers nothing and refuses edits. The
+  `routines` `BotScopes` hook takes a deleted bot off every routine (moving its revision) and drops its drafts and those
+  listing it. A bot's `routine_draft` is a draft with a fresh id and a Save card in its private place (`OwnerCard.act`);
+  `Routines.save` compares the pending draft, its target by id and revision (or the name still free) and its listed
+  incarnations, and consumes it with the routine's write in one transaction; a change to a routine voids drafts based
+  on it (`voidStale`). `draftSource` copies defaults only from the caller's own successful run (`Scouts.parent`), never
+  its task, data or a secret no longer eligible. The owner's start (`POST …/routines/:name/start`) is resolved by the
+  server at submission (optionally at the revision rendered) and recorded the same way. Writes need the daemon (the CLI
+  goes through `/api`).
 - **Previews** (`app/previews.ts`, `infra/preview-gateway.ts`): after owner approval, a separate temporary HTTP origin
   that bridges to one port in the bot's VM; never persisted across restarts. Core's owner-request kind `preview`: the
   bots' tools, prompt section and skill are the bundled plugin `preview`'s (`src/plugins/preview/`), through

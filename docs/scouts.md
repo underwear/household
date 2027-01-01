@@ -47,6 +47,24 @@ You can start a scout without a bot: **Start a scout** on the Scouts page, or `h
 
 A run holds CPU and memory from the moment it waits for **Run**; see [Resources](../resources/).
 
+## Routines
+
+A routine is a saved scout brief: an errand you want done again and again, with blanks for what changes each time. "Find bus tickets from Barcelona to Andorra for {date}, in the {time_of_day}" is one, with a date and a choice of morning, afternoon or evening. It keeps the task, the network, the secrets it names, its size, where it reports, and which bots may use it.
+
+**It grants nothing.** A bot uses one by name with the blanks filled in, and Household writes exactly the request the bot could have written itself: the same network rules (never every port), the same secrets you allowed for scouts, checked again at each run. Every run still waits on its full Run card, with the routine's name and revision on top and the task as the scout will get it. So a familiar name never hides an unusual request: you read the same card as for any run, and press Run.
+
+**Its card comes to you privately**, in your private chat with that bot or in the web chat, never in a group, whatever the bot asks: a routine's task is yours, and others in a group have not seen it. The card says where the scout will work and report.
+
+**Where routines come from.** After a run that went well, a bot can propose saving it ("do this every time I ask"): you get a short card, privately, with everything the routine would hold, and nothing is saved until you press **Save**. A bot may propose a change only to a routine it may use, and the card shows what each field is now. You can also save one from a run yourself (**Save as routine** on the Scouts page, `house routine add --from-run`), or write one from scratch (`house routine add`). Edit, rename and delete them on the Scouts page or with `house routine`; a change never touches a run already asked for.
+
+**Blanks are typed.** A choice from a list you set, a number within a range, a date within a window of days from today (in Household's time zone), yes or no, or one line of text up to a length you set. A bot's values must fit, and text can't start a line of its own.
+
+**Which bots.** The bots you list, or every bot enabled when you save it. A bot you delete is taken off every routine; one made again under its name is a different bot and is not listed until you list it again. A workspace deleted and made again under its name starts with no routines.
+
+**Starting one yourself.** **Start** on a routine, or `house routine start`, asks for its blanks, shows you the task as Household fills it in, and starts it as your own start (no card, like **Start a scout**). The run remembers which routine and revision it came from.
+
+Routines live in Household's database, not household.yaml: going back to an earlier release leaves them there unused, and runs started from them read as ordinary runs. Changes to routines need Household running.
+
 ## How long it takes to start
 
 A scout boots its harness's standard scout image, which already holds its browser and tools: nothing is installed when it starts, and it runs no Docker. Once you press **Run**, the image is made ready first: when it is on your computer already, that is a quick check, and its VM boots in seconds. The first scout after an update, or after the image was removed, downloads it first (several hundred megabytes, once per release; Household usually has it ahead of time, see [Operating](../operating/)). Meanwhile the run reads as **getting ready** on the Scouts page and in `house scout`, its launch card says so, and the bot that asked for it is told it is starting; if the image can't be had, or the run is stopped or ends before its thread is there, the launch card and the run say why. A release's image, or a release checkout's, is downloaded or the scout doesn't start: it is never built on your computer instead. While it downloads, everything else goes on: your bots, other workspaces, restarts. Scouts waiting for the same image share one download, and stopping one leaves the download going for the others. A download Household started ahead of time for a workspace with scouts on goes on until it is done, even if the scout waiting for it is stopped; one started for scouts alone stops once none of them waits for it.
@@ -55,6 +73,6 @@ If the image goes missing between that check and its VM's start, the scout doesn
 
 ## Scouts before v0.29
 
-Earlier releases had named scouts built from capabilities, bots' drafts of them and routine scouts that ran without asking. Since v0.29 there is one standard scout, and those are turned off but kept as they were. The Scouts page lists them as **Old scouts (inactive since v0.29)**, by name and count, and so does `house scout legacy`. A notice says once what stopped working, which keys that put a value inside a VM are gone, and which secrets stay hidden from bots until you allow scouts to use them; it stays until you dismiss it. Routine scouts come back in a later release.
+Earlier releases had named scouts built from capabilities, bots' drafts of them and routine scouts that ran without asking. Since v0.29 there is one standard scout, and those are turned off but kept as they were. [Routines](#routines) take the place of routine scouts, with every run on its card. The Scouts page lists them as **Old scouts (inactive since v0.29)**, by name and count, and so does `house scout legacy`. A notice says once what stopped working, which keys that put a value inside a VM are gone, and which secrets stay hidden from bots until you allow scouts to use them; it stays until you dismiss it.
 
 Going back to v0.28 finds them as they were. One thing can get in the way: v0.28 pauses a workspace when an old scout's capability uses a secret that is gone, or that bots get. It also pauses one when two secrets an old scout's capability uses share a variable. So showing such a secret to bots, deleting it, or changing its variable asks you to confirm first, saying so; hiding it again puts back what v0.28 needs. Deleting a bot is refused when taking it off an old scout's routine list would change anything else of the old scouts or capabilities, in any workspace (lists shared through YAML anchors): untangle them by hand first.
