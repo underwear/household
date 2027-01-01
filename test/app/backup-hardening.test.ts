@@ -9,7 +9,9 @@ import { tempDir } from "../helpers";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { backupContributors, publishTarget, type DataContributor } from "../../src/app/backup-data";
 import { knownCredentialSources } from "../../src/app/agents";
-import { exportHousehold } from "../../src/app/export";
+import { exportHousehold, secretHolders } from "../../src/app/export";
+import { importHousehold } from "../../src/app/import";
+import { packDir, unpackFile } from "../../src/infra/tarball";
 import { householdConfig } from "../../src/app/kinds";
 import { carryParked, listParked, parkedLines, parkedLock, planParked, removeParked, restoreParked, writeParked, type Parking } from "../../src/app/parked";
 import { homesRoot } from "../../src/app/homes";
@@ -255,4 +257,42 @@ test("an export reads the keys' sign-ins under the parked store's lock, with the
   rmSync(dirname(source.auth), { recursive: true });
   held.release();
   expect(await exporting).toBe("Codex subscription codex: a plain dedicated auth.json is required for backup");
+});
+
+// ---- M2: what a backup says holds secrets follows what it carries --------------------------------------------------
+
+test("a backup carrying a key's sign-in files says it holds that plugin's secrets, at export and at import, whatever its manifest lists", async () => {
+  const source = await blank();
+  mkdirSync(dirname(source.auth), { recursive: true });
+  writeFileSync(source.auth, CODEX_AUTH);
+  const file = join(tempDir(), "signin.tar.gz");
+  await exportHousehold(source.deps, file);
+  const note = "this backup may hold the secrets of plugin ChatGPT sign-in (codex-chatgpt) (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds";
+  expect(source.lines).toContain(note);
+  const dir = tempDir();
+  await unpackFile(file, dir, 1e9);
+  const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+  expect(manifest.pluginsHoldingSecrets).toEqual(["codex-chatgpt"]);
+  // An archive of an older Household, which listed none: said all the same, by the files it carries.
+  delete manifest.pluginsHoldingSecrets;
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest));
+  const older = join(tempDir(), "older.tar.gz");
+  await packDir(dir, older);
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  const runtime = new FakeRuntime();
+  runtime.homesDir = homesRoot(paths);
+  runtime.skillsDir = houseSkillsRoot(paths.stateDir);
+  const lines: string[] = [];
+  await importHousehold({ paths, runtime, log: (line) => lines.push(line) }, older);
+  expect(lines).toContain(note);
+  // A key with no sign-in files carried (none configured): nothing said of it.
+  const none = await blank(false);
+  await exportHousehold(none.deps, join(tempDir(), "none.tar.gz"));
+  expect(none.lines.join("\n")).not.toContain("may hold the secrets");
+});
+
+test("a local plugin added over a bundled one whose data holds secrets is still said to hold them, whatever its own copy says", () => {
+  const bundled = [{ manifest: { name: "household-plugin-keys", version: "1.0.0", household: { id: "keys", data: { holdsSecrets: true } } } }];
+  expect(secretHolders([{ id: "keys", version: "1.1.0", source: "local", dataVersion: 1 }], bundled, () => ({ holdsSecrets: false }))).toEqual(["keys"]);
+  expect(secretHolders([{ id: "other", version: "1.0.0", source: "local", dataVersion: 1 }], bundled, () => ({ holdsSecrets: false }))).toEqual([]);
 });

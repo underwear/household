@@ -24,7 +24,7 @@ import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
 import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
-import { assertDataDestination, byTarget, contributorFiles, dataTarget, filesContributors, publishTarget, readDataFile, type FilesContributor } from "./backup-data";
+import { assertDataDestination, byTarget, carriedHolders, contributorFiles, dataTarget, filesContributors, publishTarget, readDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import { dropStaging, newStaging, type BackupLock, type ImportPhase } from "../infra/backup-lock";
@@ -354,7 +354,14 @@ async function importHeld(
     // with the database, unread until they are added (p4-design.md §7.5).
     for (const plugin of lackedPlugins(manifest.plugins ?? [], bundled, paths.stateDir)) log(`plugin ${plugin.id} ${plugin.version}: this Household lacks it: its data is kept, unread, until you add it`);
     // Its data holds secret material (a GitHub App's private keys): the archive is to be kept as its secrets are.
-    const holding = holdsSecretsNote(manifest.pluginsHoldingSecrets ?? [], (id) => pluginLabel(bundled, id));
+    // Its data holds secret material as its manifest says, and as the files it carries say: this Household's contributors'
+    // data in it (from format 5 as its manifest lists it, before at a legacy contributor's own folder), whatever the
+    // Household that made it listed (P6.3d review M2).
+    const carriesFiles = (id: string) => manifest.format === BACKUP.format
+      ? manifest.data.some((row) => row.id === id && row.files.length > 0)
+      : contributors.some((each) => each.id === id && each.data.kind === "files" && each.data.legacy === true && lstatSync(join(root, each.folder), { throwIfNoEntry: false })?.isDirectory() === true);
+    const holders = [...new Set([...(manifest.pluginsHoldingSecrets ?? []), ...carriedHolders(contributors, carriesFiles)])].sort();
+    const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id));
     if (holding) log(holding);
     const config = entry(BACKUP.config);
     const database = entry(BACKUP.database);

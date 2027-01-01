@@ -20,6 +20,8 @@ export interface DataContributor {
   /** Its folder's name, beside the config. */
   readonly folder: string;
   readonly data: BackupData;
+  /** The plugin whose data it is (its id), when it has one: what a backup carrying its files says holds secrets. */
+  readonly plugin?: string;
   /** Its keys among `keys`, each with the account its marker names (a malformed one is none). */
   keys(keys: readonly AgentKey[]): BackupKey[];
 }
@@ -28,8 +30,15 @@ export interface DataContributor {
 export type FilesContributor = DataContributor & { readonly data: BackupFiles };
 
 /** The contributors of `sources`, in their order. */
-export const backupContributors = (sources: Iterable<Pick<CredentialSource, "id" | "folder" | "backup" | "provider" | "marker">>): DataContributor[] =>
-  [...sources].map((source) => ({ id: source.id, folder: source.folder, data: source.backup, keys: (keys) => sourceKeys(source, keys) }));
+export const backupContributors = (sources: Iterable<Pick<CredentialSource, "id" | "folder" | "backup" | "provider" | "marker"> & { plugin?: string }>): DataContributor[] =>
+  [...sources].map((source) => ({ id: source.id, folder: source.folder, data: source.backup, ...(source.plugin ? { plugin: source.plugin } : {}), keys: (keys) => sourceKeys(source, keys) }));
+
+/**
+ * The plugins of `contributors` whose files a backup carries (`carried`: whether it carries any of contributor `id`'s, as
+ * its data or parked), by id, in order: the sign-ins' tokens in it are those plugins' secrets.
+ */
+export const carriedHolders = (contributors: readonly DataContributor[], carried: (id: string) => boolean): string[] =>
+  [...new Set(contributors.flatMap((contributor) => (contributor.plugin && contributor.data.kind === "files" && carried(contributor.id) ? [contributor.plugin] : [])))];
 
 /** The contributors among `contributors` whose files a backup carries. */
 export const filesContributors = (contributors: Iterable<DataContributor>): FilesContributor[] =>

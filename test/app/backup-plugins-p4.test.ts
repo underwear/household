@@ -118,7 +118,7 @@ test("a plugin whose data holds secrets (a GitHub App's private keys): listed ap
     const text = readFileSync(join(dir, BACKUP.manifest), "utf8");
     return { file, lines, text, manifest: parseManifest(text) };
   };
-  const note = "this backup may hold the secrets of plugin Key keeper (keys) (a GitHub App's private key, say): keep it as safely as the secrets it already holds";
+  const note = "this backup may hold the secrets of plugin Key keeper (keys) (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds";
   // Never turned on: no data of it, not marked, nothing said (an older Household reads the list as before).
   const never = await exported(undefined);
   expect(never.manifest.plugins!.find((plugin) => plugin.id === "keys")).toEqual({ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 0 });
@@ -143,12 +143,12 @@ test("a plugin whose data holds secrets (a GitHub App's private keys): listed ap
   const other = blank();
   await importHousehold({ ...other.deps, bundled }, kept.file);
   expect(other.lines).toContain("plugin keys 1.0.0: this Household lacks it: its data is kept, unread, until you add it");
-  expect(other.lines).toContain("this backup may hold the secrets of plugin keys (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(other.lines).toContain("this backup may hold the secrets of plugin keys (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds");
   // A local plugin: by what its copy here says.
   const local = await exported(2, { id: "vaultcopy", holdsSecrets: true });
   expect(local.manifest.pluginsHoldingSecrets).toEqual(["keys", "vaultcopy"]);
   expect(() => parseManifestV023(local.text)).not.toThrow();
-  expect(local.lines).toContain("this backup may hold the secrets of plugins Key keeper (keys), Vault copy (vaultcopy) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(local.lines).toContain("this backup may hold the secrets of plugins Key keeper (keys), Vault copy (vaultcopy) (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds");
   // Only plugin ids are listed: anything else refuses the archive, as the rest of the manifest.
   expect(() => parseManifest(JSON.stringify({ ...kept.manifest, pluginsHoldingSecrets: ["Not An Id"] }))).toThrow();
 });
@@ -170,11 +170,11 @@ test("the backup of a Household that used the GitHub App (an account there, or i
   await unpackFile(file, dir, 1e9);
   const text = readFileSync(join(dir, BACKUP.manifest), "utf8");
   expect(parseManifest(text).pluginsHoldingSecrets).toEqual(["github-app"]);
-  expect(lines).toContain("this backup may hold the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(lines).toContain("this backup may hold the secrets of plugin GitHub App (github-app) (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds");
   expect(parseManifestV023(text)).toMatchObject({ format: 5, plugins: expect.arrayContaining([{ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 1 }]) });
   const target = blank();
   await importHousehold({ ...target.deps, bundled: bundledPlugins() }, file);
-  expect(target.lines).toContain("this backup may hold the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(target.lines).toContain("this backup may hold the secrets of plugin GitHub App (github-app) (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds");
   }
 });
 

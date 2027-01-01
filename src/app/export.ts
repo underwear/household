@@ -20,7 +20,8 @@ import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
-import { contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { carriedHolders, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { readParked } from "../infra/parked-data";
 import { carryParked, parkedCopyOf, parkedLock } from "./parked";
 import { withFileLock } from "../infra/file-lock";
 import { shownName } from "../core/backup-data";
@@ -245,7 +246,10 @@ async function exportHeld(
     const locals = (id: string) => localManifest(paths.stateDir, id);
     const plugins = archivedPlugins(join(staging, BACKUP.database), bundled);
     if (plugins.length) log(`plugins: ${plugins.map((plugin) => `${plugin.id} ${plugin.version} (${plugin.source}, data version ${plugin.dataVersion})`).join(", ")}; a local plugin's code is never in a backup`);
-    const holders = secretHolders(plugins, bundled, locals);
+    // Whose secrets it holds: each plugin whose database data says so, and each whose sign-ins' files it carries (its
+    // contributor's data, or parked), once each (P6.3d review M2).
+    const carried = new Set([...data.filter((row) => row.files.length).map((row) => row.id), ...parkedData(join(staging, BACKUP.parked))]);
+    const holders = [...new Set([...secretHolders(plugins, bundled, locals), ...carriedHolders(contributors, (id) => carried.has(id))])].sort();
     const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id) ?? locals(id)?.label);
     if (holding) log(holding);
     // The pair's proof: each file's digest as the archive holds it (the database's after its scrub, closed), checked by an
@@ -330,7 +334,13 @@ export function archivedPlugins(database: string, bundled: readonly { manifest: 
  * the archive's `pluginsHoldingSecrets` (p4-design.md §7.5).
  */
 export function secretHolders(plugins: readonly ManifestPlugin[], bundled: readonly { manifest: unknown }[], local: (id: string) => { holdsSecrets?: boolean } | undefined = () => undefined): string[] {
-  return plugins.filter((plugin) => plugin.dataVersion > 0 && (plugin.source === "bundled" ? bundledHolds(bundled, plugin.id) : local(plugin.id)?.holdsSecrets === true)).map((plugin) => plugin.id);
+  // A local copy added over a bundled one (`--override`) holds what the bundled one kept too: either saying so is enough.
+  return plugins.filter((plugin) => plugin.dataVersion > 0 && (bundledHolds(bundled, plugin.id) || (plugin.source === "local" && local(plugin.id)?.holdsSecrets === true))).map((plugin) => plugin.id);
+}
+
+/** The contributors whose files the parked data carried into `dir` holds (each entry's `data.id` with files), by id. */
+function parkedData(dir: string): string[] {
+  return readParked(dir).flatMap((each) => ("index" in each ? each.index.entries.flatMap((entry) => (entry.data && entry.files.length ? [entry.data.id] : [])) : []));
 }
 
 /** Whether bundled plugin `id`'s manifest says its data holds secrets. */
