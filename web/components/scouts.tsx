@@ -256,7 +256,7 @@ export function ScoutRuns({ house, pets = [], runs, running = false, refresh, sa
               ) : (
                 <Cell lines>
                   <span title={run.startedAt}>{ago(run.startedAt)}</span>
-                  <span className="hint">{run.title}{took(run) ? ` · took ${took(run)}` : ""}</span>
+                  <span className="hint">{run.title}{took(run) ? ` · took ${took(run)}` : ""}{run.fromRoutine ? ` · routine ${run.fromRoutine.name} r${run.fromRoutine.revision}` : ""}</span>
                 </Cell>
               )}
               <Cell label="Called by">

@@ -103,7 +103,7 @@ export interface TextFieldProps extends CommonProps {
   readOnly?: boolean;
   maxLength?: number;
   type?: "text" | "search" | "url" | "password";
-  inputMode?: "text" | "numeric" | "url";
+  inputMode?: "text" | "numeric" | "decimal" | "url";
   /** A caution that does not stop a save. */
   warning?: ReactNode;
 }

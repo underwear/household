@@ -89,18 +89,29 @@ export type RoutineForm = import("../src/core/routines").RoutineForm;
 /** A routine as the owner's views show it: its fields, its bots (each still the one listed), its runs. */
 export interface RoutineView extends Omit<RoutineForm, "bots"> { id: string; revision: number; bots: { name: string; current: boolean }[]; createdAt: string; updatedAt: string; runs: number; lastRun?: string; secretProblems?: string[] }
 /** A bot's proposal, waiting for the owner's Save. */
-export interface RoutineDraftView extends Omit<RoutineForm, "bots"> { id: string; bot: string; at: string; bots: string[]; from?: string; copied?: string[]; target: { name: string | null; revision: number; stale: boolean } | { new: string; stale: boolean } }
+export interface RoutineDraftView extends Omit<RoutineForm, "bots"> {
+  id: string; bot: string; at: string; bots: string[]; from?: string; copied?: string[];
+  /** Who it would list, by incarnation against the routine now: kept, added, a new bot under a listed name, replaced and kept off; and who it takes off. */
+  members?: { name: string; state: "kept" | "added" | "returning" | "off" }[]; removed?: string[];
+  /** The routine it would change, as it is now. */
+  current?: Omit<RoutineView, "runs" | "lastRun" | "secretProblems">;
+  target: { id?: string; name: string | null; revision: number; stale: boolean } | { new: string; stale: boolean };
+}
 /** A routine rendered for the owner's own start: the request the server would make with these slot values. */
-export interface RoutineRendered { routine: { id: string; name: string; revision: number }; task: string; network: "open" | string[]; secrets: string[]; placement: "same" | "thread"; size?: { cpus?: number; memoryMiB?: number }; secretProblems?: string[]; botProblem?: string }
+export interface RoutineRendered {
+  routine: { id: string; name: string; revision: number }; task: string; masked?: true; hidden?: number; network: "open" | string[]; secrets: string[]; placement: "same" | "thread"; size?: { cpus?: number; memoryMiB?: number }; secretProblems?: string[]; botProblem?: string;
+  /** Where it would work: the bot's private place, in words and by id (what a start is bound to); or why there is none. */
+  destination?: { bot: string; title: string; place: string; publicOrigin: string } | { problem: string };
+}
 
 const routine = (h: string, name: string) => `${base(h)}/routines/${encodeURIComponent(name)}`;
 export const routineApi = {
   list: (h: string) => call<RoutineView[]>("GET", `${base(h)}/routines`),
   create: (h: string, value: RoutineForm) => call<RoutineView>("POST", `${base(h)}/routines`, value),
-  update: (h: string, name: string, value: RoutineForm, revision: number) => call<RoutineView>("PUT", routine(h, name), { ...value, revision }),
-  remove: (h: string, name: string, revision: number) => call<void>("DELETE", `${routine(h, name)}?revision=${revision}`),
-  render: (h: string, name: string, params: Record<string, unknown>) => call<RoutineRendered>("POST", `${routine(h, name)}/render`, { params }),
-  start: (h: string, name: string, value: { params: Record<string, unknown>; revision: number; pet?: string }) => call<{ id: string; status: string; secrets?: NonNullable<ScoutRunView["secretHosts"]> }>("POST", `${routine(h, name)}/start`, value),
+  update: (h: string, name: string, value: RoutineForm, id: string, revision: number) => call<RoutineView>("PUT", routine(h, name), { ...value, id, revision }),
+  remove: (h: string, name: string, id: string, revision: number) => call<void>("DELETE", `${routine(h, name)}?id=${encodeURIComponent(id)}&revision=${revision}`),
+  render: (h: string, name: string, value: { params: Record<string, unknown>; values?: Record<string, string>; pet?: string }) => call<RoutineRendered>("POST", `${routine(h, name)}/render`, value),
+  start: (h: string, name: string, value: { id: string; revision: number; destination: string; pet: string; params: Record<string, unknown>; values?: Record<string, string>; secrets?: string[]; cpus?: number; memoryMiB?: number }) => call<{ id: string; status: string; manual?: true; secrets?: NonNullable<ScoutRunView["secretHosts"]> }>("POST", `${routine(h, name)}/start`, value),
   prefill: (h: string, run: string) => call<{ form: Partial<RoutineForm>; notes: string[] }>("GET", `${base(h)}/scout-runs/${encodeURIComponent(run)}/routine-prefill`),
   drafts: (h: string) => call<RoutineDraftView[]>("GET", `${base(h)}/routine-drafts`),
   save: (h: string, id: string) => call<RoutineView>("POST", `${base(h)}/routine-drafts/${encodeURIComponent(id)}/save`),

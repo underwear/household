@@ -45,7 +45,7 @@ test("Scouts: what a scout is, Settings and Start, a quiet line when none runs, 
   // Earlier releases' named scouts and capabilities are gone; routines (saved briefs, every run carded) are this release's.
   for (const gone of ["Capabilities", "+ New scout", ">Drafts<", "routine scouts", "Routine scouts"]) expect(html).not.toContain(gone);
   expect(html).toContain(">Routines<");
-  expect(html).toContain("each run still shows you its full Run card");
+  expect(html).toContain("each run a bot starts still shows you its full Run card");
   expect(html).toContain(">Save as routine<"); // on a run that succeeded
   expect(html).toContain("Read &lt;script&gt;bad&lt;/script&gt;");
   const busy = renderToStaticMarkup(<ScoutsPage {...props} initial={view({ runs: [run({ status: "running", outcome: undefined, network: "only api.github.com", secrets: ["github-token"] })] })} />);
