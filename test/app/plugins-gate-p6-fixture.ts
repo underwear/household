@@ -234,12 +234,13 @@ export async function p6Gate(options: { due?: boolean } = {}) {
     /** Every message of `pet` (text and status), in order. */
     messages: (pet: string) => f.read((store) => (store as unknown as { db: Database }).db.query("SELECT text, status FROM messages WHERE house = ? AND pet = ? ORDER BY id").all(W, pet) as { text: string; status: string }[]),
     /**
-     * A scout run of `meter` for B (on B's harness and key), started through the owner's API: its name, once it has
+     * A scout run of `meter` for B (on B's harness and key), started through the owner's API with `values` (its data),
+     * if any: its name, once it has
      * started (its task given to its agent). Not as soon as its VM is there: a run still starting when its bot becomes
      * unavailable is cancelled, not held with it (docs/bots.md), so a row that turns B off right away would race it.
      */
-    scoutRun: async () => {
-      const answer = (await f.api("POST", `/api/houses/${W}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"], pet: B }))!;
+    scoutRun: async (values?: Record<string, string>) => {
+      const answer = (await f.api("POST", `/api/houses/${W}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"], pet: B, ...(values ? { values } : {}) }))!;
       if (answer.status !== 201) throw new Error(`the scout run answered ${answer.status}: ${JSON.stringify(answer.body)}`);
       const run = (answer.body as { id: string }).id;
       await waitFor(() => f.runtime.containers.has(VM(run)), 10_000);

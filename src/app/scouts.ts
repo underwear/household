@@ -888,7 +888,34 @@ export class Scouts {
   private readonly makeable=new Set<string>();
   /** Runs whose VM a reload made (the daemon says so): their end says it was removed (`closingWords`). */
   private readonly made=new Set<string>();
-  vmMade(house:string,id:string){const r=this.run(house,id);this.makeable.delete(id);if(r&&(!terminal(r.status)||r.cleanupPending))this.made.add(id);}
+  /**
+   * A reload started the run's VM (the daemon says so): made, the first time. Any later one started it again, which only
+   * one Household stopped and kept itself can be (held with its bot, app/pet-plane.ts `keptStopped`): it booted anew,
+   * so what its memory held is gone (`valuesLost`).
+   */
+  vmMade(house:string,id:string){
+    const r=this.run(house,id);this.makeable.delete(id);
+    if(!r||(terminal(r.status)&&!r.cleanupPending))return;
+    if(this.made.has(id)&&!terminal(r.status))this.valuesLost(r);
+    this.made.add(id);
+  }
+  /**
+   * A run whose VM started again after a hold: the values it was given (its data, the secrets given mid-errand) were in
+   * its memory (`/run/household/secrets`), so they are gone. The resume stays, as documented, and is made honest: the
+   * scout and its thread (its owner) are told which, by name only; a given secret's request is forgotten, so the scout
+   * can ask for it again (`secret_ask`), as for its data. One that was given nothing is told nothing.
+   */
+  private valuesLost(r:ScoutRun){
+    const data=this.delivered.has(r.id)?(this.decisions.get(r.id)?.values??r.values??[]).map(value=>value.name):[];
+    const given=r.secretRequests.filter(q=>q.status==="given").map(q=>q.key);
+    const names=[...new Set([...data,...given])];
+    if(!names.length)return;
+    if(given.length)try{this.update(r,n=>{n.secretRequests=n.secretRequests.filter(q=>q.status!=="given");});}catch{this.log(`scout ${r.house}/${r.id}: its given secrets could not be forgotten after its VM started again`);}
+    const list=names.join(", ");
+    this.log(`scout ${r.house}/${r.id}: its VM started again after a hold; the values it was given are gone: ${list}`);
+    this.deps.send(r.house,r.id,`Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: ${list}. If you still need one, ask for it again with secret_ask; else go on without it, or finish as blocked.`);
+    void this.deps.notice(r,`${this.name(r)} started again after it was held. The values it was given are gone from its VM: ${list}. It was told, and may ask for them again.`,"notice").catch(()=>this.log(`scout ${r.house}/${r.id}: that its values are gone was not shown in its thread`));
+  }
   /** Runs whose VM a later reload could not make: never given their task, ending (`lateFailure`). */
   private readonly lost=new Set<string>();
   /** Whether its start stops here: it ended, or its VM was lost (its end under way says why). */

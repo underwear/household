@@ -410,6 +410,31 @@ test("ChatGPT sign-in off: B unavailable at once (Codex never runs without its t
   }
 }, 60_000);
 
+test("A scout run held with its bot starts again without the values in its memory: on again, the scout and its thread are told which, by name only, once", async () => {
+  const g = await p6Gate();
+  const daemon = await g.start();
+  try {
+    const run = await g.scoutRun({ meter_code: "synthetic-7731" });
+    const gone = "What was in /run/household/secrets is gone: meter_code.";
+    await g.turn("codex-chatgpt", false);
+    await waitFor(() => g.runtime.containers.get(VM(run))?.state === "stopped", 5000);
+    // Nothing said while it is held: its values are lost only when its VM starts again.
+    expect(g.given(run, gone)).toEqual([]);
+    await g.turn("codex-chatgpt", true);
+    await waitFor(() => g.runtime.containers.get(VM(run))?.state === "running" && g.given(run, gone).length > 0, 15_000);
+    await waitFor(() => g.notices(run).some((text) => text.includes("The values it was given are gone from its VM: meter_code.")), 5000);
+    await Bun.sleep(500);
+    expect(g.given(run, gone)).toHaveLength(1);
+    expect(g.notices(run).filter((text) => text.includes("gone from its VM"))).toHaveLength(1);
+    // Names only: the value is in no notice, no message and not in the event log, which says it by name too.
+    expect(JSON.stringify([g.notices(run), g.given(run, "secrets"), g.messages(run)])).not.toContain("synthetic-7731");
+    expect(g.lines.some((line) => line.includes(`scout ${W}/${run}: its VM started again after a hold; the values it was given are gone: meter_code`))).toBe(true);
+    expect(g.lines.join("\n")).not.toContain("synthetic-7731");
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
 for (const plugin of ["claude-signin", "codex-chatgpt"] as const) {
   const claude = plugin === "claude-signin";
   const label = claude ? "Claude sign-in" : "ChatGPT sign-in";

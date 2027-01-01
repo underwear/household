@@ -825,6 +825,40 @@ test("a run's VM may be booted once (QA M2, review 1): from its published launch
   await f.scouts.stop();
 });
 
+test("a run whose VM starts again after a hold (its bot unavailable) is told, with its thread, which values are gone, by name only; a given secret can be asked for again; a run given nothing is told nothing", async () => {
+  let f: ReturnType<typeof fixture> | undefined;
+  f = fixture({ extra: { launch: async () => { const placed = placedScout(f!.scouts, f!.config); if (placed) f!.scouts.vmMade("work", placed.name); } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Buy the ticket", network: "open", values: { passport_number: "X1234567Z", city: "Andorra" } }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "card_pin");
+  await f.scouts.askSecret(self, "ssh_key");
+  await f.scouts.refuseSecret(parent, id, "ssh_key");
+  await f.scouts.giveSecret(parent, id, "card_pin", "4321"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  expect(f.scouts.status(parent, id).secret_requests).toEqual([{ key: "card_pin", status: "given" }, { key: "ssh_key", status: "refused" }]);
+  const sent = f.sent.length, notices = f.notices.length;
+  // Held with its bot, then started again by a reload (the daemon says so): its memory is new.
+  f.scouts.vmMade("work", id); await settle();
+  const told = f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text);
+  expect(told).toEqual(["Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: passport_number, city, card_pin. If you still need one, ask for it again with secret_ask; else go on without it, or finish as blocked."]);
+  expect(f.notices.slice(notices)).toEqual([expect.stringContaining("started again after it was held. The values it was given are gone from its VM: passport_number, city, card_pin. It was told, and may ask for them again.")]);
+  // Names only, never a value; its bot is not told (the scout asks again, if it needs one).
+  expect(JSON.stringify([f.sent.slice(sent), f.notices.slice(notices), f.logs])).not.toMatch(/X1234567Z|Andorra|4321/);
+  expect(f.sent.slice(sent).filter((each) => each.pet === "parent")).toEqual([]);
+  // The given secret's request is forgotten: asked again, its bot decides again; a refusal stays final.
+  expect(f.scouts.status(parent, id).secret_requests).toEqual([{ key: "ssh_key", status: "refused" }]);
+  await f.scouts.askSecret(self, "card_pin");
+  expect(f.sent.slice(sent).filter((each) => each.pet === "parent" && each.text.includes("asks you for secret card_pin"))).toHaveLength(1);
+  await f.scouts.askSecret(self, "ssh_key");
+  expect(f.sent.slice(sent).filter((each) => each.text.includes("asks you for secret ssh_key"))).toEqual([]);
+  // A run given nothing: nothing lost, nothing said.
+  const bare = await f.scouts.spawn(parent, { task: "Look around", network: "open" }); await settle();
+  const before = [f.sent.length, f.notices.length];
+  f.scouts.vmMade("work", bare.id); await settle();
+  expect([f.sent.length, f.notices.length]).toEqual(before);
+  await f.scouts.stop();
+});
+
 test("a running scout whose VM is gone (QA M2) ends failed at once, outside the reload: said on its card, its launch card (over its \"spawned\") and in its thread; allocation freed, no task again", async () => {
   const rewrites: { text: string; link: boolean }[] = [];
   const statuses: string[] = [];
