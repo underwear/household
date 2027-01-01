@@ -4,6 +4,7 @@ import { houseFeatures, type HouseFeatures } from "./house-features";
 import { HouseholdError } from "./errors";
 import { block, SCOUTS_TAG, tagFreeJson } from "./tags";
 import type { PostedNotice } from "./channel";
+import type { RoutineRef } from "./routines";
 
 /*
  * Scouts (v0.29, scouts v2.2): one standard scout. A bot writes the brief, names the network and the workspace secrets
@@ -217,10 +218,11 @@ export const oldScoutSecretWords = (workspace: string, secret: string, capabilit
  * The scouts note as a bot gets it (the household-scouts block): sent at the start of a session, after compaction and
  * when it changes, as JSON lines. Empty while scouts are off. Never a name of an earlier scout.
  */
-export function scoutsBlock(house: { features?: Partial<HouseFeatures> }): string {
+export function scoutsBlock(house: { features?: Partial<HouseFeatures> }, routines: readonly string[] = []): string {
   if (!houseFeatures(house).scouts) return "";
-  const note = "Scouts, from Household: one standard scout in a disposable VM with a browser and base tools and no context about your human (skill household-scouts). Start one with scout_spawn({task, network}): network \"open\" (public hosts, ports 443 and 80) or the hosts it needs; secrets: names of workspace secrets your human allowed for scouts (scouts tool), filled in on their hosts; values: data you know that the task needs. Your human sees all of it on a Run card and presses Run. The scout reports to your human in its own thread; you get its status, and its report only if your human passes it. This replaces any older scouts list.";
-  return block(SCOUTS_TAG, [tagFreeJson({ note })]) + "\n";
+  const note = "Scouts, from Household: one standard scout in a disposable VM with a browser and base tools and no context about your human (skill household-scouts). Start one with scout_spawn({task, network}): network \"open\" (public hosts, ports 443 and 80) or the hosts it needs; secrets: names of workspace secrets your human allowed for scouts (scouts tool), filled in on their hosts; values: data you know that the task needs. Your human sees all of it on a Run card and presses Run. The scout reports to your human in its own thread; you get its status, and its report only if your human passes it. Routines are your human's saved scout briefs: routine_run({routine, params}) starts one on the same full Run card, and routine_draft proposes one for your human to save. This replaces any older scouts list.";
+  // Names only (`NAME_PATTERN`): the routines this bot may use now; the scouts tool says what each takes.
+  return block(SCOUTS_TAG, [tagFreeJson({ note, ...(routines.length ? { routines: [...routines] } : {}) })]) + "\n";
 }
 
 export type ScoutStatus = "waiting_approval" | "running" | "waiting_owner" | "done" | "failed" | "cancelled";
@@ -284,6 +286,12 @@ export interface ScoutRun {
    * they were (legacy, never used).
    */
   capabilities: unknown[];
+  /**
+   * The routine it was started from (scouts phase 2): its id, name and revision as the request was made, nothing of its slot
+   * values (the task shows them, masked and cleaned once). Never the legacy `routine` flag: an older release reads a run
+   * with this field as an ordinary run.
+   */
+  fromRoutine?: RoutineRef;
   /** Legacy (before v0.29): the named scout it was called by, whether it ran as routine, a Test install, a setup failure. */
   blueprint?: string; routine?: boolean; probe?: boolean; setupFailure?: string;
 }

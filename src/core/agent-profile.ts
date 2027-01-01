@@ -83,6 +83,7 @@ export const BOT_ONLY_TOOLS: readonly string[] = [
   "sideworker_spawn", "sideworker_profiles", "sideworker_close",
   "volume_request",
   "scouts", "scouts_running", "scout_spawn", "scouts_ended", "scout_thread_delete", "scout_status", "scout_cancel", "scout_send", "scout_file", "scout_secret", "scout_secret_refuse", "scout_secret_escalate",
+  "routine_run", "routine_draft",
 ];
 
 /** Each role's profile, without the parent of a helper (`profileOf` adds it). */
