@@ -341,11 +341,21 @@ function fakePackages() {
   write("playwright-core/package.json", JSON.stringify({ name: "playwright-core", version: "1.66.1", main: "index.js", exports: { ".": { types: "./index.d.ts", require: "./index.js", default: "./index.js" }, "./package.json": "./package.json", "./lib/*": "./lib/*.js", "./types/protocol": { types: "./types/protocol.d.ts" } } }));
   write("playwright-core/index.js", `const seen = process.env.PLAYWRIGHT_BROWSERS_PATH;
 globalThis.launched ??= [];
-class BrowserType { constructor(name) { this.name = name; }
-  launch(options) { globalThis.launched.push([this.name + ".launch", options]); return "browser"; }
-  launchServer(options) { globalThis.launched.push([this.name + ".launchServer", options]); return "server"; }
-  launchPersistentContext(dir, options) { globalThis.launched.push([this.name + ".launchPersistentContext", dir, options]); return "context"; }
-  executablePath() { return "/browsers/" + this.name; } }
+// FAKE_LAUNCH: how Chromium's launches fail, as a guest without a usable sandbox has them: "reject" (the real
+// launchers' promise) or "throw" a launch with the sandbox on, "all" every launch (its browser missing).
+const failing = (name, options) => name === "chromium" && (process.env.FAKE_LAUNCH === "all" || (options && options.chromiumSandbox && process.env.FAKE_LAUNCH));
+const outcome = (name, options, value) => {
+  if (!failing(name, options)) return value;
+  const error = new Error(process.env.FAKE_LAUNCH === "all" ? "browserType.launch: Executable doesn't exist" : "browserType.launch: Target page, context or browser has been closed\\nNo usable sandbox!");
+  if (process.env.FAKE_LAUNCH === "throw") throw error;
+  return Promise.reject(error);
+};
+class BrowserType { constructor(name) { this._name = name; }
+  name() { return this._name; }
+  launch(options) { globalThis.launched.push([this._name + ".launch", options]); return outcome(this._name, options, "browser"); }
+  launchServer(options) { globalThis.launched.push([this._name + ".launchServer", options]); return outcome(this._name, options, "server"); }
+  launchPersistentContext(dir, options) { globalThis.launched.push([this._name + ".launchPersistentContext", dir, options]); return outcome(this._name, options, "context"); }
+  executablePath() { return "/browsers/" + this._name; } }
 module.exports = { seen, chromium: new BrowserType("chromium"), firefox: new BrowserType("firefox"), devices: { "Pixel 7": {} } };
 `);
   write("playwright-core/lib/util.js", "module.exports = { util: true };\n");
@@ -367,20 +377,20 @@ function builtShim(tools: string): string {
 }
 
 /** Runs `code` in a fresh process where `playwright` and `playwright-core` are the shim's (as Node's global folder has them). */
-function inScoutVm(shimDir: string, tools: string, code: string, env: Record<string, string> = {}) {
+function inScoutVm(shimDir: string, tools: string, code: string, env: Record<string, string> = {}, stderr = "") {
   const project = tempDir();
   mkdirSync(join(project, "node_modules"));
   for (const name of ["playwright", "playwright-core"]) symlinkSync(join(shimDir, name), join(project, "node_modules", name));
   writeFileSync(join(project, "run.cjs"), code);
   const ran = Bun.spawnSync([process.execPath, join(project, "run.cjs")], { cwd: project, env: { PATH: process.env.PATH ?? "", HOUSEHOLD_SCOUT_TOOLS_DIR: tools, ...env }, stdout: "pipe", stderr: "pipe" });
-  expect({ code: ran.exitCode, stderr: ran.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+  expect({ code: ran.exitCode, stderr: ran.stderr.toString() }).toEqual({ code: 0, stderr });
   return JSON.parse(ran.stdout.toString()) as Record<string, unknown>;
 }
 
 const PROXY_ENV = { HTTPS_PROXY: "http://household:t%40ken@host.microsandbox.internal:3128", HTTP_PROXY: "http://household:t%40ken@host.microsandbox.internal:3128", NO_PROXY: "host.microsandbox.internal" };
 const PROXY = { server: "http://host.microsandbox.internal:3128", username: "household", password: "t@ken", bypass: "host.microsandbox.internal" };
 
-test("the browser proxy policy: every launch goes through Household's proxy for both schemes, with its credentials, unless it names its own; Chromium's sandbox stays off unless asked", () => {
+test("the browser proxy policy: every launch goes through Household's proxy for both schemes, with its credentials, unless it names its own; Chromium keeps its sandbox unless a launch turns it off", () => {
   const { proxyOf } = shim();
   expect(proxyOf(PROXY_ENV)).toEqual(PROXY);
   // Only an HTTP proxy variable set: the same (Chromium's one proxy serves http:// and https:// alike).
@@ -390,21 +400,55 @@ test("the browser proxy policy: every launch goes through Household's proxy for 
   const tools = fakePackages(), shimDir = builtShim(tools);
   const seen = inScoutVm(shimDir, tools, `const { chromium, firefox, devices } = require("playwright");
 chromium.launch({ headless: true }); chromium.launchServer(); chromium.launchPersistentContext("/work/profile", { viewport: null });
-chromium.launch({ proxy: { server: "http://other:1" }, chromiumSandbox: true }); firefox.launch();
+chromium.launch({ proxy: { server: "http://other:1" }, chromiumSandbox: false }); firefox.launch();
 console.log(JSON.stringify({ launched: globalThis.launched, path: chromium.executablePath(), devices: Object.keys(devices) }));`, PROXY_ENV);
   expect(seen.launched).toEqual([
-    ["chromium.launch", { headless: true, proxy: PROXY, chromiumSandbox: false }],
-    ["chromium.launchServer", { proxy: PROXY, chromiumSandbox: false }],
-    ["chromium.launchPersistentContext", "/work/profile", { viewport: null, proxy: PROXY, chromiumSandbox: false }],
+    ["chromium.launch", { headless: true, proxy: PROXY, chromiumSandbox: true }],
+    ["chromium.launchServer", { proxy: PROXY, chromiumSandbox: true }],
+    ["chromium.launchPersistentContext", "/work/profile", { viewport: null, proxy: PROXY, chromiumSandbox: true }],
     // A launch's own choice wins: its proxy, its sandbox.
-    ["chromium.launch", { proxy: { server: "http://other:1" }, chromiumSandbox: true }],
-    ["firefox.launch", { proxy: PROXY, chromiumSandbox: false }],
+    ["chromium.launch", { proxy: { server: "http://other:1" }, chromiumSandbox: false }],
+    // Only Chromium has that sandbox.
+    ["firefox.launch", { proxy: PROXY }],
   ]);
   // Everything else is the real package's.
   expect(seen.path).toBe("/browsers/chromium");
   expect(seen.devices).toEqual(["Pixel 7"]);
   // With no proxy in the environment: none is made up.
-  expect(inScoutVm(shimDir, tools, 'const { chromium } = require("playwright"); chromium.launch(); console.log(JSON.stringify(globalThis.launched));') as unknown).toEqual([["chromium.launch", { chromiumSandbox: false }]]);
+  expect(inScoutVm(shimDir, tools, 'const { chromium } = require("playwright"); chromium.launch(); console.log(JSON.stringify(globalThis.launched));') as unknown).toEqual([["chromium.launch", { chromiumSandbox: true }]]);
+});
+
+const SANDBOX_NOTE = (error: string) => `household-playwright: Chromium did not start with its sandbox on (${error}); starting it again with the sandbox off, as this process's later launches will. The scout's VM stays the boundary.\n`;
+
+test("Chromium's sandbox: a launch with it on that fails is said on stderr and made again without it, as are the process's later launches; a launch's own choice is never retried", () => {
+  const tools = fakePackages(), shimDir = builtShim(tools);
+  const script = `const { chromium, firefox } = require("playwright");
+(async () => {
+  const first = await chromium.launch({ headless: true });
+  const persistent = await chromium.launchPersistentContext("/work/profile", {});
+  const own = await Promise.resolve().then(() => chromium.launch({ chromiumSandbox: true })).catch((error) => "refused: " + error.message.split("\\n")[1]);
+  const other = await firefox.launch();
+  console.log(JSON.stringify({ first, persistent, own, other, launched: globalThis.launched }));
+})();`;
+  const expected = {
+    first: "browser", persistent: "context", own: "refused: No usable sandbox!", other: "browser",
+    launched: [
+      ["chromium.launch", { headless: true, chromiumSandbox: true }],
+      ["chromium.launch", { headless: true, chromiumSandbox: false }],
+      // Later launches go straight without it, and say nothing more.
+      ["chromium.launchPersistentContext", "/work/profile", { chromiumSandbox: false }],
+      // A launch that asked for the sandbox gets it, and its failure is its own.
+      ["chromium.launch", { chromiumSandbox: true }],
+      ["firefox.launch", {}],
+    ],
+  };
+  const note = SANDBOX_NOTE("browserType.launch: Target page, context or browser has been closed");
+  // The real launchers' promise rejects; a launcher that throws is taken the same way.
+  expect(inScoutVm(shimDir, tools, script, { FAKE_LAUNCH: "reject" }, note)).toEqual(expected);
+  expect(inScoutVm(shimDir, tools, script, { FAKE_LAUNCH: "throw" }, note)).toEqual(expected);
+  // A launch that fails without the sandbox too fails with that error: the note said what was tried.
+  const missing = inScoutVm(shimDir, tools, 'require("playwright").chromium.launch().then(() => console.log("{}"), (error) => console.log(JSON.stringify({ error: error.message, launched: globalThis.launched })));', { FAKE_LAUNCH: "all" }, SANDBOX_NOTE("browserType.launch: Executable doesn't exist"));
+  expect(missing).toEqual({ error: "browserType.launch: Executable doesn't exist", launched: [["chromium.launch", { chromiumSandbox: true }], ["chromium.launch", { chromiumSandbox: false }]] });
 });
 
 test("every way into Playwright gets the defaults: its subpaths (playwright/test, package.json, lib/*) through the shim, the test runner's browsers patched too", () => {
@@ -412,7 +456,7 @@ test("every way into Playwright gets the defaults: its subpaths (playwright/test
   const seen = inScoutVm(shimDir, tools, `const runner = require("playwright/test");
 runner.chromium.launch({});
 console.log(JSON.stringify({ test: runner.test, version: require("playwright/package.json").version, coreVersion: require("playwright-core/package.json").version, util: require("playwright-core/lib/util").util, launched: globalThis.launched }));`, PROXY_ENV);
-  expect(seen).toEqual({ test: "the test runner", version: "1.66.1", coreVersion: "1.66.1", util: true, launched: [["chromium.launch", { proxy: PROXY, chromiumSandbox: false }]] });
+  expect(seen).toEqual({ test: "the test runner", version: "1.66.1", coreVersion: "1.66.1", util: true, launched: [["chromium.launch", { proxy: PROXY, chromiumSandbox: true }]] });
   // The global packages keep the real names and versions; a types-only export is left to the real package.
   const made = JSON.parse(readFileSync(join(shimDir, "playwright", "package.json"), "utf8")) as { name: string; version: string; exports: Record<string, unknown> };
   expect({ name: made.name, version: made.version }).toEqual({ name: "playwright", version: "1.66.1" });
@@ -441,6 +485,6 @@ test("the playwright command: the browsers with no PLAYWRIGHT_BROWSERS_PATH, and
     expect({ code: ran.exitCode, stderr: ran.stderr.toString() }).toEqual({ code: 0, stderr: "" });
     return JSON.parse(ran.stdout.toString()) as { browsers: string; args: string[]; launched: unknown[] };
   };
-  expect(run(PROXY_ENV)).toEqual({ browsers: "/opt/household/playwright", args: ["screenshot", "http://docs.example/", "/tmp/out.png"], launched: [["chromium.launch", { headless: true, proxy: PROXY, chromiumSandbox: false }]] });
+  expect(run(PROXY_ENV)).toEqual({ browsers: "/opt/household/playwright", args: ["screenshot", "http://docs.example/", "/tmp/out.png"], launched: [["chromium.launch", { headless: true, proxy: PROXY, chromiumSandbox: true }]] });
   expect(run({ PLAYWRIGHT_BROWSERS_PATH: "/elsewhere" }).browsers).toBe("/elsewhere");
 });

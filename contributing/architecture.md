@@ -537,15 +537,16 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   Household's defaults on Playwright's browser types themselves (their class's launchers, once): Household's proxy for
   both schemes, with its credentials, from `HTTPS_PROXY`/`HTTP_PROXY` (Chromium takes no credentials from the
   environment, and a managed policy can carry none, so a launcher default it is; guest services play no part), and
-  Chromium's own sandbox off; a launch's own options win. Every way into the package (the library, its test runner, its
-  command) launches through those. ESM `import` of `playwright` from the global folder was never served (Node's global
-  folders are CommonJS only). **The Chromium sandbox stays off for v0.29**, as Playwright has it: the microVM is the
-  boundary Household enforces, and a renderer escape lands as the agent's user, which the scout's own agent already is
-  (untrusted by design, with sudo in its VM); what such an escape could reach (the run's values in its tmpfs, the
-  hosts its network allows) the agent reaches anyway, and the proxy and gateway hold for both. This holds for the host
-  boundary, not for isolation between pages and other work inside the guest. Turning it on would need unprivileged
-  user namespaces or a setuid helper in a guest kernel Household doesn't control, and a launch that fails there would
-  fail every scout. Not tested in a live guest yet: QA checks whether it could run enabled. `tools.sh --check` opens a
+  Chromium's own sandbox on (Playwright's default is off); a launch's own options win. Every way into the package (the
+  library, its test runner, its command) launches through those. ESM `import` of `playwright` from the global folder
+  was never served (Node's global folders are CommonJS only). **The Chromium sandbox is on**: QA on v0.29.0 saw
+  Chromium start with it inside the scout guest on both harnesses, so the guest kernel gives it what it needs. It adds isolation between pages and the rest of the agent's work inside the guest; the host boundary is still
+  the microVM alone (a renderer escape lands as the agent's user, which the scout's own agent already is, untrusted by
+  design with sudo in its VM, and the proxy and gateway hold for both). Because Household doesn't control the guest
+  kernel, a launch the shim made with the sandbox on that fails is retried once without it, with a note on stderr
+  (where the scout reads it), and the process's later launches go without it: a guest that loses the sandbox degrades
+  to the old default instead of failing every scout. A launch that chose `chromiumSandbox` itself is never retried,
+  and only Chromium gets the option. `tools.sh --check` opens a
   page with no `PLAYWRIGHT_BROWSERS_PATH` and an empty home too. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
   `playwright/`, then `browsers.lock` from the new playwright-core's `browsers.json` and download paths, each archive
   hashed) and keep `tools.sh` and `test/scripts/scout-image.test.ts` in step.

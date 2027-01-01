@@ -7,8 +7,10 @@
 //    its commands a fixed list of variables, and the agent's home is its run's own, empty folder;
 //  - every launch of a browser goes through Household's proxy for http:// and https:// alike, with the proxy's
 //    credentials from HTTPS_PROXY/HTTP_PROXY (Chromium takes none from the environment), unless it names its own proxy;
-//  - Chromium's own sandbox stays off, as Playwright has it, unless a launch asks for it: the microVM is the boundary
-//    (contributing/architecture.md, "Standard scout images"; not tested in a live guest yet).
+//  - Chromium keeps its own sandbox on (Playwright's default is off), unless a launch turns it off: QA saw it start with
+//    the sandbox inside the scout's guest on both harnesses. Should a launch with the sandbox on fail all the same, the
+//    shim says so on stderr, where the scout sees it, and launches again without it, as do the process's later launches:
+//    no scout breaks on it, and the microVM stays the boundary (contributing/architecture.md, "Standard scout images").
 // A launch's own options always win: these are defaults only. They are set on Playwright's browser types themselves
 // (their launchers, once), so every way into the package (the library, its test runner, its command) gets them.
 
@@ -36,27 +38,61 @@ function proxyOf(env) {
   return proxy;
 }
 
-/** A launch's options with Household's defaults under them. */
+/** A launch's options with Household's proxy under them. */
 function withDefaults(options, env) {
   const out = Object.assign({}, options);
   if (out.proxy === undefined) {
     const proxy = proxyOf(env);
     if (proxy) out.proxy = proxy;
   }
-  if (out.chromiumSandbox === undefined) out.chromiumSandbox = false;
   return out;
 }
 
-/** Household's defaults on browser type `type`'s launchers: on its class (every instance of it), or itself. */
-function patchType(type, env) {
+/** The first line of a failed launch's error, for the note that it is tried again. */
+const firstLine = (error) => String((error && error.message) || error).split("\n")[0];
+
+/**
+ * Chromium's launch `original` with the sandbox on, unless the launch chose (`chosen`): should it fail, once on stderr
+ * and again without the sandbox, and `sandbox.off` from then on. A launch's own choice is never retried.
+ */
+function withSandbox(original, self, args, at, chosen, sandbox, stderr) {
+  if (chosen) return original.apply(self, args);
+  const unsandboxed = () => {
+    const again = args.slice();
+    again[at] = Object.assign({}, args[at], { chromiumSandbox: false });
+    return original.apply(self, again);
+  };
+  if (sandbox.off) return unsandboxed();
+  const failed = (error) => {
+    sandbox.off = true;
+    stderr.write(`household-playwright: Chromium did not start with its sandbox on (${firstLine(error)}); starting it again with the sandbox off, as this process's later launches will. The scout's VM stays the boundary.\n`);
+    return unsandboxed();
+  };
+  const sandboxed = args.slice();
+  sandboxed[at] = Object.assign({}, args[at], { chromiumSandbox: true });
+  let result;
+  try { result = original.apply(self, sandboxed); } catch (error) { return failed(error); }
+  return result && typeof result.then === "function" ? result.then(undefined, failed) : result;
+}
+
+/**
+ * Household's defaults on browser type `type`'s launchers: on its class (every instance of it), or itself. Chromium
+ * (`chromium`) gets its sandbox on too.
+ */
+function patchType(type, env, chromium, stderr) {
   const proto = Object.getPrototypeOf(type);
   const target = proto && proto !== Object.prototype && typeof proto.launch === "function" ? proto : type;
+  /** Whether a launch with the sandbox on failed in this process: later ones go without it. */
+  const sandbox = { off: false };
   for (const [name, at] of Object.entries(LAUNCHERS)) {
     const original = target[name];
     if (typeof original !== "function" || original[PATCHED]) continue;
     const patched = function (...args) {
       args[at] = withDefaults(args[at], env);
-      return original.apply(this, args);
+      // Only Chromium has this sandbox: a class shared by the browser types asks each instance which it is.
+      const isChromium = this === chromium || (!!this && typeof this.name === "function" && this.name() === "chromium");
+      if (!isChromium) return original.apply(this, args);
+      return withSandbox(original, this, args, at, args[at].chromiumSandbox !== undefined, sandbox, stderr);
     };
     patched[PATCHED] = true;
     target[name] = patched;
@@ -64,8 +100,8 @@ function patchType(type, env) {
 }
 
 /** Household's defaults on each browser type of `core` (playwright-core as loaded). */
-function patch(core, env = process.env) {
-  for (const name of ["chromium", "firefox", "webkit"]) if (core && core[name] && typeof core[name] === "object") patchType(core[name], env);
+function patch(core, env = process.env, stderr = process.stderr) {
+  for (const name of ["chromium", "firefox", "webkit"]) if (core && core[name] && typeof core[name] === "object") patchType(core[name], env, name === "chromium" ? core[name] : undefined, stderr);
   return core;
 }
 
