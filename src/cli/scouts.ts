@@ -80,7 +80,7 @@ interface ScoutAgent { agent: string; key: string; model?: string; reasoningEffo
 interface Limits { maxScouts?: number; cpus: number; memoryMiB: number }
 interface RunView {
   id: string; scout: string; title: string; blueprint?: string; capabilities?: string[]; number?: number; byOwner?: boolean; network?: string; secrets: string[]; secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[]; values: { name: string; size: number }[];
-  image?: ScoutImage; fromRoutine?: { id: string; name: string; revision: number }; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
+  image?: ScoutImage; fromRoutine?: { id: string; name: string; revision: number }; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; reportFormat?: "html"; setupFailure?: string;
 }
 interface RunDetail extends RunView {
   createdAt: string; runtime?: string; tools: Record<string, number>; files: { id: string; type: string; size: number }[];
@@ -120,6 +120,13 @@ const firstLine = (text: string, max = 80) => {
 };
 /** Who started a run: you, or the bot that called it. */
 const caller = (run: RunView) => (run.byOwner ? "by you" : `for ${run.parent}`);
+/**
+ * A scout's last message as text, nothing of it lost: one written in its channel's HTML read as the chat shows it
+ * (entities decoded, tags gone, a link's address after its text); any other (plain, Markdown) exactly as written.
+ * `say` escapes terminal controls in either.
+ */
+export const reportWords = (r: { report?: string; reportFormat?: "html" }): string => (r.reportFormat === "html" ? richText(r.report ?? "", { links: true }) : r.report ?? "");
+
 /** A run's moment: its date, time and zone (`momentWords`); "-" for none. */
 const time = (iso: string | undefined) => (iso && !Number.isNaN(Date.parse(iso)) ? momentWords(Date.parse(iso)) : "-");
 
@@ -329,7 +336,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const ended = await waitFor(paths, run(started.id), values.json ? undefined : say);
     process.exitCode = (ended.outcome ? ended.outcome === "success" : ended.status === "done") ? 0 : 1;
     return out(values, ended, () => {
-      if (ended.report) say(`its last message:\n${richText(ended.report)}`);
+      if (ended.report) say(`its last message:\n${reportWords(ended)}`);
     });
   }
   if (!name) throw noSuchForm("scout", args, SCOUT_USAGE);
@@ -356,8 +363,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       if (r.networkRequests.length) say(`network asks ${r.networkRequests.map((q) => `${q.domain} ${q.status}`).join(", ")}`);
       say(`task         ${r.task}`);
       if (r.setupFailure) say(`# setup failed\n${r.setupFailure}`);
-      // The scout's message as the chat showed it: its HTML read as text (entities decoded, tags gone).
-      if (r.report) say(`# its last message\n${richText(r.report)}`);
+      if (r.report) say(`# its last message\n${reportWords(r)}`);
     });
   }
   if (verb === "logs" && rest.length === 0) {

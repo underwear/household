@@ -110,6 +110,12 @@ export type Audience = "private" | "group";
 export interface ReplyFormat {
   name: string;
   instructions: string;
+  /**
+   * What its (regular) text is written in, when it is markup Household reads: `html`, the HTML of Household's own cards
+   * (`richNodes`). A client that shows such a text as text reads it through that (`house scout status`); none, it is
+   * shown as written.
+   */
+  markup?: "html";
   rich?: { name: string; instructions: string };
 }
 

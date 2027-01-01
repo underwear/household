@@ -71,8 +71,11 @@ export function plainNodes(text: string): ChatNode[] {
   return nodes;
 }
 
-/** The text of `nodes` (or of Household HTML): leaves joined, blocks on lines of their own, a row's cells by tabs. */
-export function richText(input: ChatNode[] | string): string {
+/**
+ * The text of `nodes` (or of Household HTML): leaves joined, blocks on lines of their own, a row's cells by tabs.
+ * `links`: a link's address kept after its text, «Book here (https://…)», where the text is not the address itself.
+ */
+export function richText(input: ChatNode[] | string, { links = false }: { links?: boolean } = {}): string {
   const nodes = typeof input === "string" ? richNodes(input) : input;
   // A block owes a line break to what follows it; a text that starts with one pays it.
   let out = "", owed = false;
@@ -88,6 +91,7 @@ export function richText(input: ChatNode[] | string): string {
       case "hr": put("---"); break;
       case "image": put(node.alt); break;
       case "row": node.c.forEach((cell, index) => { if (index) put("\t"); for (const child of cell.t === "cell" ? cell.c : [cell]) write(child); }); break;
+      case "a": { const from = out.length; for (const child of node.c) write(child); if (links && out.slice(from).trim() !== node.url) put(` (${node.url})`); break; }
       default: for (const child of node.c) write(child);
     }
     if (isBlock(node)) owed = true;

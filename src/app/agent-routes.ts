@@ -58,7 +58,7 @@ export interface AgentRoutesOptions {
   /** Whether a workspace switch is on for the caller; without it, no provider with a `feature` offers anything. */
   featureEnabled?: (caller: PetIdentity, feature: string) => boolean;
   /** A scout's text checked before it leaves (`reply`, `edit_reply`, `network_request`, `send_file`), and its replies seen. */
-  guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller: PetIdentity, text: string): void };
+  guard?: { redact(caller: PetIdentity, payload: unknown): unknown; replied?(caller: PetIdentity, text: string, at: { channel?: unknown; place?: unknown; format?: unknown }): void };
   /** Where an unexpected tool failure goes (`toolFailureLog`). */
   failed?: (failure: McpFailure<PetIdentity>) => void;
   /** The caller's incarnation as its request comes in. */
@@ -307,7 +307,7 @@ export function agentRoutes({ delivery, profileOfCaller, providers, featureEnabl
     const signal = fenced ? fenced.signal : given;
     // Released once the call is over: the fence is never left on its bot's signal.
     try {
-      const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text);
+      const result=await tool.call(caller, guard && ["reply","edit_reply","network_request","send_file"].includes(tool.name) ? { ...args, ...guard.redact(caller, Object.fromEntries(Object.entries(args).filter(([key]) => tool.name === "network_request" ? ["domain", "reason"].includes(key) : tool.name === "send_file" ? key === "caption" : ["text", "buttons"].includes(key)))) as Record<string,unknown> } : args,signal);if(tool.name==="reply"&&typeof args.text==="string")guard?.replied?.(caller,args.text,{channel:args.channel,place:args.place,format:args.format});
       return result;
     } finally { fenced?.release(); }
   } })), failed);

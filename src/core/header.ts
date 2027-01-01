@@ -133,7 +133,7 @@ export function cleanChannel({ id, kind, name, audience, meta, replyFormat }: He
     kind: clean(kind),
     name: clean(name),
     audience,
-    ...(replyFormat ? { replyFormat: { name: clean(replyFormat.name), instructions: clean(replyFormat.instructions, 2000), ...(replyFormat.rich ? { rich: { name: clean(replyFormat.rich.name), instructions: clean(replyFormat.rich.instructions, 2000) } } : {}) } } : {}),
+    ...(replyFormat ? { replyFormat: { name: clean(replyFormat.name), instructions: clean(replyFormat.instructions, 2000), ...(replyFormat.markup === "html" ? { markup: "html" as const } : {}), ...(replyFormat.rich ? { rich: { name: clean(replyFormat.rich.name), instructions: clean(replyFormat.rich.instructions, 2000) } } : {}) } } : {}),
     ...(meta && Object.keys(meta).length > 0 ? { meta: cleanMeta(meta) } : {}),
   };
 }

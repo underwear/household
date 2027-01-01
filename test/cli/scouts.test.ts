@@ -268,11 +268,16 @@ test("an approved run getting ready reads as getting ready in every listing (an 
   expect(said.find((line) => line.startsWith("times"))).toMatch(/^times {8}created \d{1,2} [A-Z][a-z]{2,3} \d{4}, \d{2}:\d{2} \S+  started - {2}ended -$/);
 });
 
-test("QA m6: status shows a scout's last message as the chat showed it: its HTML read as plain text", async () => {
-  const run = { id: "scout-1", title: "🧭 Scout #1", status: "done", outcome: "success", parent: "sibling", task: "Find tickets", secrets: [], values: [], steps: 0, report: "&lt;!doctype html&gt; a &amp; b <b>bold</b>\n<code>x &lt; y</code>" };
+test("QA m6 (and its review): status shows a scout's last message with nothing of it lost: its channel's HTML read as text with each link's address; plain text exactly as written", async () => {
+  const base = { id: "scout-1", title: "🧭 Scout #1", status: "done", outcome: "success", parent: "sibling", task: "Find tickets", secrets: [], values: [], steps: 0, createdAt: new Date().toISOString(), files: [], secretRequests: [], networkRequests: [], tools: {} };
+  const html = { ...base, report: '&lt;!doctype html&gt; a &amp; b <b>bold</b>\n<code>x &lt; y</code> <a href="https://example.org/ticket/42">Book here</a> <a href="https://example.org/same">https://example.org/same</a>', reportFormat: "html" };
+  const plain = { ...base, id: "scout-2", report: "Use the literal string <b>A&amp;B</b> and `<i>`" };
   const { paths, said } = await daemon({
-    "GET /api/houses/work/scout-runs/scout-1": { body: { ...run, createdAt: new Date().toISOString(), files: [], secretRequests: [], networkRequests: [], tools: {} } },
+    "GET /api/houses/work/scout-runs/scout-1": { body: html },
+    "GET /api/houses/work/scout-runs/scout-2": { body: plain },
   });
   await runScouts(paths, "scout", ["status", "work", "scout-1"], {});
-  expect(said.at(-1)).toBe("# its last message\n<!doctype html> a & b bold\nx < y");
+  expect(said.at(-1)).toBe("# its last message\n<!doctype html> a & b bold\nx < y Book here (https://example.org/ticket/42) https://example.org/same");
+  await runScouts(paths, "scout", ["status", "work", "scout-2"], {});
+  expect(said.at(-1)).toBe("# its last message\nUse the literal string <b>A&amp;B</b> and `<i>`");
 });

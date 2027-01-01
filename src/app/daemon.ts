@@ -4233,7 +4233,12 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // tools at once, one turned off takes them away.
         providers: () => [...toolProviders, ...(pluginConnectors?.toolProviders() ?? []), ...plugins.toolProviders()],
         featureEnabled: (caller, feature) => features.enabled(appliedHousehold?.houses, caller, feature),
-        guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text) => scouts.recordReply(c, text) },
+        guard: { redact: (c, payload) => scouts.redactPayload(c, payload), replied: (c, text, at) => {
+          // What the reply was written in, as its destination declares it (a rich reply is Markdown): how it is read back.
+          let markup: "html" | undefined;
+          try { markup = at.format === "rich" ? undefined : chat.replyFormat(c.house, c.pet, typeof at.channel === "string" ? at.channel : undefined, typeof at.place === "string" ? at.place : undefined).markup; } catch { markup = undefined; }
+          scouts.recordReply(c, text, markup);
+        } },
         failed: toolFailureLog(failures),
         // Its incarnation as its request comes in: what it then writes into its home is bound to it (`homeAccess.bound`).
         incarnationOf: (caller) => records.incarnations.current(caller.house, caller.pet)?.id,
