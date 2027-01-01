@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type ImportPhase, type LockState } from "../infra/backup-lock";
+import { BackupLock, clearStaleLock, cutOffRestore, missingWayOut, unreadableWayOut, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type ImportPhase, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
 import { restoreStages, settleRestoreStages, type RestoreStage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
@@ -230,7 +230,7 @@ function refuseForBackup(stateDir: string, { now, alive, next, once, anyLive = f
   // A migration restore not finished, first: its own mark (`restoreMarker` off only for that restore, which reads it).
   if (restoreMarker) refuseOnRestoreMarker(stateDir);
   const there = readBackupLock(stateDir);
-  if (there && "unreadable" in there) throw new HouseholdError(`${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it, then ${next}`);
+  if (there && "unreadable" in there) throw new HouseholdError(`${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): ${unreadableWayOut(next)}`);
   const state = there?.state;
   if (!state) return;
   const live = lockLive(state, now, alive);
@@ -355,7 +355,7 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
   if (marked) findings.push({ ok: false, text: `restore: ${marked}` });
   const there = readBackupLock(stateDir);
   let live: LockState | undefined;
-  if (there && "unreadable" in there) findings.push({ ok: false, text: `backup: ${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it` });
+  if (there && "unreadable" in there) findings.push({ ok: false, text: `backup: ${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): ${unreadableWayOut()}` });
   else if (there) {
     const { state } = there;
     if (lockLive(state, now, alive)) {
@@ -450,6 +450,8 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     throw new HouseholdError("the restore's record changed while it was read: run `house import --abandon` again");
   }
   let phase = previous.phase;
+  /** What it moved aside and is not found; `blocked`: that many, not accepted (`yes`): Household stays stopped. */
+  let missing = 0, blocked = 0;
   // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock); an
   // old home it had moved aside, of a home its record names and still missing, put back.
   // Of its own stages only (`ownStage`): another restore's of the same home kept an older one.
@@ -471,7 +473,6 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
       renameSync(path, to);
       log(`set aside what the restore wrote: ${path} → ${to}`);
     };
-    let missing = 0;
     for (const entry of [...phase.moved]) {
       const rest = { ...phase, moved: phase.moved.filter((each) => each !== entry), written: phase.written.filter((each) => each.path !== entry.path) };
       // Decided by what is on disk, not only by the record (a move done but not recorded, its record's write failed):
@@ -483,7 +484,8 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
       if (!lstatSync(entry.aside, { throwIfNoEntry: false })) {
         missing++;
         log(`not found: ${entry.aside} — it cannot be put back; ${existsSync(entry.path) ? `${entry.path} stays as the restore wrote it` : `there is no ${entry.path}`}`);
-        save(rest);
+        // Kept in the record until the owner accepts the loss (`yes`): Household stays stopped on it till then.
+        save(yes ? rest : { ...rest, moved: phase.moved });
         continue;
       }
       setAside(entry.path);
@@ -500,11 +502,17 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     for (const home of phase.homes) if (home.done) log(`replaced by the restore, cannot be put back: ${home.path}`);
     log("parked data the restore wrote stays parked (house status lists it)");
     const replaced = phase.homes.some((home) => home.done);
-    log(missing ? `abandoned, ${missing} of what it moved aside not found (above): Household can start; check its config before you do` : `abandoned: Household is as it was before the restore${replaced ? ", but for the homes it replaced (above)" : ""}`);
+    if (missing && !yes) blocked = missing;
+    else log(missing ? `abandoned, ${missing} of what it moved aside not found (above), accepted: Household can start; check its config before you do` : `abandoned: Household is as it was before the restore${replaced ? ", but for the homes it replaced (above)" : ""}`);
   } catch (error) {
     // Its record stays, as far as it got: run again, it goes on from there.
     lock.fail();
     throw new HouseholdError(`the abandon stopped: ${(error as Error).message}. Fix that, then run \`house import --abandon\` again (it goes on from where it stopped)`);
+  }
+  if (blocked) {
+    // Originals missing: its record stays (naming only them), so Household stays stopped until the owner accepts that.
+    lock.fail();
+    throw new HouseholdError(`${blocked} of what the restore moved aside ${blocked === 1 ? "was" : "were"} not found (above), so Household stays stopped: ${missingWayOut(phase.suffix)}`);
   }
   lock.release({ committed: true });
 }

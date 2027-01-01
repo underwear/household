@@ -331,3 +331,9 @@ test("a parked entry with one key in the way is refused whole, naming that key: 
   expect(readFileSync(join(other, "auth.json"), "utf8")).toBe("its own");
   expect(readFileSync(setup.index, "utf8")).toBe(setup.before);
 });
+
+test("a lock that cannot be read keeps Household stopped, and the refusal gives the way out: the exact command, and what it keeps aside", () => {
+  const stateDir = tempDir();
+  writeFileSync(join(stateDir, "backup.lock"), "garbage");
+  expect(() => refuseStartForBackup(stateDir, T0)).toThrow(`${join(stateDir, "backup.lock")} cannot be read (not JSON): if no backup or restore runs, run \`house import --abandon --yes\` to clear it, then start: it keeps that file aside as backup.lock.unreadable-<time> and puts nothing back (look for *.bak-* files beside the config and the database)`);
+});

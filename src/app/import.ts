@@ -298,6 +298,16 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
   return { ...prior, moved, written, homes };
 }
 
+/**
+ * Whether a restore that writes `writes` and replaces `replaces` is the same operation as `prior` (a restore cut off
+ * midway): the very same paths, nothing more or less. Another backup (with a TLS dir, an install key, keys or homes the
+ * other has not) is not: merged, the record would no longer say what an abandon puts back.
+ */
+function sameOperation(prior: Committing, writes: readonly string[], replaces: readonly string[]): boolean {
+  const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && [...a].sort().every((each, at) => each === [...b].sort()[at]);
+  return same(prior.written.map(({ path }) => path), writes) && same(prior.homes.map(({ path }) => path), replaces);
+}
+
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
 async function importHeld(
   { paths, runtime, log, now = () => new Date(), contributors = knownDataContributors(), freeBytes = freeOn, bundled = bundledPlugins(), signinFolders = knownSigninFolders() }: BackupDeps,
@@ -560,6 +570,13 @@ async function importHeld(
     for (const [what, path] of [["config", paths.configFile], ["database", paths.database]] as const) {
       if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new HouseholdError(`the ${what} ${path} is a link: a restore replaces the file itself, so it is refused here; put the file in its place (or point HOUSEHOLD_CONFIG_DIR at its folder), then import`);
     }
+    // What this restore writes and replaces: recorded in its phase, and, over a restore cut off midway, the same as that
+    // one's or refused (a change of operation, another backup, is never merged into its record: it is abandoned first).
+    const writes = [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(houseSkillsRoot(paths.stateDir), house))];
+    const replaces = restore.map(({ volume }) => `volume ${volume}`);
+    if (prior && !sameOperation(prior, writes, replaces)) {
+      throw new HouseholdError(`a restore stopped midway at ${prior.at} of another backup than this one (it writes and replaces other things): nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`);
+    }
     // The config's write count, checked before anything moves: a damaged one, or one with no room left, refuses here.
     preflightConfigCount(paths.configFile);
     // The parked store's lock, taken before the commit (a wait or a refusal here changes nothing), held through it.
@@ -578,8 +595,8 @@ async function importHeld(
       const planned: Committing = {
         name: "committing", suffix: stamp, at: now().toISOString(),
         moved: [...present.map((path) => ({ path, aside: asideName(path, paths.database, suffix) })), ...usedSkills.map((house) => ({ path: join(skillsRoot, house), aside: join(skillsRoot, `${house}${suffix}`) }))],
-        written: [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(skillsRoot, house))].map((path) => ({ path })),
-        homes: restore.map(({ volume }) => ({ path: `volume ${volume}` })),
+        written: writes.map((path) => ({ path })),
+        homes: replaces.map((path) => ({ path })),
       };
       let phase = prior ? mergeCutOff(prior, planned) : planned;
       lock.update({ phase });

@@ -1501,6 +1501,22 @@ test("running the import again after a restore was cut off, refused before it co
   expect(readFileSync(dest.paths.configFile, "utf8")).toBe(dest.before);
 });
 
+test("over a restore cut off midway, an import of another backup (writing other things) is refused, nothing changed, until the cut-off one is abandoned", async () => {
+  const { file } = await exported();
+  const dest = await cutOff(file);
+  // Another backup: without the CA, so it would not write the TLS dir the cut-off one did.
+  const other = await altered(file, (dir) => { rmSync(join(dir, "tls", "ca.crt")); rmSync(join(dir, "tls", "ca.key")); });
+  const phaseOf = () => { const there = readBackupLock(dest.paths.stateDir); return there && "state" in there ? there.state.phase : undefined; };
+  const before = phaseOf();
+  const config = readFileSync(dest.paths.configFile, "utf8");
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, other, { force: true }))).toBe(`a restore stopped midway at ${(before as { at: string }).at} of another backup than this one (it writes and replaces other things): nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`);
+  expect(phaseOf()).toEqual(before);
+  expect(readFileSync(dest.paths.configFile, "utf8")).toBe(config);
+  // Abandoned, the other backup imports.
+  abandonImport(dest.paths.stateDir, () => {});
+  await importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, other, { force: true });
+});
+
 test("a restore run again over one cut off right after a move it never recorded keeps that original: an abandon puts it back", async () => {
   const { file } = await exported();
   const dest = await cutOff(file);

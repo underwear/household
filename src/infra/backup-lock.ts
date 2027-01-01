@@ -104,9 +104,25 @@ export const lockLive = (state: LockState, now: number, alive: (pid: number) => 
 /** What a running backup or restore is, for a refusal: who and since when. */
 export const heldBy = (state: LockState) => `${state.kind === "export" ? "a backup" : state.kind === "import" ? "a restore" : "a change of parked data"} is running (pid ${state.pid}, since ${state.started})`;
 
-/** A restore that stopped midway, and what to do: run it again, or put back what it moved aside. */
+/**
+ * The way out of a lock that cannot be read (Household stays stopped until then): the exact command, and what it keeps
+ * aside. Nothing is put back: what the restore moved is not known.
+ */
+export const unreadableWayOut = (then?: string) =>
+  `if no backup or restore runs, run \`house import --abandon --yes\` to clear it${then ? `, then ${then}` : ""}: it keeps that file aside as ${BACKUP_LOCK_FILE}.unreadable-<time> and puts nothing back (look for *.bak-* files beside the config and the database)`;
+
+/** The way out once an abandon found originals missing (Household stays stopped until then): the exact command, and what stays aside. */
+export const missingWayOut = (suffix: string) =>
+  `check the config and the database as they are now, then run \`house import --abandon --yes\` to accept that and let Household start (what the restore wrote stays aside as *.abandoned-${suffix}, never deleted)`;
+
+/**
+ * A restore that stopped midway, and what to do: run it again, or put back what it moved aside. One whose abandon found
+ * originals missing (all it had written set aside, only those left in its record): the way to accept that.
+ */
 export const cutOffRestore = (phase: Extract<ImportPhase, { name: "committing" }>) =>
-  `a restore stopped midway at ${phase.at}: run \`house import --force <file>\` again, or \`house import --abandon\` to put back what it moved aside (*.bak-${phase.suffix})`;
+  phase.written.length === 0 && phase.moved.length > 0 && phase.moved.every((each) => each.done)
+    ? `a restore's abandon found what it had moved aside missing (${phase.moved.map((each) => each.aside).join(", ")}), so Household stays stopped: ${missingWayOut(phase.suffix)}`
+    : `a restore stopped midway at ${phase.at}: run \`house import --force <file>\` again, or \`house import --abandon\` to put back what it moved aside (*.bak-${phase.suffix})`;
 
 export interface LockOptions {
   now?: () => number;
@@ -149,7 +165,7 @@ export class BackupLock {
       if ("unreadable" in there) {
         // Being written this instant reads as nothing; one that stays unreadable is someone's to look at.
         if (ageOf(file) < 2_000) return "wait";
-        throw new HouseholdError(`${file} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it`);
+        throw new HouseholdError(`${file} cannot be read (${there.unreadable}): ${unreadableWayOut()}`);
       }
       if (live(there.state)) return { held: there.state };
       // A restore cut off midway is only an import's to take up (to finish it, or abandon it): decided here, on the very
