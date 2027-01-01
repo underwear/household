@@ -1320,6 +1320,17 @@ test("a scout's VM is booted only while its gate allows (its first placement): o
   asked.length = 0;
   expect((await plane.reconcile({ wanted: [scoutRun("sc-h")] })).failed).toEqual([]);
   expect(asked).toEqual([]);
+  // One Household stopped and kept itself (not placed for a while: its bot unavailable, say) starts again with it, as
+  // documented; only a stop it did not make is a loss.
+  runtime.containers.get("household.work.sc-h")!.state = "running";
+  await plane.reconcile({ wanted: [] });
+  expect(runtime.containers.get("household.work.sc-h")?.state).toBe("stopped");
+  const back = await plane.reconcile({ wanted: [scoutRun("sc-h")] });
+  expect(back.failed).toEqual([]);
+  expect(back.started.map((each) => each.pet)).toEqual(["sc-h"]);
+  // ...once: stopped behind its back after that, it is a loss again.
+  await runtime.stopContainer("household.work.sc-h");
+  expect((await plane.reconcile({ wanted: [scoutRun("sc-h")] })).failed.map((each) => scoutCreateOutcome(each.error))).toEqual(["vm-lost"]);
   // A bot whose VM is gone is made again, as ever.
   runtime.containers.delete("household.work.sibling");
   const bot = await plane.reconcile({ wanted: [pets[0]!] });

@@ -2177,7 +2177,8 @@ VM-booting keeper for `SourceValues`' suites.
   Any later reload that would boot it again (gone, made anew, a cold `stopped` VM started, a launch change restarting
   it) boots nothing, touches nothing, and fails it with `ScoutVmGone` (`vm-gone` when it is not there, `vm-lost` when
   its end removes it), so a run never goes on in a blank VM without its values and session; a running or paused one is
-  adopted as ever. After every await of its start past its launch, readiness included, a run ended or lost stops
+  adopted as ever, and one this process stopped and kept itself (`keptStopped`: its bot unavailable, say) starts again
+  with its bot, as `docs/bots.md` promises (its in-memory values do not survive that stop). After every await of its start past its launch, readiness included, a run ended or lost stops
   there (`gone`), so no late line covers why it ended; an ended run's launch card takes no edit but `markEnded`'s own,
   and `markEnded` clears `lost`, `cardsFinal` and `makeable` for every path that ends a run. A scout whose
   placement failed is not in the reload's adoption pass (`Delivery.adopt`): it has no screen, so no "waiting in the

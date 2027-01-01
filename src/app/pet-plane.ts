@@ -508,6 +508,11 @@ export class PetPlane {
    * than go on blank. A running (or paused) one is kept as it is, never asked.
    */
   private mayMakeScout: (house: string, pet: string) => boolean = () => true;
+  /**
+   * VMs this process stopped and kept itself (`stop`'s `final`: no longer placed, disabled, held), until launched again:
+   * a started scout's stopped VM is started again only if it is one of them (held with its bot, as documented).
+   */
+  private readonly keptStopped = new Set<string>();
   onScoutMakeGate(gate: (house: string, pet: string) => boolean) { this.mayMakeScout = gate; }
 
   /**
@@ -787,7 +792,10 @@ export class PetPlane {
       const changed = before ? launchChanges(before, launchOf(vm)) : undefined;
       // A scout's VM boots once: one that would boot again (gone, made anew, stopped, restarted) boots nothing here,
       // nothing of it touched; its run ends, and its end removes what is left of it.
-      if (placed.scout && change !== "adopt" && !this.mayMakeScout(placed.house, placed.pet)) {
+      // One Household stopped and kept itself (its bot unavailable, say) starts again with it, as documented, with its
+      // launch as it is now (a key's token back): only a stop it did not make (a crash, one by hand) is a loss.
+      const held = (change === "start" || (change === "relaunch" && current?.state === "stopped")) && this.keptStopped.has(name);
+      if (placed.scout && change !== "adopt" && !held && !this.mayMakeScout(placed.house, placed.pet)) {
         failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutVmGone(!current ? "gone" : change === "recreate" ? "replaced" : change === "relaunch" ? "relaunch" : "stopped") });
         continue;
       }
@@ -918,7 +926,7 @@ export class PetPlane {
     const identity = /^household\.([^.]+)\.([^.]+)$/.exec(name);
     if (identity) await this.beforeStop(identity[1]!, identity[2]!);
     await this.runtime.stopContainer(name);
-    if (final) this.placedShares.delete(name);
+    if (final) { this.placedShares.delete(name); this.keptStopped.add(name); }
     this.resident = this.resident.map((info) => (info.name === name ? { ...info, state: "stopped" } : info));
   }
 
@@ -929,6 +937,7 @@ export class PetPlane {
    */
   private async launch(name: string, vm: PetVm, how: () => Promise<unknown>, placed: PlacedPet): Promise<void> {
     await how();
+    this.keptStopped.delete(name);
     this.launched.set(name, launchOf(vm));
     this.launchedAs(placed);
   }
