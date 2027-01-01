@@ -7,7 +7,7 @@ import { api, follow, lineCount, textFrom } from "./commands";
 import { noSuchForm, UsageError } from "./usage";
 import { queuedLine } from "./status";
 import { inline, note, say, sayJson, write } from "./print";
-import { imageWords, secretHostsWords } from "../core/scouts";
+import { imageWords, secretHostsWords, type ScoutImage } from "../core/scouts";
 
 /*
  * Features and scouts: what the admin's Scouts page does, through the daemon's own API (the control socket's `/api`),
@@ -79,7 +79,7 @@ interface ScoutAgent { agent: string; key: string; model?: string; reasoningEffo
 interface Limits { maxScouts?: number; cpus: number; memoryMiB: number }
 interface RunView {
   id: string; scout: string; title: string; blueprint?: string; capabilities?: string[]; number?: number; byOwner?: boolean; network?: string; secrets: string[]; secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[]; values: { name: string; size: number }[];
-  image?: { label: string; release: string; digest: string }; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
+  image?: ScoutImage; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
 }
 interface RunDetail extends RunView {
   createdAt: string; runtime?: string; tools: Record<string, number>; files: { id: string; type: string; size: number }[];
@@ -95,8 +95,8 @@ interface OldScoutsView {
 const enc = encodeURIComponent;
 const house = (name: string) => `/api/houses/${enc(name)}`;
 const ENDED = ["done", "failed", "cancelled"];
-/** A run's status as people read it: "preparing" for an approved run still getting ready (its record says waiting_approval). */
-const shownStatus = (r: Pick<RunView, "status" | "stage">) => (r.stage === "preparing" ? "preparing" : r.status);
+/** A run's status as people read it: "getting ready" for an approved run still getting ready (its record says waiting_approval), as the Scouts page and docs say. */
+const shownStatus = (r: Pick<RunView, "status" | "stage">) => (r.stage === "preparing" ? "getting ready" : r.status);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A comma list; [] for "" (none), undefined when not given. */

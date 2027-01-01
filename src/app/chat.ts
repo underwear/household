@@ -1399,15 +1399,16 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /**
    * Capture the worker's places before lifecycle reconciliation removes its routing. With `remove`, they go then,
    * with all their messages (its channels that can: Telegram deletes the threads); where none could, a notice
-   * there says it was stopped.
+   * there says it was stopped: in `words`, given its title, when said (a scout's say whether it had a VM), else that
+   * the `kind` has finished and its VM was removed.
    */
-  prepareSideworkerCloseNotice(house: string, pet: string, kind = "Sideworker", remove = false): () => Promise<void> {
+  prepareSideworkerCloseNotice(house: string, pet: string, kind = "Sideworker", remove = false): (words?: (title: string) => string) => Promise<void> {
     // Captured now, while the helper is still placed: its home (its origin), and the web chat should that be gone by then.
     const target = this.household(house, pet, undefined, false);
     const web = this.webSpot(house, pet);
     const { found, spots } = this.channels.spotsOf(house, pet);
     const title = found ? petTitle(found) : pet;
-    return async () => {
+    return async (words = (title: string) => `${kind} ${title} has finished; its VM was removed. Conversation history stays here.`) => {
       if (remove && !found?.chatPlace) {
         let removed = false;
         for (const spot of spots) {
@@ -1418,7 +1419,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         if (removed) return;
       }
       const still = target.spot?.channel && this.channels.accepts(house, target.spot.key, target.spot.channel) ? target : web ? { spot: web } : target;
-      return this.noticeTo(house, pet, still, `${kind} ${title} has finished; its VM was removed. Conversation history stays here.`);
+      return this.noticeTo(house, pet, still, words(title));
     };
   }
 

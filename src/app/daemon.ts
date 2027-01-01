@@ -2522,6 +2522,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   // And right before the launch itself, after every await of its preparation (a scout run whose calling bot lost its
   // access meanwhile included).
   pets.onLaunchGate((house, pet) => placed.some((each) => each.house === house && each.pet === pet) && !delivery.isHeld(house, pet) && !scouts.lapsed(pet) && !(holds?.blocksAgent(house, pet) ?? false));
+  // A scout's VM is made only by its initial placement: a later reload that would make one (gone, or to be replaced)
+  // fails it, and its run ends (`ScoutVmGone`), never going on blank.
+  pets.onScoutMakeGate((house, pet) => scouts.mayMake(house, pet));
   // A VM a backup holds: no lifecycle call for it, its disable and kept stop lapse, an owner's restart refuses.
   pets.onBackupHeld((vm) => holds?.blocksVm(vm) ?? false);
   // Secrets affect gateway substitution immediately. Placeholder env vars refresh at the next VM start.
@@ -3627,12 +3630,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // Not the reload's failure: a kept VM has no gateway token, so it reaches nothing meanwhile; a pet not placed on
       // a VM (its name taken, or its VM no longer the one read) is tried again on the next reload.
       for (const { house, pet, what, error } of failed) logFailure(() => `bot ${house}/${pet}: ${what === "stop" ? "not in the config, and its VM could not be stopped" : "not started"}: ${loggable(error)}`);
-      // A scout's VM not made: that run alone ends (its image gone, its create failed), told no task.
+      // A scout's VM not made: that run alone ends (its image gone, its create failed, its VM gone since), told no task.
+      const scoutFailed = (pet: { house: string; pet: string }) => failed.some((each) => each.what === "place" && each.house === pet.house && each.pet === pet.pet);
       for (const { house, pet, what, error } of failed) {
         if (what === "place" && wanted.some((each) => each.house === house && each.pet === pet && roleOf(each) === "scout"))
           scouts.placementFailed(house, pet, scoutCreateOutcome(error) ?? "create-failed", loggable(error));
       }
-      const kept = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet));
+      // A scout whose VM this reload made: what its end says of it (its VM removed, not that it never had one).
+      for (const pet of started) if (roleOf(pet) === "scout") scouts.vmMade(pet.house, pet.pet);
+      // Not a scout whose placement failed: it is ending, and may have no VM, so no screen to look at for a dialog.
+      const kept = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet) && !(roleOf(pet) === "scout" && scoutFailed(pet)));
       await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(kept));
       // What the bots were answering as Household stopped is told now that the chat knows their places and the bots are
       // placed, never before; a bot whose VM ran on through it (kept, not restarted) may still answer it: followed instead.

@@ -85,10 +85,17 @@ export interface ScoutImage {
   /** The release it comes with. */
   release: string;
   /**
-   * Its config digest, whole (`sha256:<64 hex>`), as the release's scout image lock pins it; cards show it short
-   * (`imageWords`). None when no release pins it: a checkout builds its image itself (`built`).
+   * Its config digest, whole (`sha256:<64 hex>`), as the release's scout image lock pins it: its identity, what the run
+   * is frozen to and what it is checked against (`sameScoutImage`). None when no release pins it: a checkout builds its
+   * image itself (`built`).
    */
   digest?: string;
+  /**
+   * Its manifest digest for this computer's arch, whole, from the same pin: the one `house images`, `house doctor` and
+   * microsandbox show, so what cards show (short, `imageWords`). Shown only, never what it is checked by. None on a run
+   * from before it was kept: its config digest is shown instead.
+   */
+  manifest?: string;
   /** Built from this checkout, with no pinned digest: what the card says instead of one. */
   built?: "checkout";
 }
@@ -99,9 +106,13 @@ export const scoutImageLabel = (harness: string) => `standard scout image of ${h
 export const shortDigest = (digest: string): string => `sha256:${digest.replace(/^sha256:/, "").slice(0, 12)}`;
 /** What a card says of an image's build: its short digest (`code` formats it), or that a checkout built it. */
 export const IMAGE_BUILT_HERE = "built from this checkout, no pinned digest";
-/** An image in words: its label, release and short digest, or that a checkout built it. */
-export const imageWords = (image: ScoutImage, code: (text: string) => string = (text) => text): string =>
-  `${image.label} (v${image.release} · ${image.digest ? code(shortDigest(image.digest)) : IMAGE_BUILT_HERE})`;
+/** The digest people compare an image by: its manifest's, as `house images` shows it (its config's on an older run). */
+export const shownDigest = (image: Pick<ScoutImage, "digest" | "manifest">): string | undefined => image.manifest ?? image.digest;
+/** An image in words: its label, release and short digest (`shownDigest`), or that a checkout built it. */
+export const imageWords = (image: ScoutImage, code: (text: string) => string = (text) => text): string => {
+  const digest = shownDigest(image);
+  return `${image.label} (v${image.release} · ${digest ? code(shortDigest(digest)) : IMAGE_BUILT_HERE})`;
+};
 
 /**
  * A workspace secret a run is approved to use, frozen at Run (amendment 3): the hosts it is filled in on are its own

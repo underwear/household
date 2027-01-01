@@ -2141,7 +2141,9 @@ VM-booting keeper for `SourceValues`' suites.
   (`SCOUT_SKILLS`, `src/scout-skills/household-scout-run`; `pet-plane.ts` refuses to make one without it), never the
   workspace's skills. It boots its harness's standard scout image (`household-scout-<harness>`), never the harness's:
   the card's image is the runtime's own resolution (`ScoutDeps.image` → `PetPlane.scoutImage` →
-  `ContainerRuntime.scoutImageSource`, once per image and process: a release's scout-lock config digest, whole, or
+  `ContainerRuntime.scoutImageSource`, once per image and process: a release's scout-lock config digest, whole, its
+  identity, with the same pin's manifest digest beside it for the owner to read (`ScoutImage.manifest`: cards and `house
+  scout status` show it, as `house images`, doctor and msb do; never what anything is checked by), or
   `built: "checkout"` with no digest claimed; `app/scout-image.ts` `scoutImageOf` reads the embedded scout lock for a
   runtime that can't say). After Run and before anything is placed, `ScoutDeps.imageReady` makes that image ready off
   the reload queue (`app/scout-images.ts` `ScoutImageReadiness`, keyed by `scoutImageKey`: the image, release and digest
@@ -2165,9 +2167,25 @@ VM-booting keeper for `SourceValues`' suites.
   removed on its lineage, the reload going on; a bot's create failure is still the reload's. A look that gets no answer
   in time is `unknown` (`create-failed`), never "gone". The daemon hands every scout placement failure to
   `Scouts.placementFailed`: a failure of its initial placement (the launch its start waits for, `placing`) ends it after
-  that launch returns, with no task; any later one (a remake that failed, even while its start still waits, say on its
-  "starts on the task" notice) marks it `lost` at once, so its task is never queued and its gate never opens, and ends
-  it outside the reload job that said so (its cleanup asks for a reload of its own). A scout's VM has
+  that launch returns, with no task; any later one (even while its start still waits, say on its "starts on the task"
+  notice) marks it `lost` at once, so its task is never queued and its gate never opens, and ends it outside the reload
+  job that said so (its cleanup asks for a reload of its own), said on its card, its launch card and in its thread
+  (that notice started with its place taken while still placed; the end never waits for the messenger; a second report
+  of the loss is ignored; an end whose write failed is retried by the tick). A scout's VM boots once
+  (`PetPlane.onScoutMakeGate` ← `Scouts.mayMake`: `makeable` from the moment its launch is published, whichever reload
+  reads it, until the first reload that makes it, `vmMade`, or fails to place it; a reload that skipped it leaves it).
+  Any later reload that would boot it again (gone, made anew, a cold `stopped` VM started, a launch change restarting
+  it) boots nothing, touches nothing, and fails it with `ScoutVmGone` (`vm-gone` when it is not there, `vm-lost` when
+  its end removes it), so a run never goes on in a blank VM without its values and session; a running or paused one is
+  adopted as ever, and one this process stopped and kept itself (`keptStopped`: its bot unavailable, say) starts again
+  with its bot, as `docs/bots.md` promises (its in-memory values do not survive that stop). After every await of its start past its launch, readiness included, a run ended or lost stops
+  there (`gone`), so no late line covers why it ended; an ended run's launch card takes no edit but `markEnded`'s own,
+  and `markEnded` clears `lost`, `cardsFinal` and `makeable` for every path that ends a run. A scout whose
+  placement failed is not in the reload's adoption pass (`Delivery.adopt`): it has no screen, so no "waiting in the
+  terminal" notice. The launch card's last word is a failed start or a lost VM even once it links to the thread
+  (`announce(…, linked)`), and an ended run's card never gets "spawned". The closing notice says whether its VM was
+  removed, was gone already, or never was, and no more than that it was removed if it had one for a run this process
+  did not start (`closingWords`; the daemon marks each scout a reload made, `vmMade`). A scout's VM has
   no Docker disk (label `household.disk=none`: no disk in monitoring or in `deleteVm`), no guest services and no setup
   or on-start exec (`ContainerSpec.noGuestServices`, `noEnvironmentPhases`; the trust setup and the skill links still
   run); its image carries `/work`. Its environment adds `HTTP_PROXY`/`http_proxy` (bots' stays as it was). Its task goes

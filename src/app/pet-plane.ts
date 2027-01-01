@@ -353,9 +353,30 @@ export class ScoutCreateFailed extends HouseholdError {
   constructor(readonly cause: unknown) { super(`its VM could not be made (${cause instanceof Error ? cause.message : "an error"})`); }
 }
 
-/** The outcome of a scout's VM that was not made, when it is one of those two: what its run ends with. */
-export const scoutCreateOutcome = (error: unknown): "image-missing" | "create-failed" | undefined =>
-  error instanceof ScoutImageMissing || error instanceof ScoutCreateFailed ? error.outcome : undefined;
+/** Why a started scout's VM would have to be booted again: gone, to be made anew, stopped, or to be restarted. */
+export type ScoutVmLoss = "gone" | "replaced" | "stopped" | "relaunch";
+const SCOUT_VM_LOSS: Record<ScoutVmLoss, string> = {
+  gone: "its VM is gone, and what it was given and its session with it; a scout's VM is never made again",
+  replaced: "its VM would have to be made anew, without what it was given and its session; a scout's VM is never made again",
+  stopped: "its VM stopped, and what it was given (kept in its memory) and its session with it; a scout's VM is never started again",
+  relaunch: "its VM would have to restart, without what it was given (kept in its memory) and its session; a scout's VM is never restarted",
+};
+
+/**
+ * A started scout whose VM a later placement would have to boot again (it is gone, would be made anew, stopped, or
+ * would restart with a new launch): never booted again, since the values it was given (in its VM's memory) and its
+ * session went, or would go, with the old boot. Nothing of it is touched; its run ends (`vm-gone` when its VM is not
+ * there, `vm-lost` when it is and its end removes it), its allocation freed, its task never sent again
+ * (`PetPlane.onScoutMakeGate`).
+ */
+export class ScoutVmGone extends HouseholdError {
+  readonly outcome: "vm-gone" | "vm-lost";
+  constructor(readonly loss: ScoutVmLoss) { super(SCOUT_VM_LOSS[loss]); this.outcome = loss === "gone" ? "vm-gone" : "vm-lost"; }
+}
+
+/** The outcome of a scout's VM that was not made, when it is one of those: what its run ends with. */
+export const scoutCreateOutcome = (error: unknown): "image-missing" | "create-failed" | "vm-gone" | "vm-lost" | undefined =>
+  error instanceof ScoutImageMissing || error instanceof ScoutCreateFailed || error instanceof ScoutVmGone ? error.outcome : undefined;
 
 /** Whether `prepared` is the image `approved` names: a pin by its config digest; a build here only as built here. */
 export function sameScoutImage(approved: ScoutImage | undefined, prepared: PreparedImage | undefined, harness: string): boolean {
@@ -479,6 +500,20 @@ export class PetPlane {
    */
   private mayLaunch: (house: string, pet: string) => boolean = () => true;
   onLaunchGate(gate: (house: string, pet: string) => boolean) { this.mayLaunch = gate; }
+
+  /**
+   * Whether scout `house`/`pet` may have its VM booted (created, made anew, started or restarted) now: only once, by its
+   * first placement that makes it (app/scouts.ts `Scouts.mayMake`). Any later placement that would boot it again (its
+   * VM gone, to be replaced, stopped, or to restart) boots nothing and fails it (`ScoutVmGone`): its run ends rather
+   * than go on blank. A running (or paused) one is kept as it is, never asked.
+   */
+  private mayMakeScout: (house: string, pet: string) => boolean = () => true;
+  /**
+   * VMs this process stopped and kept itself (`stop`'s `final`: no longer placed, disabled, held), until launched again:
+   * a started scout's stopped VM is started again only if it is one of them (held with its bot, as documented).
+   */
+  private readonly keptStopped = new Set<string>();
+  onScoutMakeGate(gate: (house: string, pet: string) => boolean) { this.mayMakeScout = gate; }
 
   /**
    * Whether a backup holds VM `name` (it writes a home or skills being copied, app/backup-holds.ts): no lifecycle call
@@ -755,6 +790,15 @@ export class PetPlane {
       const change = remount && current?.labels[LABEL.identity] === vm.identity ? "recreate" : petChange(current, vm);
       const before = this.launched.get(name);
       const changed = before ? launchChanges(before, launchOf(vm)) : undefined;
+      // A scout's VM boots once: one that would boot again (gone, made anew, stopped, restarted) boots nothing here,
+      // nothing of it touched; its run ends, and its end removes what is left of it.
+      // One Household stopped and kept itself (its bot unavailable, say) starts again with it, as documented, with its
+      // launch as it is now (a key's token back): only a stop it did not make (a crash, one by hand) is a loss.
+      const held = (change === "start" || (change === "relaunch" && current?.state === "stopped")) && this.keptStopped.has(name);
+      if (placed.scout && change !== "adopt" && !held && !this.mayMakeScout(placed.house, placed.pet)) {
+        failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutVmGone(!current ? "gone" : change === "recreate" ? "replaced" : change === "relaunch" ? "relaunch" : "stopped") });
+        continue;
+      }
       // Held for a backup meanwhile (its gate passed before): not relaunched or remade now; the reload after the hold is.
       if ((change === "relaunch" || change === "recreate") && current && current.state !== "stopped" && this.heldVm(name)) { skipped(); continue; }
       if (change === "relaunch" && current && current.state !== "stopped" && !this.mayRelaunch(placed.house, placed.pet, changed)) {
@@ -882,7 +926,7 @@ export class PetPlane {
     const identity = /^household\.([^.]+)\.([^.]+)$/.exec(name);
     if (identity) await this.beforeStop(identity[1]!, identity[2]!);
     await this.runtime.stopContainer(name);
-    if (final) this.placedShares.delete(name);
+    if (final) { this.placedShares.delete(name); this.keptStopped.add(name); }
     this.resident = this.resident.map((info) => (info.name === name ? { ...info, state: "stopped" } : info));
   }
 
@@ -893,6 +937,7 @@ export class PetPlane {
    */
   private async launch(name: string, vm: PetVm, how: () => Promise<unknown>, placed: PlacedPet): Promise<void> {
     await how();
+    this.keptStopped.delete(name);
     this.launched.set(name, launchOf(vm));
     this.launchedAs(placed);
   }
@@ -1000,14 +1045,15 @@ export class PetPlane {
    */
   /**
    * The image a scout of harness `name` (`label`: what people call it) boots, as the runtime resolves it for its VM
-   * (`imageSource`, once per process): its release's pinned config digest, or built from this checkout. Undefined
+   * (`imageSource`, once per process): its release's pinned config digest (and, shown, its manifest digest), or built
+   * from this checkout. Undefined
    * when the runtime can't say before it makes one.
    */
   async scoutImage(name: string, context: string | undefined, label: string, release: string): Promise<ScoutImage | { problem: string } | undefined> {
     if (!this.runtime.scoutImageSource) return undefined;
     const source = await this.runtime.scoutImageSource(scoutImageName(name), context);
     if (source.kind === "unavailable") return { problem: source.reason };
-    return { label: scoutImageLabel(label), release, ...(source.kind === "pinned" ? { digest: source.pin.config } : { built: "checkout" as const }) };
+    return { label: scoutImageLabel(label), release, ...(source.kind === "pinned" ? { digest: source.pin.config, manifest: source.pin.manifest } : { built: "checkout" as const }) };
   }
 
   /**
