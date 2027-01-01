@@ -8,7 +8,7 @@ import type { AgentKey } from "../core/keys";
 import { declaredFile, shownName, validRelative, type BackupKey } from "../core/backup-data";
 import { HouseholdError } from "../core/errors";
 import { copyPlainTree, sameFile } from "../infra/plain-tree";
-import { indexedFiles, MAX_INDEX_BYTES, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason } from "../infra/parked-data";
+import { indexedFiles, MAX_INDEX_BYTES, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason, type ParkedRestore } from "../infra/parked-data";
 
 /*
  * Parked data (infra/parked-data.ts) as backups and the owner meet it: carried on by an export as it is, parked by a
@@ -183,6 +183,21 @@ function freeName(root: string, name: string): string {
     const dir = join(root, `${name.slice(0, 128 - suffix.length).trimEnd()}${suffix}`);
     if (!lstatSync(dir, { throwIfNoEntry: false })) return dir;
   }
+}
+
+/**
+ * The parked entry (`<restore>/<entry>`) that holds contributor `id`'s file `path`, the first by name; none when no entry
+ * that can be read does. What an export says of a key's file that is not there because a restore parked it.
+ */
+export function parkedCopyOf(stateDir: string, id: string, path: string): string | undefined {
+  let restores: ParkedRestore[];
+  try { restores = readParked(parkedRoot(stateDir)); } catch { return undefined; }
+  for (const each of restores) {
+    if ("problem" in each) continue;
+    const entry = each.index.entries.find((one) => one.data?.id === id && one.files.includes(path));
+    if (entry) return `${each.restore}/${entry.name}`;
+  }
+  return undefined;
 }
 
 /** The parked store's lock (`withFileLock`): its routes, and an export's carry of it, take turns. */

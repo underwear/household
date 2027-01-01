@@ -21,7 +21,7 @@ import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
 import { contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
-import { carryParked, parkedLock } from "./parked";
+import { carryParked, parkedCopyOf, parkedLock } from "./parked";
 import { withFileLock } from "../infra/file-lock";
 import { shownName } from "../core/backup-data";
 import { cleanUpAfter, Freezer, releaseHeld, takeBackupLock } from "./backup-guard";
@@ -183,24 +183,34 @@ async function exportHeld(
     const data: ManifestData[] = [];
     const excluded: ManifestExcluded[] = [];
     mkdirSync(join(staging, BACKUP.data));
-    for (const contributor of contributors) {
-      const problem = contributorProblem(contributor);
-      if (problem) throw new HouseholdError(`this Household made a backup its own import would refuse: contributor ${shownName(contributor.id)} declares a ${problem} a backup does not take; nothing was written`);
-      if (contributor.data.kind === "excluded") {
-        excluded.push({ id: contributor.id, label: contributor.data.label, why: contributor.data.why });
-        continue;
+    // The contributors' live data and the parked data, read under the parked store's lock, together: a restore or
+    // removal of parked data waits for both, so nothing moves between the two reads (P6.3d review M1).
+    const parked = await withFileLock(parkedLock(paths.stateDir), async (refresh) => {
+      for (const contributor of contributors) {
+        const problem = contributorProblem(contributor);
+        if (problem) throw new HouseholdError(`this Household made a backup its own import would refuse: contributor ${shownName(contributor.id)} declares a ${problem} a backup does not take; nothing was written`);
+        if (contributor.data.kind === "excluded") {
+          excluded.push({ id: contributor.id, label: contributor.data.label, why: contributor.data.why });
+          continue;
+        }
+        const files = contributorFiles(contributor as FilesContributor, household.keys);
+        const root = credentialRoot(paths.configFile, contributor);
+        for (const file of files) {
+          let content: string;
+          try { content = readDataFile(contributor as FilesContributor, root, file); } catch (error) {
+            // Not there because a restore parked it: said so, with the way to take it back (never an unexplained refusal).
+            const parkedAt = lstatSync(join(root, file.path), { throwIfNoEntry: false }) ? undefined : parkedCopyOf(paths.stateDir, contributor.id, file.path);
+            if (parkedAt) throw new HouseholdError(`${contributor.data.label} ${file.key?.name ?? file.path}: its data is parked (${parkedAt}), not where the key uses it, so a backup would be without it: put it back with \`house parked restore ${parkedAt}\` (or sign that key in again, or remove it), then export`);
+            throw error;
+          }
+          writeDataFile(join(staging, BACKUP.data, contributor.id), file, content);
+          log(`${contributor.data.label} ${file.key?.name ?? file.path}: dedicated authentication saved`);
+        }
+        data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
       }
-      const files = contributorFiles(contributor as FilesContributor, household.keys);
-      for (const file of files) {
-        const content = readDataFile(contributor as FilesContributor, credentialRoot(paths.configFile, contributor), file);
-        writeDataFile(join(staging, BACKUP.data, contributor.id), file, content);
-        log(`${contributor.data.label} ${file.key?.name ?? file.path}: dedicated authentication saved`);
-      }
-      data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
-    }
-    // Parked data goes on as it is: never dropped by a backup.
-    // Under the parked store's lock: a restore or removal of parked data waits for the carry.
-    const parked = await withFileLock(parkedLock(paths.stateDir), async (refresh) => carryParked(paths.stateDir, join(staging, BACKUP.parked), log, refresh), 30_000);
+      // Parked data goes on as it is: never dropped by a backup.
+      return carryParked(paths.stateDir, join(staging, BACKUP.parked), log, refresh);
+    }, 30_000);
     if (parked.length) log(`${BACKUP.parked}: ${parked.length} folder(s) of parked data carried on`);
     mkdirSync(join(staging, BACKUP.volumes));
     // Whose each home is, as the snapshot says: the daemon copies one only while it is still that one's.

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { holdFileLock } from "../../src/infra/file-lock";
 import { dirname, join } from "node:path";
 import { withBundledKinds } from "../plugins/http-channel-kit";
 import { codexSubscription } from "./codex-source";
@@ -10,7 +11,7 @@ import { backupContributors, publishTarget, type DataContributor } from "../../s
 import { knownCredentialSources } from "../../src/app/agents";
 import { exportHousehold } from "../../src/app/export";
 import { householdConfig } from "../../src/app/kinds";
-import { carryParked, listParked, parkedLines, planParked, removeParked, restoreParked, writeParked, type Parking } from "../../src/app/parked";
+import { carryParked, listParked, parkedLines, parkedLock, planParked, removeParked, restoreParked, writeParked, type Parking } from "../../src/app/parked";
 import { homesRoot } from "../../src/app/homes";
 import type { BackupDeps } from "../../src/app/backup";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -226,4 +227,32 @@ test("a parked sign-in this Household reads now is said as one to put back, what
   expect(parkedLines(setup.paths.stateDir, [])[0]).toEndWith(`${where}: this Household has nothing that uses it: update Household, or remove it`);
   const newer = contributors().map((each) => (each.data.kind === "files" ? { ...each, data: { ...each.data, version: 0 } } : each));
   expect(parkedLines(setup.paths.stateDir, newer)[0]).toEndWith(`${where}: its data is newer than this Household reads: update Household`);
+});
+
+// ---- M1: an export meets a key whose sign-in is parked --------------------------------------------------------------
+
+test("an export of a key whose sign-in a restore parked says so, with the way to take it back, instead of an unexplained refusal", async () => {
+  const setup = await parkedCodex();
+  const file = join(tempDir(), "parked.tar.gz");
+  expect(await fails(exportHousehold(setup.deps, file))).toBe(`Codex subscription codex: its data is parked (${setup.id}), not where the key uses it, so a backup would be without it: put it back with \`house parked restore ${setup.id}\` (or sign that key in again, or remove it), then export`);
+  expect(existsSync(file)).toBe(false);
+  // Put back, it goes out with the export.
+  await restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors());
+  await exportHousehold(setup.deps, file);
+  expect(existsSync(file)).toBe(true);
+});
+
+test("an export reads the keys' sign-ins under the parked store's lock, with the parked data: nothing moves between the two reads", async () => {
+  const source = await blank();
+  mkdirSync(dirname(source.auth), { recursive: true });
+  writeFileSync(source.auth, CODEX_AUTH);
+  mkdirSync(source.paths.stateDir, { recursive: true });
+  const held = await holdFileLock(parkedLock(source.paths.stateDir));
+  const file = join(tempDir(), "waited.tar.gz");
+  const exporting = fails(exportHousehold(source.deps, file));
+  await Bun.sleep(1000);
+  // While it waits for the lock, the key's sign-in goes away (parked, say): what it then reads is what is there.
+  rmSync(dirname(source.auth), { recursive: true });
+  held.release();
+  expect(await exporting).toBe("Codex subscription codex: a plain dedicated auth.json is required for backup");
 });
