@@ -1,0 +1,170 @@
+import { expect, test } from "bun:test";
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { withBundledKinds } from "../plugins/http-channel-kit";
+import { codexSubscription } from "./codex-source";
+import { FakeRuntime } from "./fake-runtime";
+import { tempDir } from "../helpers";
+import { credentialRoot } from "../../src/app/credential-sources";
+import { backupContributors, publishTarget, type DataContributor } from "../../src/app/backup-data";
+import { knownCredentialSources } from "../../src/app/agents";
+import { exportHousehold } from "../../src/app/export";
+import { householdConfig } from "../../src/app/kinds";
+import { carryParked, listParked, planParked, removeParked, restoreParked, writeParked, type Parking } from "../../src/app/parked";
+import { homesRoot } from "../../src/app/homes";
+import type { BackupDeps } from "../../src/app/backup";
+import { ConfigStore } from "../../src/infra/config-store";
+import { houseSkillsRoot } from "../../src/infra/house-skills";
+import { resolvePaths } from "../../src/infra/paths";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+
+/*
+ * The backup, parked-data and import hardening (P6.3d review: H2, H9, the parked index's temporary file): what is read is
+ * what was checked, what is written is whole or not there, and a restore cut off anywhere is finished by running it again.
+ */
+
+const CODEX_AUTH = JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "portable-account", access_token: "expired-but-refreshable", refresh_token: "portable-refresh-secret" } });
+const RESTORE = "20261223-1200-abcd";
+const contributors = () => backupContributors(knownCredentialSources());
+
+const fails = async (promise: Promise<unknown>) => {
+  try { await promise; } catch (error) { return (error as Error).message; }
+  throw new Error("it did not fail");
+};
+
+/** A Household with no state yet but its config (and an empty database): its paths, a fake runtime, what it logs. */
+async function blank(key = true) {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  const runtime = new FakeRuntime();
+  runtime.homesDir = homesRoot(paths);
+  runtime.skillsDir = houseSkillsRoot(paths.stateDir);
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  if (key) await config.addKey("codex", { provider: "openai", value: "codex-chatgpt:portable-account" });
+  else await config.createHouse("work");
+  new SqliteStore(paths.database).close();
+  const lines: string[] = [];
+  const deps: BackupDeps = { paths, runtime, log: (line) => lines.push(line) };
+  return { paths, deps, lines, auth: join(credentialRoot(paths.configFile, codexSubscription), "codex", "auth.json") };
+}
+
+/** `blank`, with key codex's ChatGPT sign-in parked (and, `more`, a second entry beside it in its restore folder). */
+async function parkedCodex({ more = false }: { more?: boolean } = {}) {
+  const setup = await blank();
+  const from = tempDir();
+  mkdirSync(join(from, "codex"));
+  writeFileSync(join(from, "codex", "auth.json"), CODEX_AUTH);
+  const later = join(tempDir(), "later.bin");
+  writeFileSync(later, "of a later version");
+  const parking: Parking[] = [
+    { entry: { name: "codex-chatgpt", label: "Codex subscription", reason: "unknown", data: { id: "codex-chatgpt", version: 1 }, files: ["codex/auth.json"] }, from: { dir: from } },
+    ...(more ? [{ entry: { name: "unknown-later.bin", label: "later.bin", reason: "unknown" as const, files: ["later.bin"] }, from: { files: { "later.bin": later } } }] : []),
+  ];
+  writeParked(setup.paths.stateDir, RESTORE, planParked({ created: "2026-12-23T12:00:00.000Z", household: "0.0.0" }, "2026-12-23T12:00:00.000Z", parking), parking);
+  return { ...setup, id: `${RESTORE}/codex-chatgpt`, restoreDir: join(setup.paths.stateDir, "parked", RESTORE) };
+}
+
+const keysOf = async (configFile: string) => (await householdConfig(configFile).load()).keys;
+
+/** Runs `parked-restore-crash.ts` in `mode` on `setup`'s entry: it dies (9) at that point. */
+async function crashed(mode: string, setup: { paths: { stateDir: string; configFile: string }; id: string }) {
+  const child = Bun.spawn(["bun", join(import.meta.dir, "parked-restore-crash.ts"), mode, setup.paths.stateDir, setup.paths.configFile, setup.id], { stdout: "pipe", stderr: "pipe" });
+  const timer = setTimeout(() => child.kill(), 10_000);
+  const code = await child.exited;
+  clearTimeout(timer);
+  if (code !== 9) throw new Error(`the restore did not die where asked (${code}): ${await new Response(child.stderr).text()} ${await new Response(child.stdout).text()}`);
+}
+
+// ---- H2: a contributor's file read by its descriptor, as a store reads it ------------------------------------------
+
+test("an export refuses a sign-in file with another name (a hard link): what it carries is the key's own file", async () => {
+  const source = await blank();
+  mkdirSync(dirname(source.auth), { recursive: true });
+  const elsewhere = join(tempDir(), "auth.json");
+  writeFileSync(elsewhere, CODEX_AUTH);
+  linkSync(elsewhere, source.auth);
+  const file = join(tempDir(), "linked.tar.gz");
+  expect(await fails(exportHousehold(source.deps, file))).toBe("Codex subscription codex: its auth.json has more than one name (a hard link), so it is not carried");
+  expect(existsSync(file)).toBe(false);
+});
+
+/** A contributor of one plain file, `blob.txt`, that accepts any text. */
+const plain: DataContributor = { id: "plain-data", folder: "plain-data", data: { kind: "files", label: "Plain", version: 1, paths: ["blob.txt"] }, keys: () => [] };
+
+test("a contributor's file is at most what a sign-in store reads (1 MiB), and UTF-8 as it is, never repaired", async () => {
+  const source = await blank(false);
+  const blob = join(dirname(source.paths.configFile), "plain-data", "blob.txt");
+  mkdirSync(dirname(blob));
+  writeFileSync(blob, "x".repeat(1_048_576));
+  await exportHousehold({ ...source.deps, contributors: [plain] }, join(tempDir(), "whole.tar.gz"));
+  writeFileSync(blob, "x".repeat(1_048_577));
+  expect(await fails(exportHousehold({ ...source.deps, contributors: [plain] }, join(tempDir(), "large.tar.gz")))).toBe("Plain blob.txt: its blob.txt is larger than a backup carries");
+  writeFileSync(blob, Buffer.from([0x61, 0xff, 0xfe, 0x62]));
+  expect(await fails(exportHousehold({ ...source.deps, contributors: [plain] }, join(tempDir(), "bytes.tar.gz")))).toBe("Plain blob.txt: dedicated authentication does not match its configured account");
+});
+
+test("a key's folder is published whole, never over one that came meanwhile", async () => {
+  const root = tempDir();
+  mkdirSync(join(root, "codex"));
+  writeFileSync(join(root, "codex", "auth.json"), "another's");
+  const target = { aside: "codex", files: [{ file: { path: "codex/auth.json", aside: "codex" }, content: CODEX_AUTH }] };
+  expect(() => publishTarget(root, target)).toThrow("exists");
+  expect(readFileSync(join(root, "codex", "auth.json"), "utf8")).toBe("another's");
+  expect(readdirSync(root)).toEqual(["codex"]); // nothing of it left beside
+});
+
+// ---- The parked index: replaced through a temporary file of its own ------------------------------------------------
+
+test("dropping a parked entry writes its index through a new temporary file of its own, never through what is at a name it could guess", async () => {
+  const setup = await parkedCodex({ more: true });
+  // What its old predictable temporary name (the process's pid) would have written through.
+  const outside = join(tempDir(), "outside.txt");
+  writeFileSync(outside, "the owner's");
+  symlinkSync(outside, join(setup.restoreDir, `.parked.json.${process.pid}.tmp`));
+  await removeParked(setup.paths.stateDir, `${RESTORE}/unknown-later.bin`);
+  expect(readFileSync(outside, "utf8")).toBe("the owner's");
+  expect(lstatSync(join(setup.restoreDir, "parked.json")).isFile()).toBe(true);
+  expect(listParked(setup.paths.stateDir, contributors()).entries.map((entry) => entry.id)).toEqual([setup.id]);
+});
+
+// ---- H9: a parked restore cut off anywhere is finished by running it again -----------------------------------------
+
+test("a parked restore cut off while it writes leaves nothing under the key's name: run again, it restores", async () => {
+  const setup = await parkedCodex();
+  await crashed("write", setup);
+  const folder = dirname(dirname(setup.auth));
+  expect(existsSync(dirname(setup.auth))).toBe(false);
+  expect(readdirSync(folder).every((name) => name.startsWith("."))).toBe(true); // only what it was making, hidden
+  expect(await restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors())).toEqual([dirname(setup.auth)]);
+  expect(readFileSync(setup.auth, "utf8")).toBe(CODEX_AUTH);
+  expect(readdirSync(folder)).toEqual(["codex"]);
+  expect(listParked(setup.paths.stateDir, contributors()).entries).toEqual([]);
+});
+
+test("a parked restore cut off after it published, before the entry was dropped: run again, the entry goes, nothing is in the way", async () => {
+  const setup = await parkedCodex();
+  await crashed("published", setup);
+  expect(readFileSync(setup.auth, "utf8")).toBe(CODEX_AUTH);
+  expect(listParked(setup.paths.stateDir, contributors()).entries).toHaveLength(1);
+  expect(await restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors())).toEqual([dirname(setup.auth)]);
+  expect(readFileSync(setup.auth, "utf8")).toBe(CODEX_AUTH);
+  expect(listParked(setup.paths.stateDir, contributors()).entries).toEqual([]);
+  // A key's folder that holds anything else is still in the way.
+  const again = await parkedCodex();
+  mkdirSync(dirname(again.auth), { recursive: true });
+  writeFileSync(again.auth, CODEX_AUTH);
+  writeFileSync(join(dirname(again.auth), "other.json"), "{}");
+  expect(await fails(restoreParked(again.paths.stateDir, again.paths.configFile, again.id, await keysOf(again.paths.configFile), contributors()))).toStartWith(`in the way: ${dirname(again.auth)}.`);
+});
+
+for (const mode of ["drop-index", "drop-rm"]) {
+  test(`an entry's drop cut off (${mode}) never leaves parked data an export refuses: the next change of it finishes the drop`, async () => {
+    const setup = await parkedCodex({ more: true });
+    await crashed(mode, setup);
+    expect(readFileSync(setup.auth, "utf8")).toBe(CODEX_AUTH);
+    const lines: string[] = [];
+    expect(carryParked(setup.paths.stateDir, join(tempDir(), "carried"), (line) => lines.push(line))).toEqual([RESTORE]);
+    expect(lines).toEqual([]);
+    expect(listParked(setup.paths.stateDir, contributors()).entries.map((entry) => entry.id)).toEqual([`${RESTORE}/unknown-later.bin`]);
+    expect(readdirSync(setup.restoreDir).sort()).toEqual(["parked.json", "unknown-later.bin"]);
+  });
+}

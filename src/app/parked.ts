@@ -1,7 +1,9 @@
-import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { createWhole, sweepTemporaries, withFileLock } from "../infra/file-lock";
-import { assertDataDestination, dataTarget, readDataFile, writeDataFile, type DataContributor, type FilesContributor } from "./backup-data";
+import { randomBytes } from "node:crypto";
+import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { createWhole, sweepTemporaries, temporaryOf, withFileLock } from "../infra/file-lock";
+import { assertDataDestination, byTarget, dataTarget, publishedAlready, publishTarget, readDataFile, sweepStaged, unpublish, type DataContributor, type FilesContributor, type Published, type TargetFiles } from "./backup-data";
+import { syncFolder, writeNewSynced } from "../infra/durable-files";
 import type { AgentKey } from "../core/keys";
 import { declaredFile, shownName, validRelative, type BackupKey } from "../core/backup-data";
 import { HouseholdError } from "../core/errors";
@@ -71,6 +73,8 @@ export function copyParked(from: string, to: string, where: string, dotfile: (pa
  */
 export function carryParked(stateDir: string, into: string, log: (line: string) => void = () => {}, tick?: () => void): string[] {
   const root = parkedRoot(stateDir);
+  // What a crash cut off of a drop, finished first: under the parked store's lock no one is dropping one now.
+  finishDrops(stateDir);
   const restores = readParked(root);
   if (restores.length === 0) return [];
   mkdirSync(into, { mode: 0o700 });
@@ -227,19 +231,78 @@ function parkedEntry(stateDir: string, id: string): { dir: string; restore: stri
   return { dir: join(parkedRoot(stateDir), restore), restore, index: found.index, entry };
 }
 
-/** Drops `entry` from its restore folder: its files, then its line in the index; the folder goes with its last entry. */
+/** The hidden name an entry's folder takes while it is dropped: never listed, never carried, never another entry's. */
+const droppingName = (name: string) => `.${name}.dropping`;
+/** The hidden name a whole restore folder takes while it is dropped (its last entry's drop). */
+const droppingFolder = (restore: string) => `.${restore}.${randomBytes(4).toString("hex")}.dropping`;
+
+/** Writes restore folder `dir`'s index whole and on disk: a temporary file beside it (exclusive, synced), renamed over it, the folder synced. */
+function writeIndex(dir: string, index: ParkedIndex): void {
+  const temporary = temporaryOf(join(dir, PARKED_INDEX), "tmp");
+  try {
+    writeNewSynced(temporary, `${JSON.stringify(index, null, 2)}\n`);
+    renameSync(temporary, join(dir, PARKED_INDEX));
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+  syncFolder(dir);
+}
+
+/**
+ * Drops `entry` from its restore folder. Each step leaves a folder a reader takes whole, whenever it is cut off: the
+ * entry's folder takes a hidden name, then the index without it is written, then the hidden folder goes
+ * (`finishDrops` finishes one cut off between). The restore folder goes with its last entry, under a hidden name first.
+ */
 function dropEntry(dir: string, index: ParkedIndex, entry: ParkedEntry): void {
   const rest = index.entries.filter((each) => each !== entry);
-  if (rest.length === 0) { rmSync(dir, { recursive: true, force: true }); return; }
-  const temporary = join(dir, `.${PARKED_INDEX}.${process.pid}.tmp`);
-  writeFileSync(temporary, `${JSON.stringify({ ...index, entries: rest }, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, join(dir, PARKED_INDEX));
-  rmSync(join(dir, entry.name), { recursive: true, force: true });
+  if (rest.length === 0) {
+    const hidden = join(dirname(dir), droppingFolder(basename(dir)));
+    renameSync(dir, hidden);
+    syncFolder(dirname(dir));
+    rmSync(hidden, { recursive: true, force: true });
+    return;
+  }
+  const hidden = join(dir, droppingName(entry.name));
+  if (lstatSync(join(dir, entry.name), { throwIfNoEntry: false })) {
+    renameSync(join(dir, entry.name), hidden);
+    syncFolder(dir);
+  }
+  writeIndex(dir, { ...index, entries: rest });
+  rmSync(hidden, { recursive: true, force: true });
+}
+
+/**
+ * Finishes the drops a crash cut off in the parked data (`dropEntry`), under the parked store's lock: a restore folder
+ * being dropped whole goes; an entry whose folder took its hidden name is dropped from its index (and its folder goes);
+ * a hidden folder its index no longer lists goes. Nothing else is touched.
+ */
+export function finishDrops(stateDir: string): void {
+  const root = parkedRoot(stateDir);
+  let names: string[];
+  try { names = readdirSync(root); } catch { return; }
+  for (const name of names.filter((each) => /^\..+\.[0-9a-f]{8}\.dropping$/.test(each))) rmSync(join(root, name), { recursive: true, force: true });
+  for (const each of readParked(root)) {
+    if ("problem" in each) continue;
+    const dir = join(root, each.restore);
+    let index = each.index;
+    for (const hidden of readdirSync(dir).filter((entry) => /^\..+\.dropping$/.test(entry))) {
+      const listed = index.entries.find((entry) => droppingName(entry.name) === hidden);
+      if (listed && !lstatSync(join(dir, listed.name), { throwIfNoEntry: false })) {
+        const rest = index.entries.filter((entry) => entry !== listed);
+        if (rest.length === 0) { dropEntry(dir, index, listed); break; }
+        writeIndex(dir, { ...index, entries: rest });
+        index = { ...index, entries: rest };
+      }
+      rmSync(join(dir, hidden), { recursive: true, force: true });
+    }
+  }
 }
 
 /** Removes parked entry `id` (`<restore>/<entry>`), the owner's explicit choice: its files are gone for good. */
 export async function removeParked(stateDir: string, id: string): Promise<void> {
   await withFileLock(parkedLock(stateDir), async () => {
+    finishDrops(stateDir);
     const { dir, index, entry } = parkedEntry(stateDir, id);
     dropEntry(dir, index, entry);
   });
@@ -263,6 +326,7 @@ export interface ParkedFile { path: string; key?: string; content: string }
 
 export async function restoreParked(stateDir: string, configFile: string, id: string, keys: readonly AgentKey[], contributors: readonly DataContributor[], { force = false, now = new Date(), writes }: { force?: boolean; now?: Date; writes?: ParkedWrites } = {}): Promise<string[]> {
   return withFileLock(parkedLock(stateDir), async () => {
+    finishDrops(stateDir);
     const { dir, index, entry } = parkedEntry(stateDir, id);
     const why = notRestorable(entry, contributors);
     if (why) throw new HouseholdError(`${entry.label} (${shownName(id)}) cannot be restored: ${why}`);
@@ -279,15 +343,21 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
     // The parked store's lock, then (a running Household's) its keys' own, household.yaml and its records checked again
     // under them; what is in the way is looked at only there.
     const touched = [...new Map(files.flatMap(({ file }) => (file.key ? [[file.key.name, file.key] as const] : []))).values()];
+    const targets = byTarget(files);
     const write = async () => {
-      const inTheWay = [...new Set(files.map(({ target }) => target))].filter((target) => lstatSync(target, { throwIfNoEntry: false }));
+      // What a restore cut off left being made beside them: hidden, never in the way; gone first.
+      for (const target of targets) sweepStaged(folder, target);
+      // What holds exactly what it would be restored with already is done (one cut off after it published, before the
+      // entry was dropped): never in the way, never written again.
+      const pending = targets.filter((target) => !publishedAlready(folder, target));
+      const inTheWay = pending.map(({ aside }) => join(folder, aside)).filter((target) => lstatSync(target, { throwIfNoEntry: false }));
       if (inTheWay.length && !force) throw new HouseholdError(`in the way: ${inTheWay.join(", ")}. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
-      writeAll(inTheWay);
+      writeAll(inTheWay, pending);
     };
-    const writeAll = (inTheWay: string[]) => {
-      // All or nothing: what is in the way moved aside, every file written; one that fails undoes what was done.
+    const writeAll = (inTheWay: string[], pending: TargetFiles[]) => {
+      // All or nothing: what is in the way moved aside, every target published whole; one that fails undoes what was done.
       const asides: { target: string; aside: string }[] = [];
-      const written: string[] = [];
+      const published: Published[] = [];
       /** The folders the restore made, outermost first: an undo removes only those (never one that was there). */
       const made: string[] = [];
       try {
@@ -296,16 +366,14 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
           let aside = base;
           for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${base}-${n}`;
           renameSync(target, aside);
+          syncFolder(dirname(target));
           asides.push({ target, aside });
         }
-        for (const { file, content } of files) {
-          writeDataFile(folder, file, content, made);
-          written.push(join(folder, file.path));
-        }
+        for (const target of pending) published.push(...publishTarget(folder, target, made));
       } catch (error) {
-        // What it wrote, then the folders it made (innermost first; one something else went into stays), then what it
-        // moved aside, back (one that cannot go back stays aside, never lost).
-        for (const path of written) rmSync(path, { force: true });
+        // What it published, then the folders it made (innermost first; one something else went into stays), then what
+        // it moved aside, back (one that cannot go back stays aside, never lost).
+        unpublish(published);
         for (const path of [...made].reverse()) try { rmdirSync(path); } catch { /* not empty: not only the restore's */ }
         for (const { target, aside } of asides) try { renameSync(aside, target); } catch { /* something is there now: it stays aside */ }
         throw error;

@@ -24,7 +24,7 @@ import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
 import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
-import { assertDataDestination, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { assertDataDestination, byTarget, contributorFiles, dataTarget, filesContributors, publishTarget, readDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import { dropStaging, newStaging, type BackupLock, type ImportPhase } from "../infra/backup-lock";
@@ -608,12 +608,18 @@ async function importHeld(
         restored.push("install key");
         log(`${BACKUP.installKey}: this install's key`);
       }
-      for (const { contributor, file, content, folder, target } of auth) {
-        writeDataFile(folder, file, content);
+      // Each target (a key's folder, or a file) published whole, never over anything: one cut off leaves it whole or
+      // not there, never a partial file in a rerun's way.
+      for (const target of new Set(auth.map(({ target }) => target))) {
+        const of = auth.filter((each) => each.target === target);
+        const { contributor, folder } = of[0]!;
+        for (const group of byTarget(of)) publishTarget(folder, group);
         done("written", target);
-        const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
-        restored.push(what);
-        log(`${what}: dedicated authentication restored`);
+        for (const { file } of of) {
+          const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
+          restored.push(what);
+          log(`${what}: dedicated authentication restored`);
+        }
       }
       // Parked: in the state dir, where nothing of it is used; said, until the owner takes it back or removes it.
       if (parkIndex) {
