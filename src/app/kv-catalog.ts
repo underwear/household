@@ -56,6 +56,8 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "scouts.drafts.v1.", scope: "workspace", forget: forgets("scout drafts") }, // inert since v0.29 (app/old-scouts.ts), kept for going back
   { prefix: "scouts.legacy-notice.v1", scope: "global", forget: kept("whether the one-time notice of earlier releases' scouts was logged and dismissed: no bot's") },
   { prefix: "scouts.secret-access.v1.", scope: "workspace", forget: kept("the owner's \"Scouts may use\" record of a workspace's secrets: no bot's") },
+  { prefix: "scouts.routines.v1.", scope: "workspace", forget: forgets("routines") }, // the owner's saved scouts: a deleted bot is taken off each (by its incarnation)
+  { prefix: "scouts.routine-drafts.v1.", scope: "workspace", forget: forgets("routines") }, // bots' proposals: a deleted bot's go, and those listing it
   { prefix: "scouts.runs.v1", scope: "workspace", forget: kept("scout runs from before the agents' records (core's first migration moves them into the table `agents`, then removes the key)") },
   { prefix: "sideworkers.v1", scope: "workspace", forget: forgets("sideworker names") },
   ...PLUGIN_AND_CHANNEL_STATE,

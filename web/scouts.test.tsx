@@ -42,7 +42,11 @@ test("scouts off: no nav entry; the page says so and still lists the old scouts;
 test("Scouts: what a scout is, Settings and Start, a quiet line when none runs, recent runs; no harness called out", () => {
   const html = renderToStaticMarkup(<ScoutsPage {...props} initial={view({ runs: [run()] })} />);
   for (const label of [">Settings<", ">Start a scout<", "None running", ">Recent runs<", "🧭 Scout #1", "no context about you", "Run card", "its report if you pass it"]) expect(html).toContain(label);
-  for (const gone of ["Capabilities", "+ New scout", "Drafts", "routine", "Routine"]) expect(html).not.toContain(gone);
+  // Earlier releases' named scouts and capabilities are gone; routines (saved briefs, every run carded) are this release's.
+  for (const gone of ["Capabilities", "+ New scout", ">Drafts<", "routine scouts", "Routine scouts"]) expect(html).not.toContain(gone);
+  expect(html).toContain(">Routines<");
+  expect(html).toContain("each run a bot starts still shows you its full Run card");
+  expect(html).toContain(">Save as routine<"); // on a run that succeeded
   expect(html).toContain("Read &lt;script&gt;bad&lt;/script&gt;");
   const busy = renderToStaticMarkup(<ScoutsPage {...props} initial={view({ runs: [run({ status: "running", outcome: undefined, network: "only api.github.com", secrets: ["github-token"] })] })} />);
   expect(busy).toContain(">Running<");

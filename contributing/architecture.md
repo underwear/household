@@ -2196,6 +2196,37 @@ VM-booting keeper for `SourceValues`' suites.
   reader (`infra/legacy-scout-config.ts`) parses their sections and `House.legacyScouts` carries names and counts only;
   `app/old-scouts.ts` lists them (`/api/scouts-legacy`) and keeps the one-time notice (KV `scouts.legacy-notice.v1`);
   run rows from before are kept as read, and new rows carry a v0.28-readable `definition` and `capabilities: []`.
+- **Routines** (`core/routines.ts`, `app/routines.ts`, `app/routine-routes.ts`, `cli/routines.ts`, scouts phase 2): saved
+  scout briefs. A routine grants nothing: `Scouts.routineRun` resolves it in the caller's workspace, only for a caller
+  listed on it as its current incarnation (`Routines.forCaller`), parses the slot values strictly (`parseParams`: exact
+  keys, typed domains, exact decimals, dates counted from `todayIn` the Household timezone, text refused with a line
+  break before anything is cleaned), renders the task in one pass and calls `spawnAs` with the very arguments a
+  `scout_spawn` would take (the routine reference kept apart from them): every refusal, the Run card, its freeze and
+  rechecks are the spawn's. **Private end to end:** a routine's run (and the owner's start of one) works in the bot's
+  private place only (`ScoutDeps.privatePlace` → `Chat.privatePlace`: its home when that is a private chat, else the
+  web chat), never a place the bot names; `authority` rechecks that the place is still that private place; every card
+  `ask` puts in the bot's name for a run with `fromRoutine` goes through private admission. A refusal over a routine's
+  secret never names it to the bot (the owner's log and views do). The task, the card and the owner's preview come from
+  one rendering (`maskedTask`/`previewTask`: hidden characters out, each value masked as given and as cleaned; a value
+  in the routine's name refused). The card gains `routineLine` (Household's fixed label, the name and revision only) and
+  is checked whole as composed with room for a channel's split reference (`showsWithReference`). The run records
+  `fromRoutine` (id, name, revision: no slot values), never the legacy `routine` flag. Records: KV
+  `scouts.routines.v1.<workspace>` and `scouts.routine-drafts.v1.<workspace>`, strict zod, each bound to the workspace's
+  revision (`SourceAccounts.revision`; another revision reads as none and `follow` removes it and closes that
+  workspace's Save cards, on every config write, reload and stopped CLI edit; a stopped creation forgets the name's
+  records first), bots listed by incarnation (`PET_NAME_PATTERN`) and never re-bound by name except by an explicit
+  owner or draft list; an unreadable record offers nothing and refuses edits. The `routines` `BotScopes` hook takes the
+  deleted incarnation off every routine (moving its revision) and drops its drafts and those listing it. A bot's
+  `routine_draft` is a draft with a fresh id, built from one revision of its target (id and revision carried through the
+  run lookup), keeping the routine's members as stored unless it names bots, with a Save card in its private place
+  (`OwnerCard.act`); the card and the admin's review compare members by incarnation. `Routines.save` compares the pending
+  draft, its target by id and revision (or the name still free) and its members (kept as stored, or current), and
+  consumes it with the routine's write in one transaction; a change to a routine voids drafts based on it
+  (`voidStale`). A bot learns nothing of a routine it is not listed on (a draft for a new name is told no reason).
+  `draftSource` copies defaults only from the caller's own successful run (`Scouts.parent`), never its task, data or a
+  secret no longer eligible. The owner's start (`POST …/routines/:name/start`) is bound to the routine's id, revision and
+  private place as previewed, resolved by the server at submission, and recorded the same way; one that changes the
+  secrets or size is a manual run. Writes need the daemon (the CLI goes through `/api`).
 - **Previews** (`app/previews.ts`, `infra/preview-gateway.ts`): after owner approval, a separate temporary HTTP origin
   that bridges to one port in the bot's VM; never persisted across restarts. Core's owner-request kind `preview`: the
   bots' tools, prompt section and skill are the bundled plugin `preview`'s (`src/plugins/preview/`), through

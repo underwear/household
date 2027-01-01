@@ -23,7 +23,7 @@ export interface ScoutWiring {
   allocations: ScoutDeps["allocations"];
   /** Why the workspace is paused, or would be by its config as just read (the daemon's `pausedReason`). */
   paused: (house: House, household: Pick<Household, "houses">) => string | undefined;
-  chat: Pick<Chat, "spawnPlace" | "ownerCard" | "privateAdmission" | "prepareSideworkerCloseNotice" | "notice" | "editLiveNotice" | "liveNotice" | "rewrite" | "canRemovePlaces" | "removePlaces" | "sendAttachment">;
+  chat: Pick<Chat, "spawnPlace" | "privatePlace" | "ownerCard" | "privateAdmission" | "prepareSideworkerCloseNotice" | "notice" | "editLiveNotice" | "liveNotice" | "rewrite" | "canRemovePlaces" | "removePlaces" | "sendAttachment">;
   delivery: Pick<Delivery, "send">;
   homeAccess: Pick<HomeAccess, "bound" | "capture">;
   inboxes: Pick<PetInboxFiles, "save">;
@@ -53,6 +53,9 @@ export interface ScoutWiring {
   drop?: ScoutDeps["drop"];
   /** A run's secret values as the scouts forget them (`ScoutDeps.secretsRetired`). */
   secretsRetired?: (values: readonly string[]) => void;
+  /** The workspace's routines and today's date for their slots (`ScoutDeps.routines`, `today`). */
+  routines?: ScoutDeps["routines"];
+  today?: ScoutDeps["today"];
   /** Where Household's scout skill is (`SCOUT_SKILLS` unless a test says). */
   scoutSkills?: string;
 }
@@ -73,6 +76,9 @@ export function wireScouts(wiring: ScoutWiring): { scouts: Scouts; scoutStorage:
     ...(wiring.secretsRetired ? { secretsRetired: wiring.secretsRetired } : {}),
     allocations: wiring.allocations, registry: records.agentRecords, configured: () => config.load(), paused: (house, household) => wiring.paused(house, household),
     place: (house,pet,place,byOwner)=>chat.spawnPlace(house,pet,place,byOwner),
+    ...(wiring.routines?{routines:wiring.routines}:{}),...(wiring.today?{today:wiring.today}:{}),
+    // Where a routine's scout works and reports: the bot's private place alone (`Chat.privatePlace`).
+    privatePlace: (house,pet)=>chat.privatePlace(house,pet),
     choose: (caller,card,signal,channel,origin,privately)=>privately?chat.ownerCard(caller.house,caller.pet,card,signal,undefined,undefined,chat.privateAdmission(caller.house,caller.pet)):chat.ownerCard(caller.house,caller.pet,card,signal,channel,origin),
     harness: (house,agent)=>wiring.harness(house,agent),
     ...(wiring.image?{image:wiring.image}:{}),

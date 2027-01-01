@@ -50,3 +50,21 @@ test("Household stopped: a name with records of kept accounts is refused, one th
   expect(recordedSources(database, "fox")).toEqual({ unknown: expect.stringMatching(/its database can't be (opened|read)/) });
   expect((await house(dirs, "workspace", "create", "fox")).code).toBe(1);
 }, 30_000);
+
+test("GPT 7 / D3: a workspace created with Household stopped never inherits the routines or drafts an earlier one of its name left", async () => {
+  const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+  writeFileSync(join(dirs.HOUSEHOLD_CONFIG_DIR, "household.yaml"), "houses:\n  work:\n    network: {allow: []}\n");
+  const database = join(dirs.HOUSEHOLD_STATE_DIR, "household.db");
+  // An earlier "lab" left its records (removed by hand, never reconciled), at the revision a new one would have too.
+  const store = new SqliteStore(database);
+  store.set("scouts.routines.v1.lab", JSON.stringify({ workspace: "0", routines: [] }));
+  store.set("scouts.routine-drafts.v1.lab", JSON.stringify({ workspace: "0", drafts: [], ledger: [] }));
+  store.set("scouts.routines.v1.work", JSON.stringify({ workspace: "0", routines: [] }));
+  store.close();
+  expect((await house(dirs, "workspace", "create", "lab")).code).toBe(0);
+  const after = new SqliteStore(database);
+  try {
+    expect([after.get("scouts.routines.v1.lab"), after.get("scouts.routine-drafts.v1.lab")]).toEqual([undefined, undefined]);
+    expect(after.get("scouts.routines.v1.work")).toBeDefined(); // another workspace's records stay
+  } finally { after.close(); }
+}, 30_000);

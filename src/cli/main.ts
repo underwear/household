@@ -53,6 +53,7 @@ import { daemonLog, launchOf, takeBackgroundMark, daemonState, ensureDaemon, onb
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
+import { ROUTINE_USAGE, runRoutines } from "./routines";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { editOrRoute, type EditPlan } from "../app/config-writes";
 import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "./stores";
@@ -78,6 +79,7 @@ import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, Usag
 import { escapeControls, printableLines } from "../infra/event-log";
 import { inline, note, say, sayJson, warn } from "./print";
 import { withStoppedState } from "../infra/sqlite-store";
+import { Routines } from "../app/routines";
 import { SCOUT_ACCESS_PREFIX, ScoutSecretAccess } from "../app/scout-secret-access";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
@@ -190,6 +192,7 @@ ${INBOX_USAGE}
 ${VOLUME_USAGE}
 ${FEATURES_USAGE}
 ${SCOUT_USAGE}
+${ROUTINE_USAGE}
 ${MIGRATE_USAGE}`;
 
 const USAGE = `usage:
@@ -219,11 +222,32 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
  * Not done when the database can't be opened: said, so the owner checks those switches once Household runs.
  */
 function followScoutAccess(paths: Paths, household: Household, followed: ScoutAccessFollowed): void {
-  try { withStoppedState(paths.database, (state) => { followed.voided.push(...new ScoutSecretAccess(state).follow(household.houses, state.keysWithPrefix(SCOUT_ACCESS_PREFIX))); }); }
+  try {
+    withStoppedState(paths.database, (state) => {
+      followed.voided.push(...new ScoutSecretAccess(state).follow(household.houses, state.keysWithPrefix(SCOUT_ACCESS_PREFIX)));
+      // And the routines: a workspace this edit removed takes its routines and drafts with it (no workspace revision is
+      // read here: one whose revision moved is reconciled by the daemon as it starts).
+      stoppedRoutines(state, household).follow(household.houses);
+    });
+  }
   catch (error) {
     followed.unchecked = true;
     note(`warning: what scouts may use could not be checked against this change (${error instanceof Error ? inline(error.message) : "unknown"}): check Secrets → Scouts may use once Household runs`);
   }
+}
+
+/** The routines' records as a command run with Household stopped sees them: no workspace revision is read there. */
+const stoppedRoutines = (state: Parameters<Parameters<typeof withStoppedState>[1]>[0], household?: Household) =>
+  new Routines({ store: { ...state, transaction: (work) => work() }, workspace: () => { throw new Error("not read with Household stopped"); }, incarnation: () => undefined, configured: async () => household ?? { daemon: {}, keys: [], houses: [] }, log: () => {} });
+
+/**
+ * A workspace created here with Household stopped: whatever routines or drafts its name still holds are an earlier
+ * workspace's (its revision can't move here), so they go before it is written. Not done when the database can't be
+ * opened: the creation is refused, so nothing of an earlier workspace is inherited.
+ */
+function forgetStoppedRoutines(paths: Paths, name: string): void {
+  try { withStoppedState(paths.database, (state) => stoppedRoutines(state).forget(name)); }
+  catch (error) { throw new HouseholdError(`whether a workspace named ${name} left routines behind can't be told (${error instanceof Error ? inline(error.message) : "unknown"}): start Household first (house start), then create it`); }
 }
 
 /** What the edits made here did to "Scouts may use" (`followScoutAccess`): the opt-ins they voided, or that it can't be told. */
@@ -619,7 +643,7 @@ async function main(argv: string[]): Promise<void> {
     const fresh = await readFacts(true);
     const store = changeStore(paths.configFile, fresh, gate);
     // A new workspace's name, under the lock, checked against the database as it is (G2): every creation here asks it.
-    store.onCreate((name) => refuseOrphanedName(paths, name));
+    store.onCreate((name) => { refuseOrphanedName(paths, name); forgetStoppedRoutines(paths, name); });
     // "Scouts may use" follows each edit made here (Household stopped, its lock held), as the daemon's own do: a
     // secret rebound, even back, loses it; a workspace deleted takes its record.
     store.onWrite((household) => followScoutAccess(paths, household, scoutAccessFollowed));
@@ -1003,6 +1027,7 @@ async function main(argv: string[]): Promise<void> {
   if (await runPlugins(paths, config, command, args, values, undefined, undefined, edit)) return;
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
+  if (await runRoutines(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values, { agents: harnesses.agents, prepare: withPlugins })) return;
   if (await runParked(paths, command, args, values)) return;
   if (await runChat(paths, command, args, values)) return;

@@ -93,4 +93,7 @@ export const OPTIONS = {
   account: { type: "string" },
   hosts: { type: "string" },
   set: { type: "string", multiple: true },
+  file: { type: "string" },
+  "from-run": { type: "string" },
+  param: { type: "string", multiple: true },
 } as const;

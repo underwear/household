@@ -667,6 +667,132 @@
    }
   },
   {
+   "name": "routine_run",
+   "description": "Start one of your human's saved routines (the scouts tool lists those you may use, with their slots). Household fills your params into its task and asks exactly as scout_spawn would: your human sees the full Run card, with the routine named on top, privately. A routine's scout works and reports only in your private chat with your human (or the web chat), never in a group. params: a value for each slot ({date: \"2027-01-05\"}). values, report and placement as scout_spawn takes them.",
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "routine": {
+      "type": "string"
+     },
+     "params": {
+      "type": "object"
+     },
+     "values": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "report": {
+      "type": "string",
+      "enum": [
+       "pet",
+       "owner"
+      ]
+     },
+     "placement": {
+      "type": "string",
+      "enum": [
+       "same",
+       "thread"
+      ]
+     }
+    },
+    "required": [
+     "routine"
+    ]
+   }
+  },
+  {
+   "name": "routine_draft",
+   "description": "Propose a routine (a saved scout brief) for your human to save, or a change to one you may use (routine: its name). Your human gets a Save card, privately; nothing is saved until they press Save. from: a run of yours that is done with success, whose network, secrets, report, placement and size are the defaults. task: the brief with {slot} where each run's value goes (at most 10 lines, 1000 characters besides slots); params: each slot's type and domain: {type: \"choice\", values: [...]}, {type: \"number\", min, max, decimals}, {type: \"date\", from, to} (days from today), {type: \"yesno\"}, {type: \"text\", maxLength}. bots: who may use it (left out: as the routine lists them now, or you for a new one). Returns the draft's id.",
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "routine": {
+      "type": "string"
+     },
+     "from": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "title": {
+      "type": "string"
+     },
+     "emoji": {
+      "type": "string"
+     },
+     "purpose": {
+      "type": "string"
+     },
+     "task": {
+      "type": "string"
+     },
+     "params": {
+      "type": "object"
+     },
+     "network": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "open"
+        ]
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        },
+        "maxItems": 32
+       }
+      ]
+     },
+     "secrets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "report": {
+      "type": "string",
+      "enum": [
+       "pet",
+       "owner"
+      ]
+     },
+     "placement": {
+      "type": "string",
+      "enum": [
+       "same",
+       "thread"
+      ]
+     },
+     "cpus": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "memoryMiB": {
+      "type": "integer",
+      "minimum": 512,
+      "multipleOf": 128
+     },
+     "bots": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": []
+   }
+  },
+  {
    "name": "secret_request",
    "description": "Ask your human to create, update or delete a workspace secret, always with owner approval. action defaults to create (requires env and domains); header defaults to authorization. update changes header, domains and/or env without exposing or replacing the value. delete removes an existing secret. No values in arguments. One active request per workspace; returns promptly and sends an internal notification on completion. Network access requires network_request separately.",
    "inputSchema": {

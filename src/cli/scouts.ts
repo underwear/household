@@ -79,7 +79,7 @@ interface ScoutAgent { agent: string; key: string; model?: string; reasoningEffo
 interface Limits { maxScouts?: number; cpus: number; memoryMiB: number }
 interface RunView {
   id: string; scout: string; title: string; blueprint?: string; capabilities?: string[]; number?: number; byOwner?: boolean; network?: string; secrets: string[]; secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[]; values: { name: string; size: number }[];
-  image?: ScoutImage; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
+  image?: ScoutImage; fromRoutine?: { id: string; name: string; revision: number }; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
 }
 interface RunDetail extends RunView {
   createdAt: string; runtime?: string; tools: Record<string, number>; files: { id: string; type: string; size: number }[];
@@ -310,6 +310,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     for (const given of values["value-file"] ?? []) {
       const at = given.indexOf("=");
       if (at < 1) throw new UsageError("--value-file <name>=<file>: the value's name, then the file it is read from");
+      if (Object.hasOwn(valueFiles, given.slice(0, at))) throw new UsageError(`--value-file: the name ${inline(given.slice(0, at))} is given twice`);
       valueFiles[given.slice(0, at)] = (await textFrom(given.slice(at + 1))).replace(/\n$/, "");
     }
     const task = values.task ?? (await textFrom(undefined));
@@ -340,6 +341,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       say(`status       ${shownStatus(r)}${r.outcome ? `  outcome ${r.outcome}` : ""}`);
       if (r.startFailure) say(`not started  ${r.startFailure}`);
       say(`times        created ${time(r.createdAt)}  started ${time(r.startedAt)}  ended ${time(r.endedAt)}`);
+      if (r.fromRoutine) say(`routine      ${inline(r.fromRoutine.name)} (revision ${r.fromRoutine.revision})`);
       if (r.network) say(`network      ${r.network}`);
       if (r.capabilities?.length) say(`capabilities ${r.capabilities.join(", ")}  (a run from before v0.29)`);
       // Asked for and usable apart: each with the hosts it is filled in on (a run from before v0.29: its names).

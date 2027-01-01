@@ -611,6 +611,21 @@ export class Chat {
     return web ? { spot: web } : {};
   }
 
+  /**
+   * Where a private run of bot `pet` (a routine's scout) works and reports: its private home (`privateHome`: its home
+   * when that is a private chat, else the web chat), as `spawnPlace` says a place, with its words. Never a group,
+   * whatever the bot or the owner asks; refused when it has neither.
+   */
+  privatePlace(house: string, pet: string): { channel: string; origin: string; publicOrigin: string; ownPlace?: true; title: string } {
+    const { spot } = this.privateHome(house, pet);
+    if (!spot?.channel || spot.channel.oneWay) throw new HouseholdError("A routine's scout works only in a private place: this bot has no private chat with you open, and the web chat is not there");
+    const builtin = this.channels.isBuiltin(house, spot.key);
+    const shown = this.channels.publicPlace(house, spot.place);
+    const config = this.channels.house(house)!.channels.find((each) => channelKey(each) === spot.key);
+    const channelName = config ? this.channels.headerChannel(house, config).name : undefined;
+    return { channel: spot.key, origin: spot.place.id, publicOrigin: shown.id, ...(builtin ? { ownPlace: true as const } : {}), title: builtin ? "the web chat" : `your private chat with it${channelName ? ` (${channelName})` : ""}` };
+  }
+
   /** The pet's own place in the house's built-in channel (the web chat); none for one not in it (a probe). */
   private webSpot(house: string, pet: string): Spot | undefined {
     return this.channels.spotsOf(house, pet).spots.find((spot) => this.channels.isBuiltin(house, spot.key));
