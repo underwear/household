@@ -436,7 +436,7 @@ test("every store and service that keeps something of a bot by its name is regis
   const f = await householdFixture();
   const daemon = await running(f);
   try {
-    expect(daemon.botScopes()).toEqual(["records", "mailbox", "chat places", "placement record", "network grants", "secret requests", "folder requests", "connector writes", "scout drafts", "capability drafts", "inbox audiences", "sideworker names", "connector bindings", "history allowance", "previews", "metrics"]);
+    expect(daemon.botScopes()).toEqual(["records", "mailbox", "chat places", "placement record", "network grants", "secret requests", "folder requests", "connector writes", "scout drafts", "capability drafts", "routines", "inbox audiences", "sideworker names", "connector bindings", "history allowance", "previews", "metrics"]);
     await waitFor(() => f.runtime.containers.get(vmOf(FIXTURE.worker))?.state === "running", 5000);
     // More of what a bot that ran leaves, by the producers that make it: a person's message (its journal), an inbox event
     // it was an audience of, its sideworker's private home, its token.
@@ -448,6 +448,9 @@ test("every store and service that keeps something of a bot by its name is regis
     // Drafts it made under an earlier release (inert since v0.29, kept as they were): its own go with it.
     f.read((store) => { store.set(`capabilities.drafts.v1.${FIXTURE.house}`, JSON.stringify([{ id: "d1", capability: "probe", pet: FIXTURE.bot, at: 1 }])); store.set(`scouts.drafts.v1.${FIXTURE.house}`, JSON.stringify([{ id: "d2", scout: "probe", pet: FIXTURE.bot, at: 1 }, { id: "d3", scout: "other", pet: "someone-else", at: 1 }])); });
     expect((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "capability_draft", arguments: { name: "probe" } } })).error).toMatchObject({ message: "unknown tool capability_draft" });
+    // A routine that lists it (by its incarnation), made through the owner's API: it is taken off with the deletion.
+    const routine = await f.api("POST", `/api/houses/${FIXTURE.house}/routines`, { name: "probe-errand", title: "Probe", purpose: "p", task: "Go", network: "open", bots: [FIXTURE.bot] });
+    expect(routine!.status).toBe(201);
     const token = tokenOf(f, FIXTURE.bot);
     expect(token).toBeDefined();
     expect(naming(f, FIXTURE.bot).length).toBeGreaterThan(0);
@@ -456,6 +459,7 @@ test("every store and service that keeps something of a bot by its name is regis
     // Nothing in the records names it any more (the scan of every key and value), nor in the tables that hold bots' rows.
     expect(naming(f, FIXTURE.bot)).toEqual([]);
     expect(f.read((store) => JSON.parse(store.get(`scouts.drafts.v1.${FIXTURE.house}`)!))).toEqual([{ id: "d3", scout: "other", pet: "someone-else", at: 1 }]);
+    expect(f.read((store) => JSON.parse(store.get(`scouts.routines.v1.${FIXTURE.house}`)!).routines)).toMatchObject([{ name: "probe-errand", revision: 2, bots: [] }]);
     expect(tokenOf(f, FIXTURE.bot)).toBeUndefined();
     // Its sideworker's private home went with its own, into the archive.
     const [archive] = archives(f);

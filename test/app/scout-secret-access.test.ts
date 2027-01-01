@@ -89,10 +89,10 @@ test("the old scouts' notice: only while something is left; logged once ever; di
   expect(view.notice!.lines.join("\n")).toContain("showing to bots or deleting a secret an old scout used asks you to confirm first, since v0.28 would pause that workspace until it is fixed");
   // Routines are said to come back whether or not a routine list is left.
   const none = noticeLines([{ workspace: "work", scouts: ["qa"], capabilities: [], counts: { scouts: 1, capabilities: 0, routineLists: 0, drafts: 0, skillsFolders: 0 } }], [], []).join("\n");
-  expect(none).toContain("Routine scouts come back in a later release");
+  expect(none).toContain("Routines take their place");
   expect(view.notice!.lines.join("\n")).toContain("work/heroku-cli → heroku");
   expect(view.notice!.lines.join("\n")).toContain("hidden from bots, and scouts may not use them until you allow it (Secrets → Scouts may use): work/github");
-  expect(view.notice!.lines.join("\n")).toContain("Routine scouts come back in a later release");
+  expect(view.notice!.lines.join("\n")).toContain("Routines take their place");
   const lines: string[] = [];
   old.logOnce(view, (line) => lines.push(line));
   old.logOnce(old.view(legacyHousehold()), (line) => lines.push(line));

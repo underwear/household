@@ -35,6 +35,9 @@ import { scoutsBlock, type ScoutAgent } from "../core/scouts";
 import { joinContext } from "../core/context";
 import { CORE_TAGS } from "../core/tags";
 import { scoutRoutes } from "./scout-routes";
+import { routineRoutes } from "./routine-routes";
+import { Routines, routineTools } from "./routines";
+import { todayIn } from "../core/routines";
 import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
@@ -1272,6 +1275,25 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   // reloads is still void (the record never sees its old binding again as allowed).
   // A workspace deleted takes its record at once: one made again under its name before a reload starts with none.
   config.onWrite((household) => scoutAccess.follow(household.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX)));
+  // Routines (scouts phase 2): the owner's saved scout briefs and bots' drafts of them, in the database, bound to the
+  // workspace's revision and to bots' incarnations (an enabled bot of the config as last read, active, a bot's own).
+  const routines = new Routines({
+    store: records, workspace: (house) => sourceAccounts.revision(house),
+    incarnation: (house, pet) => {
+      const configured = (lastRead ?? appliedHousehold)?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet && each.enabled !== false);
+      if (!configured || roleOf(configured) !== "bot" || !active.name(house, pet)) return undefined;
+      const live = records.incarnations.current(house, pet);
+      return live?.role === "bot" ? live.id : undefined;
+    },
+    configured: () => config.load(),
+    title: (house, pet) => { const found = appliedHousehold?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet); return found ? petDisplay(found) : pet; },
+    // A Save card goes to the bot's private place only (its private chat, else the web chat): never a group.
+    card: (house, pet, card, signal) => chat.ownerCard(house, pet, card, signal, undefined, undefined, chat.privateAdmission(house, pet)),
+    tell: (house, to, text) => { if (active.name(house, to.name) && records.incarnations.current(house, to.name)?.id === to.incarnation) delivery.send(house, to.name, { origin: "internal", text }); },
+    log: (text) => events.info(text),
+  });
+  // A workspace gone (or made again under its name) takes its routines and drafts with it, on every config written.
+  config.onWrite((household) => routines.follow(household.houses));
   /** Whether a scout may be placed with `secret` now: the same question for a fresh, kept or refreshed placement. */
   const scoutMay = (house: string, secret: Secret) => scoutAccess.allowed(house, secret);
   // The release's scout image lock, read once (a checkout's placeholder pins none); one that can't be read pins none.
@@ -1290,6 +1312,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     applied: () => appliedHousehold, placed: () => placed, unavailable: () => unavailable,
     secretsRetired: (values) => secretsSeen.remember(values),
     access: scoutAccess,
+    routines, today: () => todayIn(timezoneNow(), Date.now()),
     // A workspace's scout harness as a run would be placed on it now (the config as last applied): its provider hosts,
     // each reaching public addresses only, and the image it boots (its harness's standard scout image).
     harness: (house, agent) => {
@@ -2545,7 +2568,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // "Scouts may use" bound to a secret changed since is void (amendment 6), in a paused workspace too (its config as
     // written: voiding only narrows); a scout run using it ends as it is placed.
     // Against the config as it is now, under its lock (never `written`, which an opt-in made since may postdate).
-    try { await config.withCurrent((current) => scoutAccess.follow(current.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX))); }
+    try { await config.withCurrent((current) => { scoutAccess.follow(current.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX)); routines.follow(current.houses); }); }
     catch (error) { events.error(`scouts' secret access not checked: ${(error as Error).message}`); }
     // A workspace deleted and made again under its name since the config was last applied (its revision moved): its new
     // secrets are never merged into its earlier namesake's bots, still placed. They get none until the full reload this
@@ -2892,7 +2915,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const contextOf = (house: string, pet: string) => {
     if (scouts.isScout({ house, pet })) return { revision: 0, text: "" };
     // Only pets call scouts: a sideworker gets its memory without them.
-    const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {});
+    const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {}, routines.usable({ house, pet }).map((each) => each.name));
     return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
   };
   const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet, incarnation) => records.forgetBot(house, pet, incarnation) }, [
@@ -2913,6 +2936,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // Earlier releases' drafts (inert): a deleted bot's go, so going back a bot made later under its name finds none.
     { scope: "scout drafts", forgetBot: (house, pet) => oldScouts.forgetBot(SCOUT_DRAFTS, house, pet) },
     { scope: "capability drafts", forgetBot: (house, pet) => oldScouts.forgetBot(CAPABILITY_DRAFTS, house, pet) },
+    // Taken off every routine (each moving its revision) and every routine draft it made or is listed on gone.
+    { scope: "routines", forgetBot: (house, pet) => routines.forgetBot(house, pet) },
     { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
     { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
     // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).
@@ -3478,7 +3503,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // A workspace gone from the config takes its record with it: one made again under its name starts with none.
         // Against the config as it is now, under its lock: this reload's snapshot may be older than an opt-in made since.
         try {
-          await config.withCurrent((current) => scoutAccess.follow(current.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX)));
+          await config.withCurrent((current) => { scoutAccess.follow(current.houses, records.keysWithPrefix(SCOUT_ACCESS_PREFIX)); routines.follow(current.houses); });
         } catch (error) { events.error(`scouts' secret access not checked: ${(error as Error).message}`); }
         secretRequests.setPets(keep, frozen);
         volumeRequests.setPets(keep, frozen);
@@ -3820,9 +3845,14 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           // values credential sources keep now.
           secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds(), [], describeInboxKind) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()], describeInboxKind) : [],
         }),
-        scoutRoutes: scoutRoutes({config,scouts,oldScouts,apply:applyConfig,places:(house,pet)=>chat.places(house,pet),
-          vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
-            screen:async(house,id)=>{const current=placed.find(p=>p.house===house&&p.pet===id);return current?pets.terminalSnapshot(current):undefined;}}}),
+        scoutRoutes: (() => {
+          const scoutRouter = scoutRoutes({config,scouts,oldScouts,apply:applyConfig,places:(house,pet)=>chat.places(house,pet),
+            vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
+              screen:async(house,id)=>{const current=placed.find(p=>p.house===house&&p.pet===id);return current?pets.terminalSnapshot(current):undefined;}}});
+          // The owner's routines: one `/api` for the admin and the CLI, beside the scouts' own routes.
+          const routineRouter = routineRoutes({ config, routines, scouts, eligible: (house, name, secret) => scoutAccess.eligible(house, name, secret, true) });
+          return async (request: Request) => await scoutRouter(request) ?? await routineRouter(request);
+        })(),
         auth,
         monitoring,
         currentBoot: (house, pet) => pets.bootOf(house, pet),
@@ -4147,7 +4177,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => allConnectors().flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
         ...connectorToolProviders(connectors),
         { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
-        { id: "scouts", feature: "scouts", tools: () => scoutTools(scouts) },
+        { id: "scouts", feature: "scouts", tools: () => [...scoutTools(scouts), ...routineTools(scouts, routines)] },
         { id: "scout-runs", tools: () => scoutRunTools(scouts) },
         { id: "secret-requests", tools: () => [secretRequestTool(secretRequests)] },
         { id: "volume-requests", tools: () => [volumeRequestTool(volumeRequests)] },

@@ -99,7 +99,7 @@ test("the old scouts list: names and counts per workspace, the notice until it i
   expect(view.vmKeys).toEqual([{ workspace: "work", capability: "heroku-cli", secret: "heroku" }]);
   expect(view.hiddenSecrets).toEqual([{ workspace: "work", secret: "heroku" }]);
   expect(view.notice.lines.join("\n")).toContain("work/heroku-cli → heroku");
-  expect(view.notice.lines.join("\n")).toContain("Routine scouts come back in a later release");
+  expect(view.notice.lines.join("\n")).toContain("Routines take their place");
   expect(JSON.stringify(view)).not.toMatch(/SECRET-LOOKING|DO NOT SHOW/);
   expect((await f.call("POST", "/api/scouts-legacy/dismiss"))!.status).toBe(200);
   const after = await f.json("GET", "/api/scouts-legacy");

@@ -38,7 +38,7 @@ export const runView = (run: ScoutRun, live: { stage?: "preparing"; startFailure
     id: run.id, scout: run.scout, ...(run.blueprint ? { blueprint: run.blueprint } : {}), ...(run.number ? { number: run.number } : {}), ...(run.byOwner ? { byOwner: true } : {}),
     title: `${run.definition.emoji ?? "🧭"} ${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`,
     ...(runNetworkWords(run) ? { network: runNetworkWords(run) } : {}), secrets: run.secretNames ?? [], ...(run.secretHosts ? { secretHosts: run.secretHosts } : {}), values: run.values ?? [], ...(run.image ? { image: run.image } : {}),
-    ...(legacyNames.length ? { capabilities: legacyNames } : {}),
+    ...(legacyNames.length ? { capabilities: legacyNames } : {}), ...(run.fromRoutine ? { fromRoutine: { ...run.fromRoutine } } : {}),
     parent: run.parent, task: run.task, status: run.status, ...(live.stage ? { stage: live.stage } : {}), steps: run.steps,
     ...(run.startedAt ? { startedAt: new Date(run.startedAt).toISOString() } : {}),
     ...(run.endedAt ? { endedAt: new Date(run.endedAt).toISOString() } : {}),

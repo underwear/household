@@ -53,6 +53,7 @@ import { daemonLog, launchOf, takeBackgroundMark, daemonState, ensureDaemon, onb
 import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
+import { ROUTINE_USAGE, runRoutines } from "./routines";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { editOrRoute, type EditPlan } from "../app/config-writes";
 import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "./stores";
@@ -78,6 +79,7 @@ import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, Usag
 import { escapeControls, printableLines } from "../infra/event-log";
 import { inline, note, say, sayJson, warn } from "./print";
 import { withStoppedState } from "../infra/sqlite-store";
+import { Routines } from "../app/routines";
 import { SCOUT_ACCESS_PREFIX, ScoutSecretAccess } from "../app/scout-secret-access";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
@@ -190,6 +192,7 @@ ${INBOX_USAGE}
 ${VOLUME_USAGE}
 ${FEATURES_USAGE}
 ${SCOUT_USAGE}
+${ROUTINE_USAGE}
 ${MIGRATE_USAGE}`;
 
 const USAGE = `usage:
@@ -219,7 +222,14 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
  * Not done when the database can't be opened: said, so the owner checks those switches once Household runs.
  */
 function followScoutAccess(paths: Paths, household: Household, followed: ScoutAccessFollowed): void {
-  try { withStoppedState(paths.database, (state) => { followed.voided.push(...new ScoutSecretAccess(state).follow(household.houses, state.keysWithPrefix(SCOUT_ACCESS_PREFIX))); }); }
+  try {
+    withStoppedState(paths.database, (state) => {
+      followed.voided.push(...new ScoutSecretAccess(state).follow(household.houses, state.keysWithPrefix(SCOUT_ACCESS_PREFIX)));
+      // And the routines: a workspace this edit removed takes its routines and drafts with it (no workspace revision is
+      // read here: one whose revision moved is reconciled by the daemon as it starts).
+      new Routines({ store: { ...state, transaction: (work) => work() }, workspace: () => { throw new Error("not read with Household stopped"); }, incarnation: () => undefined, configured: async () => household, log: () => {} }).follow(household.houses);
+    });
+  }
   catch (error) {
     followed.unchecked = true;
     note(`warning: what scouts may use could not be checked against this change (${error instanceof Error ? inline(error.message) : "unknown"}): check Secrets → Scouts may use once Household runs`);
@@ -1003,6 +1013,7 @@ async function main(argv: string[]): Promise<void> {
   if (await runPlugins(paths, config, command, args, values, undefined, undefined, edit)) return;
   if (await runInboxes(paths, command, args)) return;
   if (await runScouts(paths, command, args, values)) return;
+  if (await runRoutines(paths, command, args, values)) return;
   if (await runMigrate(paths, command, args, values, { agents: harnesses.agents, prepare: withPlugins })) return;
   if (await runParked(paths, command, args, values)) return;
   if (await runChat(paths, command, args, values)) return;
