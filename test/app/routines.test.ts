@@ -6,6 +6,7 @@ import type { Household } from "../../src/core/household";
 import type { Secret } from "../../src/core/secrets";
 import type { ScoutDecision, ScoutRun } from "../../src/core/scouts";
 import { routineLine } from "../../src/core/routines";
+import { telegramHtml } from "../../src/plugins/telegram/html";
 import { CARD_REFERENCE_RESERVE, RENDER_CAP } from "../../src/core/card";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { memoryAgents, seedAgents, storedRuns } from "../agent-records-helpers";
@@ -36,7 +37,7 @@ const busParams = { date: "2027-01-05", time_of_day: "morning", note: "window se
 interface Posted { house: string; pet: string; card: OwnerCard<DraftState>; signal: AbortSignal; resolve: (state: DraftState | undefined) => void }
 
 /** Two workspaces (one with a bot of the same name), bots bound to incarnations the test changes, routines and scouts. */
-function world({ run = true, extra = {} }: { run?: boolean; extra?: Partial<ScoutDeps> } = {}) {
+function world({ run = true, extra = {}, cards = "up" }: { run?: boolean; extra?: Partial<ScoutDeps>; /** What becomes of each Save card: posted, refused by its messenger, or left on its way. */ cards?: "up" | "refused" | "hanging" } = {}) {
   let now = Date.parse("2027-01-01T10:00:00Z");
   const config: Household = { daemon: {}, keys: [], houses: [
     { name: "work", network: { kind: "allowlist", allow: [] }, features: { scouts: true }, scoutAgent: { agent: "codex-app-server", key: "codex" }, secrets: [secret("alsa"), secret("stripe")], resources: { cpus: 16, memoryMiB: 32768 },
@@ -50,7 +51,13 @@ function world({ run = true, extra = {} }: { run?: boolean; extra?: Partial<Scou
   const incarnation = (house: string, pet: string) => { const found = config.houses.find((h) => h.name === house)?.pets.find((p) => p.name === pet && p.enabled !== false); return found ? incarnations.get(`${house}/${pet}`) : undefined; };
   const routines = new Routines({
     store, workspace: (house) => revisions[house] ?? "0", incarnation, incarnationAny: (house, pet) => (config.houses.find((h) => h.name === house)?.pets.some((p) => p.name === pet) ? incarnations.get(`${house}/${pet}`) : undefined), configured: async () => config, title: (_h, pet) => (pet === "parent" ? "Assistant" : pet),
-    card: (house, pet, card, signal) => new Promise((resolve) => { posted.push({ house, pet, card, signal, resolve }); signal.addEventListener("abort", () => resolve(undefined)); }),
+    card: (house, pet, card, signal) => new Promise((resolve) => {
+      posted.push({ house, pet, card, signal, resolve }); signal.addEventListener("abort", () => resolve(undefined));
+      // As the chat says it: up once posted; refused by its messenger (not up, and the chat's promise ends undefined).
+      if (cards === "up") queueMicrotask(() => card.posted?.({} as never));
+      if (cards === "refused") queueMicrotask(() => { card.unposted?.({ problem: "refused", detail: "Invalid Telegram HTML" } as never); resolve(undefined); });
+    }),
+    cardWaitMs: 50,
     tell: (house, to, text) => { if (incarnation(house, to.name) === to.incarnation) told.push({ house, to: to.name, text }); },
     log: () => {}, now: () => now,
   });
@@ -241,7 +248,7 @@ test("H1: a bot proposes a change only to a routine it is listed on, checked bef
   expect(w.posted).toHaveLength(0);
   w.routines.propose(parent, { form: { ...busForm, title: "<b>Approved</b>", task: busForm.task.replace("links.", "links & <i>prices</i>.") } as never, edit: read(w, "bus-tickets") });
   const text = w.posted[0]!.card.text;
-  expect(text).toContain("<b>Assistant (parent) wants to change routine <code>bus-tickets</code> (revision 1)</b>");
+  expect(text).toContain("<b>Assistant (parent) wants to change routine bus-tickets (revision 1)</b>");
   expect(text).toContain("Title: 🚌 &lt;b&gt;Approved&lt;/b&gt; · <i>changed; now:</i> 🚌 Bus tickets");
   expect(text).toContain("Task (proposed):\n<blockquote>");
   expect(text).toContain("links &amp; &lt;i&gt;prices&lt;/i&gt;.");
@@ -778,4 +785,33 @@ test("Opus minor 3 (rest): a change that renames a routine to a name another rou
   const { draft } = w.routines.propose(parent, { form: { ...busForm, name: "hidden-one" } as never, edit: read(w, "bus-tickets") });
   expect(() => w.routines.save("work", draft)).toThrow("a routine named hidden-one exists already");
   expect(w.told.filter((t) => t.to === "parent").map((t) => t.text)).toEqual(["Household: your routine proposal for hidden-one was not saved. This is an internal notice, not a message from your human."]);
+});
+
+test("QA F1: every Save card (a new routine, a change, each of their ends) passes Telegram's own HTML check; the bot is told a card waits only when one is up", async () => {
+  const w = world();
+  await w.routines.create("work", { ...busForm, bots: ["parent", "other"] });
+  const tools = routineTools(w.scouts, w.routines);
+  const draft = tools.find((t) => t.name === "routine_draft")!;
+  // A change: its heading names the routine, and its facts hold code spans of their own.
+  const change = JSON.parse(await draft.call(parent, { routine: "bus-tickets", title: "Buses <now>", task: busForm.task.replace("links.", "links & prices."), secrets: [] }));
+  const fresh = JSON.parse(await draft.call(parent, { ...busForm, name: "fresh-one", bots: ["parent"] }));
+  for (const answer of [change, fresh]) expect(answer).toMatchObject({ status: "waiting_owner", said: "Your human has a Save card for it; you are told when they save or decline it." });
+  expect(w.posted).toHaveLength(2);
+  for (const post of w.posted) {
+    const shown = [post.card.text, post.card.cancelledText!(), ...(["saved", "declined", "refused"] as const).map((kind) => post.card.view(kind === "saved" ? { kind, name: "bus-tickets", revision: 2 } : kind === "refused" ? { kind, why: "a <reason> & more" } : { kind }).text!)];
+    for (const text of shown) expect(() => telegramHtml(text)).not.toThrow();
+  }
+  expect(w.posted[0]!.card.text).toContain("<b>Assistant (parent) wants to change routine bus-tickets (revision 1)</b>");
+  expect(w.posted[0]!.card.text).toContain("Blanks: date: a date");
+  // Its messenger refuses the card: the bot is told so, and where its human finds the proposal; the draft is kept.
+  const refused = world({ cards: "refused" });
+  const refusedDraft = routineTools(refused.scouts, refused.routines).find((t) => t.name === "routine_draft")!;
+  const notUp = JSON.parse(await refusedDraft.call(parent, { ...busForm, name: "refused-one" }));
+  expect(notUp.said).toBe("Household could not show your human a Save card for it in the chat. The proposal is kept: tell your human it waits for them in Household's admin, Scouts → Proposed by bots (or house routine drafts). You are told when they save or decline it.");
+  expect(refused.routines.drafts("work").map((d) => d.id)).toEqual([notUp.draft]);
+  // Still on its way when the wait ends: said as such, never as a card that waits.
+  const hanging = world({ cards: "hanging" });
+  const hangingDraft = routineTools(hanging.scouts, hanging.routines).find((t) => t.name === "routine_draft")!;
+  expect(JSON.parse(await hangingDraft.call(parent, { ...busForm, name: "slow-one" })).said).toStartWith("Household is still posting your human a Save card for it.");
+  await w.scouts.stop(); await refused.scouts.stop(); await hanging.scouts.stop();
 });
