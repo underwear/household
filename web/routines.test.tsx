@@ -11,7 +11,7 @@ import type { RoutineDraftView, RoutineView } from "./scout-api";
 
 const house = { name: "work", owners: [], pets: [{ name: "assistant", title: "Assistant" }, { name: "helper", title: "Helper" }, { name: "off", title: "Off", enabled: false }], features: { scouts: true }, channels: [], network: [], secrets: [] } as unknown as WorkspaceView;
 const text = (over: Partial<EditorText> = {}): EditorText => ({ name: "bus", title: "Bus", emoji: "", purpose: "p", task: "Find {price}.", slots: { price: { type: "number", values: "", min: "-1", max: "1.5", decimals: "2", from: "", to: "", maxLength: "" } }, network: "open", hosts: "", secrets: [], report: "owner", placement: "thread", cpus: "", memory: "", botsMode: "these", bots: ["assistant"], ...over });
-const strip = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
+const strip = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ");
 
 test("GPT 11 / Opus R6 / D3: who may use it is sent exactly as chosen: every enabled bot is their list now, none is an empty list, never 'unchanged'", () => {
   expect(formOf(text({ botsMode: "all" }), ["assistant", "helper"]).bots).toEqual(["assistant", "helper"]);
@@ -59,7 +59,7 @@ test("GPT 9 / Opus R5: a proposal's row has no Save of its own; its review shows
   expect(row).toContain("Review…");
   const review = strip(renderToStaticMarkup(<DraftReview house={house} draft={draft} notify={() => {}} onClose={() => {}} />));
   for (const shown of ["proposes a change to bus-tickets (revision 3)", "bus-renamed", "now: bus-tickets", "TITLE-MARK", "now: Buses", "PURPOSE-MARK", "now: OLD-PURPOSE", "date: a date (YYYY-MM-DD) from today to 30 days ahead",
-    "right in the private chat", "now: in its own thread, in the private chat", "to you; its bot gets what you pass", "8 vCPU · 16384 MiB", "now: the workspace's default", "Helper (a new bot under a name listed before)", "Save", "Decline"]) expect([shown, review.includes(shown)]).toEqual([shown, true]);
+    "right in the private chat", "now: in its own thread, in the private chat", "to you; its bot gets what you pass", "8 vCPU · 16384 MiB", "now: the workspace's default", "Helper (helper) (a new bot under a name listed before)", "Save", "Decline"]) expect([shown, review.includes(shown)]).toEqual([shown, true]);
 });
 
 test("the routines list says who may use each, marking a replaced bot, and when it last ran", async () => {
@@ -68,4 +68,52 @@ test("the routines list says who may use each, marking a replaced bot, and when 
   expect(html).toContain("its scout works only in your private chat with that bot (or the web chat)");
   const view: RoutineView = { ...(current as unknown as RoutineView), runs: 2, lastRun: "2026-12-31T09:00:00Z" };
   expect(view.runs).toBe(2);
+});
+
+test("C: data with a name given twice, or a line with no name, is refused (by its name, never its value)", async () => {
+  const { dataOf } = await import("./components/routines");
+  expect(dataOf("ref=demo123\nref=demo456")).toEqual({ problem: "Data: the name ref is given twice." });
+  expect(dataOf("just a value")).toEqual({ problem: "Data: one name=value per line." });
+  expect(JSON.stringify(dataOf("ref=demo123\nref=demo456"))).not.toContain("demo");
+  expect(dataOf("a= spaced value\n\nb=2")).toEqual({ values: { a: " spaced value", b: "2" } });
+});
+
+test("E: a start sends only what the owner changed, against the revision it opened; a preview of another revision is not that one", async () => {
+  const { overridesOf, sameRoutine } = await import("./components/routines");
+  const routine = { id: "rt-1", revision: 1, secrets: ["alsa"], size: { cpus: 2 } };
+  expect(overridesOf(routine, { secrets: ["alsa"], cpus: "4", memory: "" })).toEqual({ cpus: 4 }); // a CPU change never brings secrets back
+  expect(overridesOf(routine, { secrets: ["alsa"], cpus: "", memory: "" })).toEqual({}); // emptied: the routine's own
+  expect(overridesOf(routine, { secrets: [], cpus: "2", memory: "" })).toEqual({ secrets: [] });
+  expect(sameRoutine(routine, { routine: { id: "rt-1", name: "x", revision: 2 } })).toBe(false);
+  expect(sameRoutine(routine, { routine: { id: "rt-1", name: "x", revision: 1 } })).toBe(true);
+});
+
+test("F: a secret scouts may no longer use shows among a start's secrets, to uncheck for this start", async () => {
+  const { StartRoutineDialog } = await import("./components/routines");
+  const routine = { ...(current as unknown as RoutineView), secrets: ["alsa"], runs: 0 };
+  const html = strip(renderToStaticMarkup(<StartRoutineDialog house={house} routine={routine} notify={() => {}} onClose={() => {}} />));
+  expect(html).toContain("alsa (scouts may not use it now: uncheck it to start without it)");
+});
+
+test("G: a date blank's sample is inside its window, so a valid routine always previews and saves", async () => {
+  const { sampleOffset } = await import("./components/routines");
+  expect([sampleOffset({ to: -1 }), sampleOffset({ from: 0, to: 0 }), sampleOffset({ from: 5, to: 9 }), sampleOffset({})]).toEqual([-1, 0, 5, 0]);
+  const html = strip(renderToStaticMarkup(<RoutineEditor house={house} routine={{ ...(current as unknown as RoutineView), params: { date: { type: "date", to: -1 } }, runs: 0 }} onClose={() => {}} save={async () => {}} />));
+  expect(html).not.toContain("params.date");
+  expect(html).toContain("Sample values");
+});
+
+test("H: the editor keeps a bot turned off for now in the list, checked", () => {
+  const routine = { ...(current as unknown as RoutineView), bots: [{ name: "assistant", current: true, state: "current" as const }, { name: "off", current: false, state: "disabled" as const }], runs: 0 };
+  const html = renderToStaticMarkup(<RoutineEditor house={house} routine={routine} onClose={() => {}} save={async () => {}} />);
+  expect(strip(html)).toContain("Off (off) (turned off for now: stays listed)");
+  expect(html).toMatch(/checked=""[^>]*\/?>\s*<span>Off \(off\)|<input type="checkbox" checked=""\/><span>Off/);
+});
+
+test("I: the review shows a changed choice list as changed, each choice quoted", () => {
+  const before = { ...current, params: { when: { type: "choice", values: ["A, B", "C"] } } } as unknown as NonNullable<RoutineDraftView["current"]>;
+  const proposal = { ...draft, current: before, params: { when: { type: "choice", values: ["A", "B, C"] } } } as unknown as RoutineDraftView;
+  const review = strip(renderToStaticMarkup(<DraftReview house={house} draft={proposal} notify={() => {}} onClose={() => {}} />));
+  expect(review).toContain('when: one of: "A", "B, C"');
+  expect(review).toContain('now: when: one of: "A, B", "C"');
 });

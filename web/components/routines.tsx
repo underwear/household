@@ -33,9 +33,37 @@ export function useRoutines(house: string) {
   return { routines, drafts, error, load };
 }
 
-const titleOf = (pets: WorkspaceView["pets"], name: string) => pets.find((pet) => pet.name === name)?.title ?? name;
+/** A bot as the owner tells it apart: its title, and its name when that differs (two bots may share a title). */
+const titleOf = (pets: WorkspaceView["pets"], name: string) => { const title = pets.find((pet) => pet.name === name)?.title; return title && title !== name ? `${title} (${name})` : name; };
+
+/**
+ * Data for one run, one name=value per line (the value as typed after its "=", spaces included; a blank line skipped).
+ * A line with no name, or a name given twice, is refused (by its name, never its value): a second value under one
+ * name would be dropped and then shown unmasked wherever the task holds it.
+ */
+export function dataOf(text: string): { values: Record<string, string> } | { problem: string } {
+  const values: Record<string, string> = {};
+  for (const line of text.split("\n").map((each) => each.replace(/\r$/, "")).filter((each) => each.trim())) {
+    const at = line.indexOf("=");
+    if (at < 1 || !line.slice(0, at).trim()) return { problem: "Data: one name=value per line." };
+    const name = line.slice(0, at).trim();
+    if (Object.hasOwn(values, name)) return { problem: `Data: the name ${name} is given twice.` };
+    values[name] = line.slice(at + 1);
+  }
+  return { values };
+}
+
+/** Today where Household keeps its time (its timezone, from `/api/timezone`), this browser's until that is read. */
+function useHouseholdToday(): string {
+  const [zone, setZone] = useState<string>();
+  useEffect(() => { void fetch("/api/timezone", { credentials: "same-origin" }).then((response) => response.json() as Promise<{ timezone?: string }>).then((body) => setZone(body.timezone), () => {}); }, []);
+  return todayIn(zone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"), Date.now());
+}
+
+/** A sample day for a date blank: today when its window holds it, else the window's nearest end. */
+export const sampleOffset = (slot: { from?: number; to?: number }) => (slot.from !== undefined && slot.from > 0 ? slot.from : slot.to !== undefined && slot.to < 0 ? slot.to : 0);
 const botNames = (bots: RoutineView["bots"], pets: WorkspaceView["pets"]) =>
-  bots.map((bot) => `${titleOf(pets, bot.name)}${bot.current ? "" : " (replaced since)"}`).join(", ") || "No bot (only you)";
+  bots.map((bot) => `${titleOf(pets, bot.name)}${bot.current ? "" : bot.state === "disabled" ? " (turned off)" : " (replaced since)"}`).join(", ") || "No bot (only you)";
 const sizeWords = (size: RoutineFields["size"]) => (size && (size.cpus || size.memoryMiB) ? [size.cpus && `${size.cpus} vCPU`, size.memoryMiB && `${size.memoryMiB} MiB`].filter(Boolean).join(" · ") : "the workspace's default");
 const whereWords = (placement: RoutineFields["placement"]) => (placement === "same" ? "right in the private chat" : "in its own thread, in the private chat");
 const resultWords = (report: RoutineFields["report"]) => (report === "pet" ? "to you; its bot gets what you pass" : "to you only");
@@ -110,8 +138,8 @@ export function RoutineDrafts({ house, drafts, review }: { house: WorkspaceView;
 }
 
 /** One row of a proposal: what it proposes, and what it is now when that differs. */
-function Fact({ label, now, proposed, copied }: { label: string; now?: string; proposed: string; copied?: boolean }) {
-  const changed = now !== undefined && now !== proposed;
+function Fact({ label, now, proposed, copied, differs }: { label: string; now?: string; proposed: string; copied?: boolean; /** Compared as values, not as the words that show them. */ differs?: boolean }) {
+  const changed = now !== undefined && (differs ?? now !== proposed);
   return (
     <div className="routine-fact">
       <dt className="hint">{label}</dt>
@@ -123,7 +151,7 @@ function Fact({ label, now, proposed, copied }: { label: string; now?: string; p
   );
 }
 
-const memberWords = { kept: "", added: " (added)", returning: " (a new bot under a name listed before)", off: " (replaced since: stays off until you list it again)" } as const;
+const memberWords = { kept: "", added: " (added)", returning: " (a new bot under a name listed before)", off: " (replaced since: stays off until you list it again)", disabled: " (turned off for now)" } as const;
 
 /**
  * A bot's proposal, whole, as its chat card shows it: the exact target and revision, every field with what it is now
@@ -147,7 +175,7 @@ export function DraftReview({ house, draft, notify, onClose }: { house: Workspac
             <Fact label="Title" now={now ? `${now.emoji ? `${now.emoji} ` : ""}${now.title}` : undefined} proposed={`${draft.emoji ? `${draft.emoji} ` : ""}${draft.title}`} />
             <Fact label="Purpose" now={now?.purpose} proposed={draft.purpose} />
             <Fact label="Task" now={now?.task} proposed={draft.task} />
-            <Fact label="Blanks" now={now ? slotsWords(now.params) : undefined} proposed={slotsWords(draft.params)} />
+            <Fact label="Blanks" now={now ? slotsWords(now.params) : undefined} proposed={slotsWords(draft.params)} differs={now ? JSON.stringify(now.params) !== JSON.stringify(draft.params) : undefined} />
             <Fact label="Network" now={now ? routineNetworkWords(now.network) : undefined} proposed={routineNetworkWords(draft.network)} copied={copied.has("network")} />
             <Fact label="Secrets" now={now ? now.secrets.join(", ") || "none" : undefined} proposed={draft.secrets.join(", ") || "none"} copied={copied.has("secrets")} />
             <Fact label="Works" now={now ? whereWords(now.placement) : undefined} proposed={whereWords(draft.placement)} copied={copied.has("placement")} />
@@ -224,7 +252,7 @@ const textOf = (form: Partial<RoutineForm>, bots: { mode: BotsMode; names: strin
 /** A sample value for each blank, for the preview (the first choice, the lowest number, the window's first day…). */
 function sampleParams(params: RoutineFields["params"], today: string): Record<string, unknown> {
   const day = (from?: number) => { const [y, m, d] = today.split("-").map(Number) as [number, number, number]; return new Date(Date.UTC(y, m - 1, d + (from ?? 0))).toISOString().slice(0, 10); };
-  return Object.fromEntries(Object.entries(params).map(([name, slot]) => [name, slot.type === "choice" ? slot.values[0] : slot.type === "number" ? slot.min : slot.type === "date" ? day(slot.from) : slot.type === "yesno" ? false : "…"]));
+  return Object.fromEntries(Object.entries(params).map(([name, slot]) => [name, slot.type === "choice" ? slot.values[0] : slot.type === "number" ? slot.min : slot.type === "date" ? day(sampleOffset(slot)) : slot.type === "yesno" ? false : "…"]));
 }
 
 /** One blank's settings, as its type takes them. */
@@ -264,14 +292,16 @@ export function RoutineEditor({ house, routine, start, onClose, save }: { house:
   const enabled = house.pets.filter((pet) => pet.enabled !== false);
   const secrets = useSecrets(house.name);
   const [text, setText] = useState<EditorText>(() => {
-    if (routine) return textOf({ ...routine, bots: [] }, { mode: routine.bots.length ? "these" : "none", names: routine.bots.filter((bot) => bot.current).map((bot) => bot.name) });
+    // Listed as it is: a bot turned off for now stays checked; one replaced since is left for the owner to check again.
+    if (routine) return textOf({ ...routine, bots: [] }, { mode: routine.bots.length ? "these" : "none", names: routine.bots.filter((bot) => bot.current || bot.state === "disabled").map((bot) => bot.name) });
     const named = start?.form.bots;
     return textOf(start?.form ?? {}, named ? { mode: named.length ? "these" : "none", names: [...named] } : { mode: "all", names: [] });
   });
   const set = (change: Partial<EditorText>) => setText({ ...text, ...change });
   const slotNames = slotsIn(text.task);
-  const stale = routine?.bots.filter((bot) => !bot.current) ?? [];
-  const today = todayIn(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC", Date.now());
+  const stale = routine?.bots.filter((bot) => !bot.current && bot.state !== "disabled") ?? [];
+  const turnedOff = routine?.bots.filter((bot) => bot.state === "disabled").map((bot) => bot.name) ?? [];
+  const today = useHouseholdToday();
   // The live check and preview: the same parser and rendering Household uses, on what is typed now.
   const preview = useMemo(() => {
     try {
@@ -322,7 +352,7 @@ export function RoutineEditor({ house, routine, start, onClose, save }: { house:
             { value: "these", label: "Only these bots" },
             { value: "none", label: "No bot", description: "Only you start it." },
           ]} />
-          {text.botsMode === "these" && <CheckList label="Bots" options={enabled.map((pet) => ({ value: pet.name, label: `${pet.title}${stale.some((bot) => bot.name === pet.name) ? " (the one listed was replaced since: check to list this one)" : ""}` }))} checked={text.bots} onToggle={(name) => set({ bots: text.bots.includes(name) ? text.bots.filter((each) => each !== name) : [...text.bots, name] })} />}
+          {text.botsMode === "these" && <CheckList label="Bots" options={[...enabled.map((pet) => ({ value: pet.name, label: `${titleOf(house.pets, pet.name)}${stale.some((bot) => bot.name === pet.name) ? " (the one listed was replaced since: check to list this one)" : ""}` })), ...turnedOff.map((name) => ({ value: name, label: `${titleOf(house.pets, name)} (turned off for now: stays listed)` }))]} checked={text.bots} onToggle={(name) => set({ bots: text.bots.includes(name) ? text.bots.filter((each) => each !== name) : [...text.bots, name] })} />}
           <FormGroup title="Preview">
             {"problem" in preview ? <p className="hint danger">{preview.problem}</p> : (
               <div className="routine-preview">
@@ -354,6 +384,19 @@ function SlotInput({ name, slot, value, onChange, today }: { name: string; slot:
   return <TextField label={name} hint={hint} value={typeof value === "string" ? value : ""} inputMode={slot.type === "number" ? "decimal" : undefined} onChange={onChange} />;
 }
 
+/**
+ * What an owner's start changes of the routine as opened (the same revision it is bound to): only the fields actually
+ * changed; an empty size field is the routine's own, never a change.
+ */
+export function overridesOf(routine: Pick<RoutineView, "secrets" | "size">, override: { secrets: string[]; cpus: string; memory: string }): { secrets?: string[]; cpus?: number; memoryMiB?: number } {
+  const secrets = JSON.stringify([...override.secrets].sort()) !== JSON.stringify([...routine.secrets].sort());
+  const cpus = override.cpus.trim() !== "" && override.cpus.trim() !== String(routine.size?.cpus ?? "");
+  const memory = override.memory.trim() !== "" && override.memory.trim() !== String(routine.size?.memoryMiB ?? "");
+  return { ...(secrets ? { secrets: [...override.secrets] } : {}), ...(cpus ? { cpus: numberOf(override.cpus) } : {}), ...(memory ? { memoryMiB: numberOf(override.memory) } : {}) };
+}
+/** Whether a preview is of the very routine and revision a Start dialog opened (its defaults are that revision's). */
+export const sameRoutine = (routine: Pick<RoutineView, "id" | "revision">, preview: Pick<RoutineRendered, "routine">) => preview.routine.id === routine.id && preview.routine.revision === routine.revision;
+
 /** The preview Start may use: only one made for exactly the inputs on screen now (`key`), never an earlier one still shown. */
 export function currentPreview<T extends { key: string }>(shown: T | undefined, key: string): T | undefined { return shown?.key === key ? shown : undefined; }
 
@@ -381,12 +424,14 @@ export function StartRoutineDialog({ house, routine, notify, onClose }: { house:
   const [pet, setPet] = useState(bots.find((each) => routine.bots.some((bot) => bot.name === each.name && bot.current))?.name ?? bots[0]?.name ?? "");
   const [override, setOverride] = useState<{ secrets: string[]; cpus: string; memory: string }>({ secrets: [...routine.secrets], cpus: routine.size?.cpus ? String(routine.size.cpus) : "", memory: routine.size?.memoryMiB ? String(routine.size.memoryMiB) : "" });
   const [shown, setShown] = useState<{ key: string; preview?: RoutineRendered; problem?: string }>();
-  const today = todayIn(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC", Date.now());
-  const dataValues = useMemo(() => Object.fromEntries(data.split("\n").map((each) => each.replace(/\r$/, "")).filter((each) => each.trim() && each.indexOf("=") > 0).map((each) => [each.slice(0, each.indexOf("=")).trim(), each.slice(each.indexOf("=") + 1)])), [data]);
+  const today = useHouseholdToday();
+  const parsedData = useMemo(() => dataOf(data), [data]);
+  const dataValues = "values" in parsedData ? parsedData.values : {};
   const params = paramsOf(routine, values);
   // The exact inputs a preview is for: Start takes only a preview made for what is on screen now.
   const key = JSON.stringify([params, dataValues, pet]);
-  const complete = Object.keys(routine.params).every((name) => params[name] !== undefined);
+  // No preview, and no start, while the data is malformed (a line with no name, a name given twice).
+  const complete = Object.keys(routine.params).every((name) => params[name] !== undefined) && "values" in parsedData;
   useEffect(() => {
     let active = true;
     if (!complete) { setShown(undefined); return () => { active = false; }; }
@@ -398,16 +443,21 @@ export function StartRoutineDialog({ house, routine, notify, onClose }: { house:
   }, [house.name, routine.name, key, complete]);
   const current = currentPreview(shown, key);
   const destination = current?.preview?.destination;
-  const manual = JSON.stringify([...override.secrets].sort()) !== JSON.stringify([...routine.secrets].sort()) || override.cpus !== (routine.size?.cpus ? String(routine.size.cpus) : "") || override.memory !== (routine.size?.memoryMiB ? String(routine.size.memoryMiB) : "");
+  const overrides = overridesOf(routine, override);
+  const manual = Object.keys(overrides).length > 0;
+  const unavailableChosen = override.secrets.filter((name) => !secrets.some((secret) => secret.name === name));
   return (
     <Dialog onClose={onClose} spec={{
       title: `Start ${routine.emoji ? `${routine.emoji} ` : ""}${routine.title}`, wide: true, confirmLabel: "Start",
       onConfirm: async () => {
+        if ("problem" in parsedData) throw new Error(parsedData.problem);
         if (!complete) throw new Error("Fill in every blank first.");
         if (!current?.preview) throw new Error(current?.problem ?? "Wait for the preview: Start runs exactly what it shows.");
+        // The defaults here (its secrets, its size) are the revision this dialog opened: a newer one is looked at anew.
+        if (!sameRoutine(routine, current.preview)) throw new Error("This routine changed since you opened Start: close this and open Start again.");
         if (!destination || "problem" in destination) throw new Error(destination && "problem" in destination ? destination.problem : "Where it would work can't be told now.");
         const started = await routineApi.start(house.name, routine.name, { id: routine.id, revision: current.preview.routine.revision, destination: destination.publicOrigin, pet: destination.bot, params, ...(Object.keys(dataValues).length ? { values: dataValues } : {}),
-          ...(manual ? { secrets: override.secrets, ...(override.cpus.trim() ? { cpus: numberOf(override.cpus) } : {}), ...(override.memory.trim() ? { memoryMiB: numberOf(override.memory) } : {}) } : {}) });
+          ...overrides });
         const where = started.secrets?.length ? ` Secrets: ${started.secrets.map(secretHostsWords).join("; ")}.` : "";
         notify(`Scout started${started.manual ? " (your own manual run)" : ""}: it gets ready, then works in ${destination.place}.${where}`, started.secrets?.some((secret) => secret.unusable.length > 0));
         onClose();
@@ -419,12 +469,13 @@ export function StartRoutineDialog({ house, routine, notify, onClose }: { house:
           <TextAreaField label="Data for this run" hint="name=value, one per line: put inside its VM, in memory, for this run only; masked wherever the task shows it." value={data} onChange={setData} rows={2} secret mono />
           <Fold summary={manual ? "Secrets and size (changed: this is your own manual run)" : "Secrets and size"}>
             <p className="hint">Changing these makes this start your own manual run of the task, not the routine's.</p>
-            <CheckList label="Secrets" options={secrets.map((secret) => ({ value: secret.name, label: `${secret.name} → ${secret.hosts.join(", ")}` }))} checked={override.secrets} onToggle={(name) => setOverride({ ...override, secrets: override.secrets.includes(name) ? override.secrets.filter((each) => each !== name) : [...override.secrets, name] })} />
+            <CheckList label="Secrets" options={[...secrets.map((secret) => ({ value: secret.name, label: `${secret.name} → ${secret.hosts.join(", ")}` })), ...unavailableChosen.map((name) => ({ value: name, label: `${name} (scouts may not use it now: uncheck it to start without it)` }))]} checked={override.secrets} onToggle={(name) => setOverride({ ...override, secrets: override.secrets.includes(name) ? override.secrets.filter((each) => each !== name) : [...override.secrets, name] })} />
             <div className="routine-slot-grid">
-              <TextField label="CPU" value={override.cpus} onChange={(cpus) => setOverride({ ...override, cpus })} inputMode="numeric" />
-              <TextField label="Memory (MiB)" value={override.memory} onChange={(memory) => setOverride({ ...override, memory })} inputMode="numeric" />
+              <TextField label="CPU" value={override.cpus} onChange={(cpus) => setOverride({ ...override, cpus })} inputMode="numeric" hint="Empty: the routine's" />
+              <TextField label="Memory (MiB)" value={override.memory} onChange={(memory) => setOverride({ ...override, memory })} inputMode="numeric" hint="Empty: the routine's" />
             </div>
           </Fold>
+          {"problem" in parsedData && <p className="error" role="alert">{parsedData.problem}</p>}
           <FormGroup title={current?.preview ? `What starts (revision ${current.preview.routine.revision})` : "What starts"}>
             {!complete ? <p className="hint">Fill in every blank to see it.</p> : !current ? <p className="hint">Rendering…</p> : current.problem ? <p className="error" role="alert">{current.problem}</p> : current.preview && (
               <>

@@ -3,7 +3,7 @@ import { gib, type HostCapacity } from "../../src/core/resources";
 import { houseFeatures } from "../../src/core/house-features";
 import { secretHostsWords } from "../../src/core/scouts";
 import { api, type HarnessView, type WorkspaceView, type KeyView, type SecretView } from "../api";
-import { RoutinesSection } from "./routines";
+import { dataOf, RoutinesSection } from "./routines";
 import { routineApi, type RoutineForm, scoutApi, type OldScoutsView, type OldScoutsWorkspace, type ScoutHarness, type ScoutLimits, type ScoutPlace, type ScoutRunView, type ScoutStart } from "../scout-api";
 import { botPath, workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
@@ -365,13 +365,9 @@ function StartScoutDialog({ house, limits, onClose, start }: { house: WorkspaceV
         if (!task.trim()) throw new Error("Write its task.");
         const network = mode === "limited" ? hosts.split(/[\s,]+/).map((each) => each.trim()).filter(Boolean) : mode;
         if (Array.isArray(network) && network.length === 0) throw new Error("Name at least one host, or choose the open internet.");
-        const data: Record<string, string> = {};
-        // A value is taken as typed after its "=" (spaces included); only a blank line is skipped.
-        for (const line of values.split("\n").map((each) => each.replace(/\r$/, "")).filter((each) => each.trim())) {
-          const at = line.indexOf("=");
-          if (at < 1 || !line.slice(0, at).trim()) throw new Error("Data: one name=value per line.");
-          data[line.slice(0, at).trim()] = line.slice(at + 1);
-        }
+        const parsed = dataOf(values);
+        if ("problem" in parsed) throw new Error(parsed.problem);
+        const data = parsed.values;
         const resources = resourceValue(text);
         if (!resourcesValid(resources)) throw new Error("CPU and memory must be whole numbers.");
         const [placement, place] = where ? [where.slice(0, where.indexOf("|")) as "same" | "thread", where.slice(where.indexOf("|") + 1)] : [];
