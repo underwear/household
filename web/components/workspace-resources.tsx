@@ -145,7 +145,8 @@ export function ResourcesPage({ house, host, refresh, notify, poll }: {
     const timer = setInterval(ask, 5000);
     return () => { active = false; clearInterval(timer); };
   }, [house.name]);
-  const bots = new Set(house.pets.map((pet) => pet.name));
+  // Bots by their titles, as every other page names them.
+  const bots = new Map(house.pets.map((pet) => [pet.name, pet.title || pet.name]));
   return (
     <Page title="Resources" actions={<button type="button" className="btn" disabled={!budget} onClick={() => setChanging(true)}>Change capacity…</button>}>
       <Section>
@@ -171,7 +172,7 @@ export function ResourcesPage({ house, host, refresh, notify, poll }: {
                 <ListRow key={`${allocation.kind}/${allocation.name}`}>
                   <Cell lines>
                     {allocation.kind !== "scout" && bots.has(allocation.name)
-                      ? <Link href={botPath(house.name, allocation.name, allocation.kind === "pet" ? "resources" : "overview")} className="row-link strong ellipsis">{allocation.name}</Link>
+                      ? <Link href={botPath(house.name, allocation.name, allocation.kind === "pet" ? "resources" : "overview")} className="row-link strong ellipsis">{bots.get(allocation.name)}</Link>
                       : <span className="strong ellipsis">{allocation.name}</span>}
                     <span className="muted">{KIND[allocation.kind]}</span>
                   </Cell>

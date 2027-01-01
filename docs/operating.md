@@ -8,13 +8,13 @@ Keep Household current, keep it running, and find what went wrong.
 house update            # the newest release; `house update v0.10.2` for a given one
 ```
 
-The new release takes over when Household restarts: `house update` restarts it through its [login service](#run-it-in-the-background) when it runs as one; otherwise restart it yourself. On its first start it copies your config and database aside, then converts them if needed.
+The new release takes over when Household restarts: `house update` restarts it through its [login service](#run-it-in-the-background) when it runs as one; otherwise restart it yourself: stop it (Ctrl-C, or [`house stop`](#stop-household) for one setup started in the background), then `house start`. On its first start it copies your config and database aside, then converts them if needed.
 
 A restart of Household does not restart the bots: a bot's VM runs on through it, and a bot in the middle of an answer usually still finishes it and replies. Household tells you that no reply will come only when it sees the answer was really lost: the bot stopped without replying, or it had to be restarted itself (a changed setting, a new VM). If a bot still hasn't replied 15 minutes after the restart and Household can't tell whether it is still working, it says the reply may not come. Changes waiting for your approval keep waiting through a restart, whatever the connector, with a fresh card (see [Approvals](../approvals/)).
 
 **To go back**, the order matters: restore with the release you have now, then go back to the older one.
 
-1. Stop Household, and keep it from being started again meanwhile: if it runs as a login service, `house service remove` (an automatic restart would start it in the middle).
+1. Stop Household, and keep it from being started again meanwhile: Ctrl-C where it runs in a terminal, [`house stop`](#stop-household) for one setup started in the background, or, if it runs as a login service, `house service remove` (an automatic restart would start it in the middle).
 2. With the current release, restore the copy:
 
    ```sh
@@ -46,7 +46,7 @@ What this protects against: an image replaced in the registry after the release,
 
 A release also publishes a standard scout image for each harness: the harness's image with a browser, Node.js, Python, ffmpeg, yt-dlp, git and the usual command-line tools already in it, every one of them pinned, and the image itself pinned by digest like the harness images. Every scout boots it, so a scout installs nothing when it starts. It is a separate download of several hundred megabytes on top of its harness's image, once per release, kept on your disk like the harness images (`house images` lists both). Household downloads it ahead of time for each workspace whose scouts are on, when it starts and after each reload, once per image while it runs (if it is removed later, the next scout downloads it again), and `house update` and `house images pull` download it with the harness images; a scout that finds it missing downloads it before its VM is made. That download never holds up anything else: your bots, other workspaces and restarts go on meanwhile. `house doctor` and `house images` say whether each one is downloaded and verified.
 
-Running Household from a source checkout is different. A checkout of a release tag, with the images' sources unchanged, pulls them by the digests published with that release, as an installed release does (and builds them from the checkout if it can't). Any other checkout builds them itself, and `house doctor` says so; it builds the scout image on the harness image it resolved, the first time a scout needs it. A scout's card names its image by the release's digest, or says it is built from your checkout, and a scout approved on a digest never starts on an image built here instead.
+Running Household from a source checkout is different. A checkout of a release tag, with the images' sources unchanged, pulls them by the digests published with that release, as an installed release does (and builds them from the checkout if it can't). Any other checkout builds them itself, and `house doctor` says so; it builds the scout image on the harness image it resolved, the first time a scout needs it (or ahead of a run while some workspace has scouts on). Until then `house images` and `house doctor` say, for each harness whose scout image is built here, that it is built with Docker on first use, and `house images pull` doesn't build it. A scout image pinned by a release needs no Docker. A scout's card names its image by the release's digest, or says it is built from your checkout, and a scout approved on a digest never starts on an image built here instead.
 
 ## Change settings from the command line
 
@@ -76,7 +76,7 @@ On a Mac the service is a launchd agent of your user: it runs while you are logg
 - **It starts Household again whenever it exits**, a clean exit too: a service that restarts it only after a failure can leave it down.
 - **It gives Household time to stop.** A stop takes at most 120 seconds from its signal, up to 100 of them waiting for a sign-in renewal under way to save its new tokens (the only live ones until then). The service asks its manager for 150 seconds before a kill, and on Linux it sends the stop to Household alone, not to the renewal it waits for. launchd may hold a service to a shorter limit (60 seconds has been reported) when it is unloaded or force-restarted, so Household never has launchd kill it: it asks Household to stop, waits until it is gone, and only then unloads the service. A service that kills Household sooner can lose that sign-in, and you sign in again.
 - **It survives updates.** It runs the `house` that install.sh links to the current release, so an update changes nothing in it, and on a Mac it starts Household through `/bin/sh`: macOS ties a background service to the exact program it starts, and `/bin/sh` stays the same across updates, so it comes up on the first try after one. `house update` restarts Household through the service once the new release is in place (`house service restart` does the same by hand), and says so when the service's settings are older than the new release's: `house service install` then updates them. If the new release fails to start, the service stays installed and keeps trying, and its log says why; go back as below.
-- **One Household at a time.** `house service install` while Household runs in a terminal or in the background asks first, then asks that Household to stop, waits until it has, and installs the service, which starts it again; its bots keep running. Only the Household you confirmed stops: one started since, or run with other folders, refuses. If the install fails, the Household that ran is started again in the background, and the command says so once it answers, or tells you to start it. A Household that doesn't answer is never stopped for you: stop it first. While the service runs Household, stop and restart it through the service, not with Ctrl-C or `house start`.
+- **One Household at a time.** `house service install` while Household runs in a terminal or in the background asks first, then asks that Household to stop, waits until it has, and installs the service, which starts it again; its bots keep running. Only the Household you confirmed stops: one started since, or run with other folders, refuses. If the install fails, the Household that ran is started again in the background, and the command says so once it answers, or tells you to start it. A Household that doesn't answer is never stopped for you: stop it first. While the service runs Household, stop and restart it through the service, not with Ctrl-C or `house start` (`house stop` refuses it).
 - **It touches only its own file.** Installing it again changes nothing when it is already there and current; one from an older release is rewritten, keeping the config and state folders it gives Household. A file Household didn't write at its place (a service you set up by hand, or another program's) is never replaced or removed, and a job loaded under its name without its file is never taken over or stopped: `house service install` and `house service remove` refuse, and say what to do.
 - **A restart acts only on evidence.** `house service restart`, and so `house update`, restarts Household only when its file is there, the service is loaded, the Household running is the one the service runs, and the service runs this installation's `house`: never while Household runs outside it, nor a service you stopped by hand or one whose last start failed. Each says so, and what to do instead.
 
@@ -148,6 +148,28 @@ WantedBy=default.target
 A service set up from an earlier version of these examples may lack `ExitTimeOut`, `TimeoutStopSec` or `KillMode`, or start `house` itself instead of through `/bin/sh` (macOS then refuses its first start after each update, and launchd tries again ten seconds later): add what it lacks, or stop it, delete it and run `house service install` (which never replaces a file it didn't write).
 
 </details>
+
+## Stop Household
+
+```sh
+house stop
+```
+
+`house stop` stops a Household that Household itself started in the background: the one `house onboard` or `house key signin` starts when none runs (and the one `house service install` starts again if the install fails), which has no terminal to press Ctrl-C in. It stops it the same way Ctrl-C does: it takes no new work, lets work under way save (a sign-in being renewed can take up to two minutes to keep its new tokens), and exits. The command waits until Household has really exited and let go of its state folder, and says so. If that takes longer than two and a half minutes, it says what is still running and exits with an error: Household gives itself two minutes, so something holds it up, and its log says what it was doing. With nothing running, it says so, and that is no error.
+
+A stop doesn't stop your bots' VMs: as through a restart, they run on, and Household picks them up again when it starts. While it is stopped they get no messages and reach no network.
+
+A Household started any other way is stopped the way it was started, and `house stop` refuses it, stopping nothing, with how:
+
+- **In a terminal** (`house start`): Ctrl-C there.
+- **By its [login service](#run-it-in-the-background)**: `house service remove` stops it the same graceful way and keeps it from starting again, until `house service install`; `house service restart` restarts it.
+- **By another service, a script, anything else**: the way that was set up.
+
+`house stop` also refuses while a service it can identify is set up for the same Household, even for a Household started in the background, since such a service may start it again once it stops: its login service for this Household, on or off (turn it off with `house service remove`, then run `house stop` again), a job its service manager says runs it, any service file of `house start` for the same state folder (yours or the system's), or one that runs `house` some way it doesn't read. A service of another Household, with other folders, doesn't count. A file at the login service's own place that can't be read refuses too, saying so; unreadable files elsewhere (some programs install a system service only the administrator may read) don't. It doesn't guess which process supervises which: it relies on how Household was started, which Household records itself when it starts it, and on the same look for services as `house service status`.
+
+A Household from a release before `house stop` (right after an update, say) doesn't say how it was started, so it isn't stopped either: Ctrl-C where it runs in a terminal, or, for one setup started in the background, SIGTERM to its process, which is the same stop. `house stop` never suggests a command to end a process by its number: by then that number may be another process's.
+
+Stopping is a command in a terminal on this computer, not something the admin offers: once Household stops there is no admin left to start it again, and bots never get a way to stop it.
 
 ## Check that it runs and read the logs
 

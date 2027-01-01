@@ -1,4 +1,5 @@
 import { entryLinkAllowed } from "../../src/core/chat-view";
+import { momentWords } from "../../src/core/when";
 import type { ChatEntryView } from "../api";
 import type { MarkdownRenderer } from "../markdown-renderer";
 import { useMemo, useState } from "react";
@@ -14,7 +15,7 @@ const TRUST_WORDS = { owner: "owner", guest: "guest", automation: "automation" }
 function Time({ at }: { at: string }) {
   const date = new Date(at);
   if (Number.isNaN(date.getTime())) return null;
-  return <time className="chat-time" dateTime={at} title={date.toLocaleString()}>{shortWhen(date.getTime())}</time>;
+  return <time className="chat-time" dateTime={at} title={momentWords(date.getTime())}>{shortWhen(date.getTime())}</time>;
 }
 
 /** A link button of Household's: one the admin opens (its own page), an https address in a new tab, or only its label. */

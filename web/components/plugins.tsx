@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { dayWords } from "../../src/core/when";
 import { Bot, CalendarClock, ChevronDown, Inbox, KeyRound, MessageCircle, Plug, Puzzle, Search, Wrench, type LucideIcon } from "lucide-react";
 import { api, ApiError, type ConnectorPendingView, type WorkspaceAccountsView, type PluginSettingsView, type PluginToggleView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
@@ -56,6 +57,15 @@ export function settingsFromDraft(fields: readonly SettingField[], draft: Settin
   return { settings };
 }
 
+/**
+ * What the form says of the settings household.yaml has when they are not ones the plugin takes: a setting it doesn't
+ * have (dropped when saved), or one missing or wrong (fixed below).
+ */
+export function settingsProblemWords(problem: string): string {
+  if (problem.startsWith("it has no setting")) return `household.yaml has a setting it does not take: ${problem}. Fix it below; a setting this version of the plugin doesn't have is dropped when you save.`;
+  return `Its settings need a fix before it can run: ${problem}. Fix it below and save.`;
+}
+
 /** What saving came to, in the owner's words: the names dropped (ones this version of the plugin doesn't have) said. */
 export function savedWords(label: string, answer: Pick<PluginSettingsView, "dropped" | "applying">): string {
   const dropped = answer.dropped?.length ? `; dropped ${answer.dropped.join(", ")}: this version of the plugin doesn't have ${answer.dropped.length === 1 ? "it" : "them"}` : "";
@@ -66,7 +76,9 @@ export function savedWords(label: string, answer: Pick<PluginSettingsView, "drop
 function settingHint(field: SettingField): string {
   const kind = `${field.hint.charAt(0).toUpperCase()}${field.hint.slice(1)}`;
   const fallback = field.default === undefined || field.default === "" ? "" : `; ${String(field.default)} if left empty`;
-  return [field.description, `${kind}${field.type === "boolean" || field.options ? "" : fallback}.`].filter(Boolean).join(" ");
+  // Its description a sentence of its own, ended, so the kind of value never runs on from it.
+  const description = field.description && !/[.!?…:]$/.test(field.description.trim()) ? `${field.description.trim()}.` : field.description;
+  return [description, `${kind}${field.type === "boolean" || field.options ? "" : fallback}.`].filter(Boolean).join(" ");
 }
 
 /** The fields of a plugin's settings, drawn from what each declares; the one a refusal is about says so under it. */
@@ -122,7 +134,7 @@ export function PluginSettingsForm({ view, onSaved, notify }: { view: Pick<Plugi
   };
   return (
     <form className="stack gap-2" onSubmit={(event) => { event.preventDefault(); void save(); }}>
-      {view.problem && <p className="error">household.yaml has a setting it does not take: {view.problem}. Fix it below; a setting this version of the plugin doesn't have is dropped when you save.</p>}
+      {view.problem && <p className="error">{settingsProblemWords(view.problem)}</p>}
       <SettingsFields fields={view.fields} draft={draft} error={error} onChange={set} />
       {error && error.field === undefined && <p className="error" role="alert">{error.error}</p>}
       <div><button type="submit" className="btn small" disabled={saving}>{saving ? "Saving…" : "Save settings"}</button></div>
@@ -139,7 +151,7 @@ export function ConnectorForgets({ rows, on }: { rows: readonly ConnectorPending
   return (
     <div className="stack gap-1">
       <p>It still has to forget {rows.length === 1 ? "a connection" : `${rows.length} connections`} of removed workspaces, {on ? "tried again at each reload" : "forgotten when it is next on"}:</p>
-      <ul className="muted">{rows.map((row) => <li key={`${row.kind}/${row.house}/${row.connection}`}>{row.house}: {row.kind} connection {row.connection} (workspace removed {new Date(row.since).toLocaleDateString()})</li>)}</ul>
+      <ul className="muted">{rows.map((row) => <li key={`${row.kind}/${row.house}/${row.connection}`}>{row.house}: {row.kind} connection {row.connection} (workspace removed {dayWords(row.since)})</li>)}</ul>
     </div>
   );
 }
@@ -156,7 +168,7 @@ function PluginConnectorForgets({ plugin }: { plugin: PluginView }) {
 }
 
 /** A plugin's settings on its page: loaded when the page is shown. */
-function PluginSettings({ plugin, notify }: { plugin: PluginView; notify: (text: string, warning?: boolean) => void }) {
+function PluginSettings({ plugin, notify, reload }: { plugin: PluginView; notify: (text: string, warning?: boolean) => void; /** Reads the plugins again: a save may have brought a failed one up. */ reload?: () => Promise<void> }) {
   const [view, setView] = useState<PluginSettingsView>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -167,9 +179,21 @@ function PluginSettings({ plugin, notify }: { plugin: PluginView; notify: (text:
   return (
     <Section title="Settings" width="narrow">
       {error && <p className="error">{error}</p>}
-      {view && <PluginSettingsForm key={JSON.stringify(view.written)} view={view} onSaved={setView} notify={notify} />}
+      {view && <PluginSettingsForm key={JSON.stringify(view.written)} view={view} onSaved={(saved) => { setView(saved); if (reload) afterSave(reload); }} notify={notify} />}
     </Section>
   );
+}
+
+/** How long after a settings save the plugins are read once more: the reload it asked for may take a moment. */
+export const AFTER_SAVE_MS = 2000;
+
+/**
+ * After a settings save: the plugins read again now and once more a moment later (its reload may still be under way),
+ * so a plugin the save brought up no longer shows Failed and Try again.
+ */
+export function afterSave(reload: () => Promise<void>, later: (run: () => void, ms: number) => unknown = (run, ms) => setTimeout(run, ms)): void {
+  void reload().catch(() => {});
+  later(() => void reload().catch(() => {}), AFTER_SAVE_MS);
 }
 
 /** How often the Plugins pages read the plugins again while one is turning off or finishing, and otherwise. */
@@ -367,7 +391,7 @@ export function technicalRows(plugin: PluginView): { label: string; value: strin
 /** One deleted bot's data a plugin still keeps, in the owner's words. */
 function pendingWords(row: NonNullable<PluginView["pending"]>[number]): string {
   const what = row.withoutArchive ? "to be deleted without its archive, as you chose" : row.archive ? "to be archived, then cleared" : "to be cleared (its files were deleted)";
-  return `${row.house}/${row.pet} (since ${new Date(row.since).toLocaleDateString()}): ${what}`;
+  return `${row.house}/${row.pet} (since ${dayWords(row.since)}): ${what}`;
 }
 
 /** A plugin as a confirmation, a switch or a button names it: its label and its id, which no other plugin has. */
@@ -432,7 +456,7 @@ export function toggleDialog(plugin: PluginView, on: boolean, act: { toggle: (id
     title: on ? `Turn ${name} on?` : `Turn ${name} off?`,
     body: on
       ? `${plugin.state === "failed" ? "Household tries it again. " : ""}A plugin runs as Household itself. ${can.length ? `${name} can:` : `${name} asks for nothing beyond running inside Household.`}`
-      : `${name}'s code stops at once, but what it had under way finishes first (a sign-in renewal: up to 3 minutes). What it keeps (its data, its settings) stays, for when it is on again.`,
+      : `${name}'s code stops at once, but what it had under way finishes first${offWords(plugin)}. What it keeps (its data, its settings) stays, for when it is on again.`,
     ...(on && can.length ? {
       children: (
         <ul className="plugin-can dialog-list">
@@ -450,6 +474,14 @@ export function toggleDialog(plugin: PluginView, on: boolean, act: { toggle: (id
       void act.reload().catch(() => {});
     },
   };
+}
+
+/** What turning a plugin off means beyond its code stopping, by what it is: a messenger's channels, a sign-in's renewals. */
+function offWords(plugin: PluginView): string {
+  const kind = pluginKind(plugin);
+  if (kind === "messenger") return ". Meanwhile its channels get nothing through: the bots in them neither hear nor answer there";
+  if (kind === "sign-in") return " (a sign-in renewal: up to 3 minutes). Meanwhile its sign-ins are not renewed";
+  return "";
 }
 
 /** How many of a plugin's capabilities the switch's confirmation lists; the rest are on its page. */
@@ -518,7 +550,7 @@ function usePlugins(notify: (text: string, warning?: boolean) => void) {
       },
     });
   };
-  return { plugins, unknownLocal, python, error, toggle, finish, dialog };
+  return { plugins, unknownLocal, python, error, toggle, finish, dialog, reload };
 }
 
 /** The python3 Household runs plugins' programs with, as `house status` says it (`pythonLine`), when the daemon says. */
@@ -569,7 +601,7 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<PluginKind | "">("");
   return (
-    <Section title="Plugins" width="wide" hint="What Household can do beyond its core: harnesses, sign-ins, messengers, connectors and bot tools. Turn one on or off, or open it for its settings and what it can do. A plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself.">
+    <Section title="Plugins" hint="What Household can do beyond its core: harnesses, sign-ins, messengers, connectors and bot tools. Turn one on or off, or open it for its settings and what it can do. A plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself.">
       {error && <p className="error" role="alert">{error}</p>}
       {plugins?.length === 0 && <p className="muted">No plugins yet.</p>}
       {plugins && plugins.length > 0 && <PluginGrid plugins={plugins} onToggle={toggle} query={query} kind={kind} onQuery={setQuery} onKind={setKind} />}
@@ -586,7 +618,7 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
  * A plugin's page, what it shows: its state and problems, its settings, what it can do in plain lines, the deleted
  * bots' data it still keeps (with the way out when its archive keeps failing), and its technical details, folded.
  */
-export function PluginDetail({ plugin, onToggle, onFinish, notify }: { plugin: PluginView; onToggle: (on: boolean) => void; onFinish?: () => void; notify?: (text: string, warning?: boolean) => void }) {
+export function PluginDetail({ plugin, onToggle, onFinish, notify, reload }: { plugin: PluginView; onToggle: (on: boolean) => void; onFinish?: () => void; notify?: (text: string, warning?: boolean) => void; /** Reads the plugins again (after a settings save). */ reload?: () => Promise<void> }) {
   const status = pluginStatus(plugin);
   const pending = plugin.pending ?? [];
   const undecided = pending.some((row) => !row.withoutArchive);
@@ -618,7 +650,7 @@ export function PluginDetail({ plugin, onToggle, onFinish, notify }: { plugin: P
         {plugin.warning && <p className="caution">{plugin.warning}</p>}
         {plugin.unstable && <p className="hint">A messenger made for this minor version of Household only: its channels may offer bots tools, a part of the contract not frozen yet.</p>}
       </Section>
-      {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} />}
+      {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} reload={reload} />}
       <Section title="What it can do" width="narrow">
         {capabilities.length ? <ul className="plugin-can">{capabilities.map((line) => <li key={line}>{line}</li>)}</ul> : <p className="muted">Nothing beyond running inside Household.</p>}
         {plugin.provides.some((name) => name.startsWith("connector ")) && <PluginConnectorForgets plugin={plugin} />}
@@ -659,14 +691,14 @@ export function MissingPlugin({ unknownLocal }: { unknownLocal?: string | undefi
 
 /** Settings → Plugins → one plugin (`/settings/plugins/:id`): its page, kept current as the list is. */
 export function PluginPage({ id, notify }: { id: string; notify: (text: string, warning?: boolean) => void }) {
-  const { plugins, unknownLocal, error, toggle, finish, dialog } = usePlugins(notify);
+  const { plugins, unknownLocal, error, toggle, finish, dialog, reload } = usePlugins(notify);
   const plugin = plugins?.find((each) => each.id === id);
   const back = { href: "/settings", label: "Settings" };
   return (
     <Page title={plugin?.label ?? (plugins && !unknownLocal ? `No plugin ${id}` : id)} back={back}>
       {error && <p className="error" role="alert">{error}</p>}
       {plugins && !plugin && <MissingPlugin unknownLocal={unknownLocal} />}
-      {plugin && <PluginDetail plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} notify={notify} />}
+      {plugin && <PluginDetail plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} notify={notify} reload={reload} />}
       {dialog.element}
     </Page>
   );

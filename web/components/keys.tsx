@@ -1,6 +1,7 @@
 import { useState } from "react";
+import { momentWords } from "../../src/core/when";
 import { api, type KeyFields, type KeyView, type MeView } from "../api";
-import { describeAllowance, resetTime, spentWindow, type Allowance } from "../../src/core/allowance";
+import { describeAllowance, spentWindow, type Allowance } from "../../src/core/allowance";
 import { credentialWords } from "../../src/core/credentials";
 import { KEY_MOVED } from "../../src/core/secrets";
 import { Dialog, useDialog } from "./dialog";
@@ -171,9 +172,9 @@ function AllowanceLine({ allowance, allowOverage }: { allowance: Allowance | nul
   const spent = spentWindow(allowance, Date.now());
   const next = allowance.windows.filter((window) => window.resetsAt > Date.now()).sort((a, b) => b.utilization - a.utilization)[0];
   return (
-    <span className={spent && !allowOverage ? "error" : "hint"} title={`Read ${new Date(allowance.at).toLocaleString()}`}>
+    <span className={spent && !allowOverage ? "error" : "hint"} title={`Read ${momentWords(allowance.at)}`}>
       {describeAllowance(allowance)}
-      {next && ` · ${spent ? `${spent.name} resets` : "resets"} ${resetTime((spent ?? next).resetsAt)}`}
+      {next && ` · ${spent ? `${spent.name} resets` : "resets"} ${momentWords((spent ?? next).resetsAt)}`}
       {spent ? (allowOverage ? " · used up, going on in overage (billed apart)" : " · used up: requests refused until then") : allowOverage ? " · overage allowed" : ""}
     </span>
   );

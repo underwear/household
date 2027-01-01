@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { capabilityLines, ConnectorForgets, FAILED_BACKOFF_MS, filterPlugins, followPlugins, inTransit, MissingPlugin, PLUGINS_EVERY_MS, PluginCard, READ_TIMEOUT_MS, PluginDetail, PluginGrid, pluginKind, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft, toggleDialog, TURNING_OFF_REFRESH_MS } from "./components/plugins";
+import { afterSave, AFTER_SAVE_MS, settingsProblemWords, capabilityLines, ConnectorForgets, FAILED_BACKOFF_MS, filterPlugins, followPlugins, inTransit, MissingPlugin, PLUGINS_EVERY_MS, PluginCard, READ_TIMEOUT_MS, PluginDetail, PluginGrid, pluginKind, PluginSettingsForm, PluginsSection, SettingsFields, savedWords, settingsDraft, settingsFromDraft, toggleDialog, TURNING_OFF_REFRESH_MS } from "./components/plugins";
 import type { PollClock } from "./components/chat-poll";
 import type { PluginToggleView, PluginView } from "./api";
 import { RESTART_WORDS } from "../src/core/plugin";
@@ -167,6 +167,9 @@ test("the section says what plugins are, that a plugin runs as Household, and ho
   expect(html).toContain("A plugin runs as Household and could read every secret it holds: add only code you trust as much as Household itself.");
   expect(html).toContain("Turn one on or off, or open it for its settings and what it can do.");
   expect(html).toContain("<code>house plugin add &lt;folder&gt;</code>");
+  // QA m13: as wide as the sections above it on Settings, never the whole window.
+  expect(html).toContain('<section class="section">');
+  expect(html).not.toContain("section wide");
 });
 
 test("toggling asks first, naming the plugin by its id too; confirmed, it turns the plugin, says what was done and reads the plugins again, never waiting for that read", async () => {
@@ -195,7 +198,12 @@ test("toggling asks first, naming the plugin by its id too; confirmed, it turns 
   const turning = plugin({ state: "disabling", enabled: false, reason: "turning off: a sign-in renewal is finishing (42 s)", finishing: true });
   const off = toggleDialog(plugin(), false, act({ plugin: turning, done: "turning off: a sign-in renewal is finishing (42 s)", applying: true }));
   expect([off.title, off.confirmLabel, off.danger, off.children]).toEqual(["Turn Notes (notes) off?", "Turn off", true, undefined]);
-  expect(off.body).toBe("Notes (notes)'s code stops at once, but what it had under way finishes first (a sign-in renewal: up to 3 minutes). What it keeps (its data, its settings) stays, for when it is on again.");
+  expect(off.body).toBe("Notes (notes)'s code stops at once, but what it had under way finishes first. What it keeps (its data, its settings) stays, for when it is on again.");
+  // QA m15: by what it is. A messenger's channels get nothing through; a sign-in's renewal finishes, then none.
+  const telegram = plugin({ id: "telegram", label: "Telegram", grants: [{ grant: "messenger", words: "runs a messenger" }] });
+  expect(toggleDialog(telegram, false, act({ plugin: telegram, done: "turned off" })).body).toBe("Telegram (telegram)'s code stops at once, but what it had under way finishes first. Meanwhile its channels get nothing through: the bots in them neither hear nor answer there. What it keeps (its data, its settings) stays, for when it is on again.");
+  const signin = plugin({ id: "claude-signin", label: "Claude sign-in", grants: [{ grant: "credential-source", words: "provides credentials" }] });
+  expect(toggleDialog(signin, false, act({ plugin: signin, done: "turned off" })).body).toBe("Claude sign-in (claude-signin)'s code stops at once, but what it had under way finishes first (a sign-in renewal: up to 3 minutes). Meanwhile its sign-ins are not renewed. What it keeps (its data, its settings) stays, for when it is on again.");
   await off.onConfirm();
   expect(calls).toEqual(["toggle notes false", "notify Notes: turning off: a sign-in renewal is finishing (42 s) (still applying)", "reload"]);
   expect(inTransit(turning)).toBe(true);
@@ -477,9 +485,28 @@ test("the settings form is drawn from the schema: text, a choice, a whole number
   expect(html).toContain("Says more.");
   expect(html).toContain(">Save settings</button>");
   const wrong = renderToStaticMarkup(<PluginSettingsForm view={{ plugin: plugin(), fields, values, written: { level: 9 }, problem: "Level must be at most 5" }} onSaved={() => {}} notify={() => {}} />);
-  expect(wrong).toContain("household.yaml has a setting it does not take: Level must be at most 5. Fix it below; a setting this version of the plugin doesn&#x27;t have is dropped when you save.");
+  expect(wrong).toContain("Its settings need a fix before it can run: Level must be at most 5. Fix it below and save.");
   expect(wrong).not.toContain("default is shown");
   expect(wrong).toContain('value="9"'); // the wrong one as written, to fix
+});
+
+test("QA m10: the form's words for settings it can't run on: a missing required one is no setting household.yaml has; a description is a sentence of its own", () => {
+  expect(settingsProblemWords("Mode is required")).toBe("Its settings need a fix before it can run: Mode is required. Fix it below and save.");
+  expect(settingsProblemWords("it has no setting \"old\"")).toBe("household.yaml has a setting it does not take: it has no setting \"old\". Fix it below; a setting this version of the plugin doesn't have is dropped when you save.");
+  const bare = settingFields({ settings: { type: "object", properties: { say: { type: "string", title: "Say", description: "Text the plugin would say", maxLength: 40 } } } });
+  const html = renderToStaticMarkup(<SettingsFields fields={bare} draft={{ say: "" }} onChange={() => {}} />);
+  expect(html).toContain("Text the plugin would say. Text, at most 40 characters.");
+});
+
+test("QA m10: a settings save reads the plugins again now and a moment later, so a plugin it brought up no longer shows Failed", async () => {
+  let reads = 0;
+  const later: (() => void)[] = [];
+  afterSave(async () => { reads++; }, (run, ms) => { expect(ms).toBe(AFTER_SAVE_MS); later.push(run); });
+  expect(reads).toBe(1);
+  later.forEach((run) => run());
+  expect(reads).toBe(2);
+  // A read that fails is no unhandled error.
+  afterSave(async () => { throw new Error("down"); }, (run) => run());
 });
 
 test("saving sends only what the owner changed, typed, to be merged: no default written that nobody chose, no change made meanwhile undone", () => {

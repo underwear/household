@@ -144,6 +144,8 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   const statuses = await imageStatuses(harnesses, images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   // Each harness's standard scout image (what every scout boots), read-only: a pinned one and what msb holds of it.
+  // A checkout's scout image (built with Docker on first use) says so on its own line; Docker is never asked here for
+  // it: a connection to a socket-activated Docker could start it, and doctor never starts anything.
   if (scoutImages) {
     const scouts = await scoutImageStatuses(scoutImagesOf(harnesses), scoutImages, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
     findings.push(...scouts.map(scoutImageStatusLine));

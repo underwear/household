@@ -1,4 +1,5 @@
 import { normalizeCommand } from "./terminology";
+import { dayWords, momentWords } from "../core/when";
 import { readFileSync } from "node:fs";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { formatLogLine, formatLogTime, LOG_KINDS, readLog, type LogFilter, type LogKind, type LogPage } from "../app/household-log";
@@ -186,8 +187,8 @@ export function laterLine(plugins: readonly { id?: string; label: string }[], re
   return `${named} ${one ? "is" : "are"} off: what ${one ? "it keeps" : "they keep"} of the deleted bot is archived and cleared when ${one ? "it is" : "each is"} next on (${pending})`;
 }
 
-/** A date as the CLI writes it: the day, in this machine's time zone (2026-12-03). */
-const cliDay = (at: number) => new Date(at).toLocaleDateString("en-CA");
+/** A date as the CLI writes it: the day, in English, in this machine's time zone («3 Dec 2026», `dayWords`). */
+const cliDay = (at: number) => dayWords(at);
 
 /**
  * When each key and secret was added and last replaced, in words, from the API the admin reads (only the running
@@ -209,7 +210,11 @@ export async function credentialDatesFor(paths: Paths, houses: readonly string[]
     if (key.signin) dates.set(`signin:${key.name}`, signinWords(key.signin));
   }
   for (const house of houses) {
-    for (const secret of (await view<SecretView[]>(`${housePath(house)}/secrets`)) ?? []) dates.set(`secret:${house}/${secret.name}`, credentialDates(secret.createdAt, secret.updatedAt, cliDay));
+    for (const secret of (await view<SecretView[]>(`${housePath(house)}/secrets`)) ?? []) {
+      dates.set(`secret:${house}/${secret.name}`, credentialDates(secret.createdAt, secret.updatedAt, cliDay));
+      // Its "Scouts may use" switch, Household's own record (in its database): known only while it runs.
+      dates.set(`scouts:${house}/${secret.name}`, secret.scouts);
+    }
   }
   return dates;
 }
@@ -218,7 +223,7 @@ export async function credentialDatesFor(paths: Paths, houses: readonly string[]
 export function signinWords(signin: NonNullable<KeyView["signin"]>, now = Date.now()): string {
   if (signin.problem) return `! ${signin.problem}`;
   const who = [signin.email, signin.orgName, signin.subscriptionType].filter(Boolean).join(" · ");
-  const token = signin.expiresAt > now ? `token until ${new Date(signin.expiresAt).toLocaleString()}` : "";
+  const token = signin.expiresAt > now ? `token until ${momentWords(signin.expiresAt)}` : "";
   const again = signin.endsAt === null ? "" : signin.endsAt <= now ? "its sign-in has ended: sign in again" : `sign in again by ${cliDay(signin.endsAt)}`;
   return `signed in${who ? `: ${who}` : ""}${[token, again].filter(Boolean).map((part) => `, ${part}`).join("")}`;
 }
@@ -266,8 +271,17 @@ export async function removeChannelLine(edit: <T>(plan: EditPlan<T>) => Promise<
 const petPath = (house: string, pet: string) => `${housePath(house)}/pets/${enc(pet)}`;
 
 /** Text from a file, or else from stdin. */
+/** Why a file can't be read, in words («there is no such file»); the system's own code otherwise. */
+const unreadable = (error: unknown) => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" ? "there is no such file" : code === "EACCES" || code === "EPERM" ? "permission denied" : code === "EISDIR" ? "it is a folder" : code ?? "it could not be read";
+};
+
+/** The text of `file`, or of stdin (none, or `-`). A file that can't be read is said in words, never as a stack trace. */
 export async function textFrom(file: string | undefined): Promise<string> {
-  if (file && file !== "-") return readFileSync(file, "utf8");
+  if (file && file !== "-") {
+    try { return readFileSync(file, "utf8"); } catch (error) { throw new HouseholdError(`can't read ${file}: ${unreadable(error)}`); }
+  }
   if (process.stdin.isTTY) note("type or paste the text, then Ctrl-D");
   return Bun.stdin.text();
 }

@@ -565,8 +565,18 @@ test("doctor lists each harness's standard scout image (what scouts boot) after 
   expect(inspected).toEqual([pin.ref]);
   // A development checkout's: listed too, said as such.
   const plain = await doctor({ paths, config, agents: knownAgents(), run: healthy, msb, scoutImages: async () => ({ kind: "build" }) });
-  expect(plain.filter((finding) => finding.text.startsWith("standard scout image"))).toEqual([
-    { ok: true, text: "standard scout image of claude-code-tmux: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)" },
-    { ok: true, text: "standard scout image of codex-app-server: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)" },
-  ]);
+  // QA m3: not ready until Docker builds it, said as a line to know (never a tick).
+  const built = (harness: string) => ({ ok: true, warning: true as const, text: `standard scout image of ${harness}: not pinned in this development checkout, so it is built here with Docker on first use (or ahead of a run while some workspace has scouts on); until then it is not ready, and \`house images pull\` does not build it` });
+  expect(plain.filter((finding) => finding.text.startsWith("standard scout image"))).toEqual([built("claude-code-tmux"), built("codex-app-server")]);
+  // QA m3 (GPT 3): Docker is never asked for a scout image built here, not even `docker info` (a connection could start
+  // a socket-activated Docker); with the harness images pinned, doctor runs no docker command at all. Its line says,
+  // for that harness alone, that Docker builds it on first use.
+  const asked: string[][] = [];
+  const watching: DoctorDeps["run"] = async (argv) => { asked.push(argv); return healthy(argv); };
+  const harnessPinned = async () => ({ kind: "pinned" as const, pin: { ref: `ghcr.io/underwear/household-agent-x@${D("3")}`, manifest: D("3"), config: D("4"), index: D("0") } });
+  const mixed = await doctor({ paths, config, agents: knownAgents(), run: watching, msb, images: harnessPinned, scoutImages: async (image) => (image.endsWith("claude-code-tmux") ? { kind: "build" } : { kind: "pinned", pin }) });
+  expect(asked.filter((argv) => argv[0] === "docker")).toEqual([]);
+  expect(mixed.some((finding) => finding.text.startsWith("docker:"))).toBe(false);
+  expect(mixed.find((finding) => finding.text.startsWith("standard scout image of claude-code-tmux"))).toEqual(built("claude-code-tmux"));
+  expect(mixed.find((finding) => finding.text.startsWith("standard scout image of codex-app-server"))!.text).not.toContain("Docker");
 });

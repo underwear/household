@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ApiCall } from "../../src/app/daemon";
 import { FEATURES_USAGE, runScouts } from "../../src/cli/scouts";
+import { HouseholdError } from "../../src/core/errors";
 import { serveControl } from "../../src/infra/control-socket";
 import type { Paths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
@@ -93,6 +94,15 @@ test("scout run: the owner's start says where it may go (one of --open, --all-po
   for (const wrong of [{ task: "x" }, { task: "x", open: true, host: "a.example.com" }, { task: "x", host: "" }, { task: "x", open: true, "value-file": ["nofile"] }]) {
     await expect(runScouts(paths, "scout", ["run", "work"], wrong)).rejects.toThrow();
   }
+  // QA m5: a file that isn't there is said in words (a HouseholdError, printed without a stack), nothing started.
+  const before = calls.length;
+  const missing = join(dir, "no-such-file");
+  const error = await runScouts(paths, "scout", ["run", "work"], { task: "x", open: true, "value-file": [`passport=${missing}`] }).then(() => undefined, (e: unknown) => e);
+  expect(error).toBeInstanceOf(HouseholdError);
+  expect((error as Error).message).toBe(`can't read ${missing}: there is no such file`);
+  expect(calls.length).toBe(before);
+  // QA m4: the start says where its thread opens, true while it is still getting ready.
+  expect(said).toContain("  its state: house scout status work scout-9    its thread opens in the chat once it is ready");
 }, 10_000);
 
 test("scout run says each secret's hosts as approved, and scout places lists where its thread may open (titles made safe)", async () => {
@@ -149,6 +159,8 @@ test("a run's logs, its screen, a message to it; an ended one is refused, its ke
   expect(said.at(-1)).toBe("Setup failed: E: nope");
   await runScouts(paths, "scout", ["cancel", "work", "scout-1"], {});
   expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/houses/work/scout-runs/scout-1" });
+  // QA m4: in the owner's words, true of a run that never had a VM too.
+  expect(said.at(-1)).toBe("run scout-1 stopped; its VM, if it had one, is removed");
 });
 
 test("--json prints what the daemon answered", async () => {
@@ -243,4 +255,6 @@ test("an approved run getting ready reads as preparing in every listing (an owne
   said.length = 0;
   await runScouts(paths, "scout", ["status", "work", "scout-1"], {});
   expect(said.find((line) => line.startsWith("status"))).toBe("status       preparing");
+  // QA m6: its times with their date and their zone named, never bare UTC.
+  expect(said.find((line) => line.startsWith("times"))).toMatch(/^times {8}created \d{1,2} [A-Z][a-z]{2,3} \d{4}, \d{2}:\d{2} \S+  started - {2}ended -$/);
 });

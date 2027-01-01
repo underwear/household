@@ -1,4 +1,5 @@
 import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, type ConnectorWritePolicy } from "../../src/core/connector-write-policy";
+import { momentWords } from "../../src/core/when";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type WhatsAppConnectionView, type WhatsAppConnectorsView, type WhatsAppPollView } from "../api";
 import { Dialog } from "./dialog";
@@ -66,7 +67,7 @@ export function WhatsAppPairing({ state, error }: { state?: WhatsAppPollView; er
       <img className="whatsapp-qr" src={pending.qr} alt="WhatsApp pairing QR code" width={264} height={264} />
     </> : !error && <p className="hint" role="status">Connecting to WhatsApp…{pending?.lastClose ? ` Last attempt: ${pending.lastClose}; retrying.` : ""}</p>}
     {error ? <p className="error" role="alert">{error}</p>
-      : pending && (pending.qr || pending.code) && <p className="hint" role="status">Waiting for the phone… Expires at {new Date(pending.expiresAt).toLocaleTimeString()}.</p>}
+      : pending && (pending.qr || pending.code) && <p className="hint" role="status">Waiting for the phone… Expires {momentWords(pending.expiresAt)}.</p>}
   </>;
 }
 

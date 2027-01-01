@@ -361,7 +361,7 @@ freezing the daemon.
 (`createLoginService`). Every change runs in the CLI (`cli/service.ts`), which is never the process it stops: nothing is
 handed over from inside the daemon, deferred or detached. The daemon only shows the status (`GET /api/service`,
 `app/login-service-routes.ts`; the admin's Settings page, with the commands to copy), and offers its control socket's
-`/stop` (its graceful stop, as a signal does) for an install the owner confirmed. The layers:
+`/stop` (its graceful stop, as a signal does) for an install the owner confirmed and for `house stop`. The layers:
 
 - `core/login-service.ts`: the one definition. `serviceUnit` (the launchd plist and the systemd user unit, a pure
   template of the platform, the user database's home, install.sh's `<install home>/bin/house` and the config and state
@@ -409,6 +409,30 @@ Decisions (refuse rather than track):
   effective config and state folders (`StopIdentity`); the daemon compares them with its own (`stopRefusal`) and
   answers 409 before anything stops when they differ (another daemon started since under the same socket, one run with
   other folders).
+- **`house stop`** (`cli/stop.ts`) stops only a daemon Household started in the background itself, and doesn't
+  guess who supervises a process. `startDetached` (onboarding, `house key signin`, a failed install's recovery) alone
+  hands its child the mark, bound to that one spawn: descriptor 3, a file of its own already unlinked, holding one line
+  (`BACKGROUND_MARK`). `house start` reads it once and closes it (`takeBackgroundMark`: a regular file only, never a
+  pipe or socket), so nothing it starts has it (an environment value would be inherited by every child whatever deletes
+  it; tested with a real launcher, child and grandchild). A terminal start is `terminal` whatever the mark
+  (`launchOf`). The daemon keeps how it was started (`DaemonDeps.launch`), said with its pid and the start of the lock
+  it holds itself by the control route `/launch`. The CLI asks `/stop` (the lock's pid and start, the folders,
+  `reason: "house-stop"`) only when `/launch` says `background` for the very pid and start the lock names, and the
+  login service's own discovery, unchanged (`status()`, the service folders' scans with binary plists decoded), finds
+  no service it can identify for this state folder (`serviceRefusal`): a job its manager says runs the process
+  (`elsewhere`'s manager entries), a job under Household's name without its file, its own file or any service file of
+  `house start` by the state folder it decodes (other Households' don't count), a file at the service's own place it
+  can't read, or one whose command isn't read. Unreadable files elsewhere don't block. Refusals say how to stop it
+  (Ctrl-C, `house service remove` then `house stop` again, the way it was started). The daemon refuses that reason
+  itself unless it was started in the background, holds its lock of that very start and is given the start as text
+  (`houseStopRefusal`); `/stop` without a reason (`house service install`'s) is main's, unchanged. A lock that goes
+  away before anything is asked means "not running" only with `probeSocket` silent and the pid gone. A lost answer is
+  asked again only after all of that is read afresh ("no second request was sent" otherwise); while unconfirmed it
+  waits "to see whether Household exits". Then it waits until the lock no longer names that pid and start and the
+  process has exited (`STOP_GONE_MS`, from that wait); past it, what still runs is said, exit 1, never a command to
+  signal a pid. With no lock, "not running" needs proof (`probeSocket`, bounded and aborted). A daemon from before
+  `/launch` is told apart and not stopped. It is the owner's CLI alone: `/stop` and `/launch` are control routes,
+  never `/api` ones, and the admin doesn't offer it.
 - **Uncertain is no answer.** `Supervisor.state` tells a confirmed absence (launchd's "could not find service") from a
   query that failed or timed out (`unknown`); `supervisorOf` says `unknown` when it can't tell. Every change refuses on
   an unknown state. A stop re-reads the job's pid after each SIGTERM and stops a process KeepAlive started meanwhile
@@ -448,7 +472,8 @@ Decisions (refuse rather than track):
 Tests: `test/core/login-service.test.ts` (templates, round trips, the marker, the shared rules),
 `test/app/login-service.test.ts` (every decision over a fake supervisor, the reviews' probes),
 `test/infra/service-supervisor.test.ts` (the real commands against stub `launchctl` and `systemctl`, the owned write),
-`test/infra/service-units.test.ts`, `test/cli/service.test.ts`, `test/app/login-service-routes.test.ts` (the status
+`test/infra/service-units.test.ts`, `test/cli/service.test.ts`, `test/cli/stop.test.ts` (`house stop` against real daemon
+processes started in the background or not, and the services found), `test/app/login-service-routes.test.ts` (the status
 over a real control socket and behind the sign-in), `web/login-service.test.tsx`. Nothing runs a real supervisor or
 touches a real home.
 

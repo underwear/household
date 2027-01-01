@@ -5,7 +5,8 @@ import { chatListOrder, ChatList, agentState, type ChatAgent } from "./component
 import { ChatMessage, LocalMessage } from "./components/chat-message";
 import { ChatPoller, followAgents, followStates, mergeEntries, type PollClock } from "./components/chat-poll";
 import { ChatSession, isSecretCommand, isSecretDraft, sentOutcome, type ChatSessionApi } from "./components/chat-session";
-import { attachSession, problemLine, ChatThread, Composer, composerChange, emptyChatLine, startsSecret, withSecretPrefix, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
+import { ChatScroll, type ScrollBox } from "./components/chat-scroll";
+import { followContent, attachSession, problemLine, ChatThread, Composer, composerChange, emptyChatLine, startsSecret, withSecretPrefix, composerField, composerSubmit, EMPTY_COMPOSER, MALFORMED_SECRET, sendsOnKey, botNotice } from "./components/chat-thread";
 import { MarkdownRenderer } from "./markdown-renderer";
 import { markdownTree } from "./markdown-tree";
 import { cardText } from "../src/core/card";
@@ -902,4 +903,103 @@ test("a card's long quote shows its start until Show all; while folded the card'
   const notice = renderToStaticMarkup(<ChatMessage entry={{ ...card, from: { kind: "household", as: "notice" }, buttons: undefined }} renderer={renderer()} recency={0} emojiOf={() => "🦉"} />);
   expect(notice).toContain("Show all (2000 lines)");
   expect(notice).not.toContain("review before answering");
+});
+
+test("QA M3: the chat follows its content as it grows after it was laid out (markdown rendered later), each child watched, new ones too", () => {
+  let resized: (() => void) | undefined, added: (() => void) | undefined;
+  const observed: unknown[] = [];
+  let disconnected = 0;
+  const box = { children: ["a", "b"] as unknown as HTMLCollection };
+  let grew = 0;
+  const stop = followContent(box, () => { grew++; }, {
+    resize: (changed) => { resized = changed; return { observe: (target) => { observed.push(target); }, disconnect: () => { disconnected++; observed.length = 0; } }; },
+    children: (changed) => { added = changed; return { observe: (_target, options) => { expect(options).toEqual({ childList: true }); }, disconnect: () => { disconnected++; } }; },
+  });
+  expect(observed).toEqual(["a", "b"]);
+  expect(grew).toBe(1); // once at the start: laid out as it is
+  resized!(); // a message's markdown came in: taller
+  expect(grew).toBe(2);
+  (box as { children: unknown }).children = ["a", "b", "c"];
+  added!(); // a message added: watched from now on
+  expect(observed).toEqual(["a", "b", "c"]);
+  expect(grew).toBe(3);
+  stop();
+  expect(disconnected).toBeGreaterThanOrEqual(2);
+});
+
+/** A chat log laid out as a browser would: messages one under another, its scroll clamped to its content. */
+function fakeLog(heights: number[], clientHeight = 400) {
+  let items = heights.map((height, at) => ({ key: `m${at}`, height }));
+  let top = 0;
+  const scrollHeight = () => items.reduce((sum, item) => sum + item.height, 0);
+  const clamp = (value: number) => Math.max(0, Math.min(value, Math.max(0, scrollHeight() - clientHeight)));
+  const box: ScrollBox = {
+    get scrollTop() { return top; },
+    set scrollTop(value: number) { top = clamp(value); },
+    get scrollHeight() { return scrollHeight(); },
+    clientHeight,
+    items: () => { let at = 0; return items.map((item) => { const placed = { key: item.key, top: at, height: item.height }; at += item.height; return placed; }); },
+  };
+  const scroll = new ChatScroll(box);
+  return {
+    box, scroll,
+    /** The owner scrolls to `to` (the browser's event follows). */
+    scrollTo: (to: number) => { top = clamp(to); scroll.scrolled(); },
+    append: (key: string, height: number) => { items = [...items, { key, height }]; scroll.changed(); },
+    prepend: (added: { key: string; height: number }[]) => { items = [...added, ...items]; scroll.changed(); },
+    resize: (key: string, height: number) => { items = items.map((item) => (item.key === key ? { ...item, height } : item)); scroll.changed(); },
+    /** Where message `key` is on screen (from the log's top), as the owner sees it. */
+    seen: (key: string) => box.items().find((item) => item.key === key)!.top - top,
+  };
+}
+
+test("QA M3: at the newest message the chat keeps to it, through new messages and messages rendered later", () => {
+  const log = fakeLog([300, 300, 400]);
+  log.scroll.changed(); // the first page laid out
+  expect(log.box.scrollTop).toBe(600);
+  log.append("m3", 120);
+  expect(log.box.scrollTop).toBe(720);
+  log.resize("m3", 320); // its markdown rendered after it was laid out
+  expect(log.box.scrollTop).toBe(920);
+  log.scroll.scrolled(); // the browser's event for its own scroll: still following
+  log.append("m4", 50);
+  expect(log.box.scrollTop).toBe(970);
+});
+
+test("QA M3: a reader who scrolled up, even a little, is never moved: not by new messages, nor by ones rendered later", () => {
+  // GPT M2's cases: 1000 px of messages in a 400 px window, at the end (600).
+  const near = fakeLog([300, 300, 400]);
+  near.scroll.changed();
+  near.scrollTo(580); // 20 px up: within 40 px of the end, but up on purpose
+  near.append("m3", 120);
+  expect(near.box.scrollTop).toBe(580);
+  const far = fakeLog([300, 300, 400]);
+  far.scroll.changed();
+  far.scrollTo(575);
+  far.append("m3", 120);
+  expect(far.box.scrollTop).toBe(575);
+  far.resize("m3", 320); // below what they read
+  expect(far.box.scrollTop).toBe(575);
+  // A message above what they read renders taller: the first one they see stays where it was on screen.
+  const seen = far.seen("m1");
+  far.resize("m0", 500);
+  expect(far.seen("m1")).toBe(seen);
+  // Back down to the end: following again.
+  far.scrollTo(far.box.scrollHeight);
+  far.append("m4", 100);
+  expect(far.box.scrollTop).toBe(far.box.scrollHeight - 400);
+});
+
+test("QA M3: Load earlier keeps the first message the reader sees where it was; nothing else jumps", () => {
+  const log = fakeLog([300, 300, 400]);
+  log.scroll.changed();
+  log.scrollTo(0); // up at the top, where Load earlier is
+  const seen = log.seen("m0");
+  log.prepend([{ key: "e0", height: 250 }, { key: "e1", height: 250 }]);
+  expect(log.box.scrollTop).toBe(500);
+  expect(log.seen("m0")).toBe(seen);
+  log.resize("e1", 400); // the earlier page renders later: still the same message at the same place
+  expect(log.seen("m0")).toBe(seen);
+  log.append("m3", 120); // a new one below: no jump
+  expect(log.seen("m0")).toBe(seen);
 });

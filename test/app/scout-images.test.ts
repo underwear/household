@@ -163,7 +163,9 @@ test("the standard scout image's lines in house images: pinned, built here or un
   expect(scoutImageStatusLine(scout(pinned, "mismatch")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unreadable")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unknown"))).toEqual({ ok: true, text: `${head}, not checked: microsandbox could not be asked` });
-  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, text: "standard scout image of x: built here from its folder, on its harness's image, by Household ahead of a run while some workspace has scouts on, or when a scout needs it (this is a development checkout)" });
+  // QA m3: a checkout's is not ready until Docker builds it, and pull does not build it: a line to know, never a tick.
+  const built = "standard scout image of x: not pinned in this development checkout, so it is built here with Docker on first use (or ahead of a run while some workspace has scouts on); until then it is not ready, and `house images pull` does not build it";
+  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, warning: true, text: built });
   // Nothing says it is only listed any more: scouts boot it.
   for (const state of ["verified", "absent", "mismatch", "unreadable", "unknown"] as const) expect(scoutImageStatusLine(scout(pinned, state)).text).not.toMatch(/listed only|do not use it/);
   expect(scoutImageStatusLine(scout({ kind: "unavailable", reason: "why" }))).toEqual({ ok: false, text: "standard scout image of x: why" });
@@ -188,6 +190,8 @@ test("the standard scout image's lines in house images: pinned, built here or un
   expect({ failed, lines }).toEqual({ failed: true, lines: ["✗ standard scout image of x: registry down"] });
   expect(await run(false, [scout(pinned, "mismatch")])).toMatchObject({ failed: true, pulled: [] });
   expect((await run(false, [scout({ kind: "unavailable", reason: "why" })])).lines.at(-1)).toBe("✗ standard scout image of x: why");
+  // A checkout's with pull: nothing pulled for it, and it says so with "!", not a tick; the exit is no failure.
+  expect(await run(true, [scout({ kind: "build" })])).toEqual({ failed: false, pulled: [harnessPin.ref], lines: [`✓ image of x: pinned ${D("3").slice(0, 19)}…, downloaded and verified`, `! ${built}`] });
 });
 
 test("a checkout at the release tag says so when the published scout lock's build time is in the future, as CI refuses it", async () => {

@@ -1,4 +1,5 @@
 import { CONNECTOR_ACCESS_OPTIONS, connectorAccessWords, type ConnectorWritePolicy } from "../../src/core/connector-write-policy";
+import { momentWords } from "../../src/core/when";
 import { mailWritePolicy } from "../../src/core/mail-connectors";
 import { MailSetup, mailAccessWords, mailInput, mailPermissions, mailNotices, useMailConnections, type MailNotice } from "./mail-connectors";
 import type { MailConnectionView } from "../api";
@@ -238,7 +239,7 @@ function ConnectionRow({ house, type, mark, title, sub, connection: c, notices =
           {state?.text ?? (c.needsReconnect ? "Reconnect required" : "Connected")}
         </span>
         {c.connectedAt && (
-          <span className="faint" title={new Date(c.connectedAt).toLocaleString()}>
+          <span className="faint" title={momentWords(c.connectedAt)}>
             connected {relative(c.connectedAt) === "now" ? "just now" : relative(c.connectedAt)}
           </span>
         )}

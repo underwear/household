@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { ensureDaemon, onboardingDaemon, pluginSetupPath, startDetached, type Spawner } from "../../src/cli/background-daemon";
+import { BACKGROUND_MARK, ensureDaemon, onboardingDaemon, pluginSetupPath, startDetached, type Spawner } from "../../src/cli/background-daemon";
 import { tempDir } from "../helpers";
 
 /*
@@ -95,8 +95,15 @@ test("a plugin off, failed or unknown is said before anything is started", async
 
 /** A spawner that records what it would start, and with what. */
 function recording() {
-  const spawned: { command: string[]; options: Parameters<Spawner>[1]; unref: boolean }[] = [];
-  const spawn: Spawner = (command, options) => { const one = { command, options, unref: false }; spawned.push(one); return { unref: () => { one.unref = true; } }; };
+  const spawned: { command: string[]; options: Parameters<Spawner>[1]; unref: boolean; mark: string }[] = [];
+  const spawn: Spawner = (command, options) => {
+    // What descriptor 3 holds as the child would read it (it is closed once the spawn is done).
+    const bytes = Buffer.alloc(64);
+    const mark = bytes.subarray(0, readSync(options.stdio[3], bytes, 0, 64, 0)).toString("utf8");
+    const one = { command, options, unref: false, mark };
+    spawned.push(one);
+    return { unref: () => { one.unref = true; } };
+  };
   return { spawned, spawn };
 }
 
@@ -107,8 +114,14 @@ test("startDetached on a first run: the state folder made (0700) before its log 
   expect(statSync(stateDir).mode & 0o777).toBe(0o700);
   expect(statSync(join(stateDir, "daemon.log")).mode & 0o777).toBe(0o600);
   expect(spawned).toHaveLength(1);
-  expect(spawned[0]!.options).toMatchObject({ stdin: "ignore", detached: true, env: { HOUSEHOLD_STATE_DIR: stateDir } });
-  expect(typeof spawned[0]!.options.stdout).toBe("number");
+  // Marked as Household's own background start on descriptor 3 (`house stop` stops only such a one), the given
+  // environment as it was, the mark's file already gone.
+  expect(spawned[0]!.options).toMatchObject({ detached: true, env: { HOUSEHOLD_STATE_DIR: stateDir } });
+  expect(spawned[0]!.options.env).toEqual({ HOUSEHOLD_STATE_DIR: stateDir });
+  expect(spawned[0]!.options.stdio[0]).toBe("ignore");
+  expect(typeof spawned[0]!.options.stdio[1]).toBe("number");
+  expect(spawned[0]!.mark).toBe(BACKGROUND_MARK);
+  expect(readdirSync(stateDir)).toEqual(["daemon.log"]);
   expect(spawned[0]!.unref).toBe(true);
   // A second start appends to the same log.
   startDetached({ execPath: "/usr/local/bin/house", argv: ["/usr/local/bin/house"], env: {}, stateDir, spawn });
@@ -161,6 +174,6 @@ test("main.ts wires house onboard's daemon through onboardingDaemon: runDaemon (
   expect(onboarding).toContain("startDetached({");
   // In onboarding, Household runs in this process only as its last step ("Start Household now, in this terminal").
   expect([...onboarding.matchAll(/runDaemon\(/g)].length).toBe(1);
-  expect(onboarding).toContain("startDaemon: () => runDaemon(paths),");
+  expect(onboarding).toContain("startDaemon: () => runDaemon(paths, undefined, { launch: \"terminal\" }),");
   expect([...main.matchAll(/runDaemon\(/g)].length).toBe(2);
 });
