@@ -184,6 +184,8 @@ export { SCOUT_TOOLS } from "../core/agent-profile";
 export const SCOUT_IDLE_MS = 30 * 60_000;
 /** How often what a run's owner approved is checked again while it waits for its image (`ScoutDeps.imageRecheckMs`). */
 export const IMAGE_RECHECK_MS = 5_000;
+/** How many checks in a row may fail (its config unreadable) before a run's image wait ends with that failure. */
+export const IMAGE_RECHECK_TRIES = 3;
 type Decision = "pending" | "yes" | "no";
 /** A run's identity among the agents' records: its id is its own, never reused. */
 const scoutIdentity = (run: ScoutRun): AgentIdentity => ({ agentId: run.id, house: run.house, name: run.id, role: "scout", parent: run.parent, ...(run.parentIncarnation ? { parentIncarnation: run.parentIncarnation } : {}), created: run.createdAt });
@@ -992,25 +994,28 @@ export class Scouts {
       const control=new AbortController(),controls=this.controls.get(r.id)??new Set<AbortController>();
       controls.add(control);this.controls.set(r.id,controls);
       // Checked again while it waits (a held download may take minutes): a change ends its wait at once (QA o1).
-      let moved:string|undefined,checking=false;
+      // A check that keeps failing (its config can't be read) ends the wait after IMAGE_RECHECK_TRIES in a row, with that
+      // failure: never a wait left checking in vain.
+      let moved:string|undefined,failed:unknown,failures=0,checking=false;
       const watch=setInterval(()=>{
         if(checking||control.signal.aborted)return;
         checking=true;
-        void this.recheck(r).then(found=>{if(found&&!control.signal.aborted&&!terminal(r.status)){moved=found;control.abort();}},()=>{}).finally(()=>{checking=false;});
+        void this.recheck(r).then(found=>{failures=0;if(found&&!control.signal.aborted&&!terminal(r.status)){moved=found;control.abort();}},(error:unknown)=>{if(++failures>=IMAGE_RECHECK_TRIES&&!control.signal.aborted&&!terminal(r.status)){failed=error;control.abort();}}).finally(()=>{checking=false;});
       },this.deps.imageRecheckMs??IMAGE_RECHECK_MS);
       watch.unref?.();
       try{prepared=await this.deps.imageReady(r,this.decisions.get(r.id)!,control.signal);}
       catch(error){
         // Its wait ended by its end (cancelled, or Household stopping): that end says what became of it. One ended by a
         // change found meanwhile goes on to say so, below.
+        if(failed!==undefined&&!terminal(r.status)){await this.startFailed(r,"recheck-failed","what you approved could not be checked again (Household could not read its settings)");return;}
         if(moved===undefined&&(control.signal.aborted||terminal(r.status)))return;
         if(moved===undefined){await this.startFailed(r,"image-unavailable",`its image could not be made ready (${error instanceof Error?error.message:"an error"})`);return;}
       }
       finally{clearInterval(watch);controls.delete(control);if(!controls.size&&this.controls.get(r.id)===controls)this.controls.delete(r.id);}
       if(terminal(r.status))return;
-      // After the wait: anything approved that changed meanwhile ends it before anything of it is prepared (the change
-      // that ended the wait, should it read as none by now: nothing of it is prepared without its image).
-      why=await this.recheck(r)??moved;
+      // After the wait: anything approved that changed meanwhile ends it before anything of it is prepared. The change that
+      // ended the wait is its reason, as found: never read again (a read failing now would hide it).
+      why=moved??await this.recheck(r);
       if(terminal(r.status))return;
       if(why){await this.changed(r,why);return;}
     }
@@ -1124,7 +1129,7 @@ export class Scouts {
     // files could follow it (one of them, or as many as asked) checked now.
     if(safe.trim())try{textCard(files?.length?1:0);textCard(files?.length??0);}
     catch(error){if(error instanceof HouseholdError)throw new HouseholdError(`${error.message} Your human could not read this text in full in a chat: send it as a file instead.`);throw error;}
-    const collected=await this.deps.collect?.(r,files??[])??[];this.update(r,n=>{n.files=mergeFiles(n.files,collected);n.reportText=safe;});
+    const collected=await this.deps.collect?.(r,files??[])??[];this.update(r,n=>{n.files=mergeFiles(n.files,collected);n.reportText=safe;delete n.reportFormat;});
     const names:Record<string,string>=await this.deps.fileNames?.(r,collected.map(f=>f.id)).catch(()=>({}))??{};
     const decisions:Promise<unknown>[]=[];
     // Bound to the bot as it is now, before any card is posted: an answer that comes after it was deleted (and another
@@ -1264,7 +1269,8 @@ export class Scouts {
     try{this.decidedNow(r,key,()=>{if(this.waiting(r,key))this.expired(r,key,"supplied");});}
     catch{this.log(`scout ${r.house}/${r.id}: secret ${key}: its expired escalation could not be handled; the request stays as it was`);}
   }
-  recordReply(c:PetIdentity,text:string) {const r=this.run(c.house,c.pet);if(!r)return;this.update(r,n=>{n.reportText=this.redact(c.house,c.pet,text);});}
+  /** The scout's last reply, and what it is written in (`markup`, as its channel declares it; none: plain, shown as written). */
+  recordReply(c:PetIdentity,text:string,markup?:"html") {const r=this.run(c.house,c.pet);if(!r)return;this.update(r,n=>{n.reportText=this.redact(c.house,c.pet,text);if(markup)n.reportFormat=markup;else delete n.reportFormat;});}
   /** The status of the run's request for `key` while it waits for a decision, as the run has it now. */
   private waiting(r:ScoutRun,key:string){const status=r.secretRequests.find(q=>q.key===key)?.status;return status==="pending"||status==="delivering"?status:undefined;}
   /**
