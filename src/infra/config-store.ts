@@ -6,8 +6,8 @@ import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, wor
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants, existsSync, readFileSync } from "node:fs";
+import { mkdir, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isAlias, isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
 import { keepLegacyText } from "./legacy-scout-config";
@@ -1372,22 +1372,40 @@ function knownHouse(household: Household, name: string): House {
 
 /**
  * Writes the file whole: a temp file next to the real one (a symlinked config stays a symlink), mode 600 always
- * (it holds the keys and bot tokens), renamed over it, so a reader sees the old file or the new one, never half of it.
- * `beforeRename`: called once the temp file is written, right before the rename that can publish it (a failure before
- * it left the file as it was).
+ * (it holds the keys and bot tokens), synced to disk, renamed over it, so a reader sees the old file or the new one,
+ * never half of it, and a power loss never leaves an empty or partial file under its name (H11); the folder is synced
+ * after, so the rename is on disk too. `beforeRename`: called once the temp file is written, right before the rename
+ * that can publish it (a failure before it left the file as it was).
  */
 async function writeWhole(path: string, text: string, beforeRename?: () => void): Promise<void> {
   const real = await realpath(path).catch(() => path);
   const temp = join(dirname(real), `.${basename(real)}.${randomBytes(6).toString("hex")}.tmp`);
   try {
-    await writeFile(temp, text, { mode: 0o600 });
-    await chmod(temp, 0o600); // past the umask
+    const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try {
+      await handle.writeFile(text, "utf8");
+      await handle.chmod(0o600); // past the umask
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     beforeRename?.();
     await rename(temp, real);
   } catch (error) {
     await rm(temp, { force: true });
     throw error;
   }
+  await syncFolderAfter(dirname(real));
+}
+
+/**
+ * Syncs `folder` after a rename in it published a write: on a file system that can't, or one that fails now, the write
+ * is published already (its caller goes on as it is), so nothing is thrown.
+ */
+async function syncFolderAfter(folder: string): Promise<void> {
+  let handle;
+  try { handle = await open(folder, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0)); } catch { return; }
+  try { await handle.sync(); } catch { /* published already; a folder that can't be synced is left */ } finally { await handle.close(); }
 }
 
 /**

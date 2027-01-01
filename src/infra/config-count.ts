@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { syncFolder, writeNewSynced } from "./durable-files";
 import { basename, dirname, join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { writeWhole } from "./file-lock";
@@ -132,11 +133,13 @@ export function replaceConfigWhole(path: string, bytes: Uint8Array | undefined):
   }
   const temporary = join(dirname(real), `.${basename(real)}.${randomBytes(6).toString("hex")}.tmp`);
   try {
-    writeFileSync(temporary, bytes, { mode: 0o600, flag: "wx" });
-    chmodSync(temporary, 0o600);
+    // On disk before it takes the config's name (H11): a power loss leaves the old file or the new one.
+    writeNewSynced(temporary, bytes);
     renameSync(temporary, real);
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;
   }
+  // The rename on disk too; published already, so a folder that can't be synced now is left as it is.
+  try { syncFolder(dirname(real)); } catch { /* published */ }
 }
