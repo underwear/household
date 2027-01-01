@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { parseParams, parseRoutineForm, renderTask, routineNetworkWords, slotsIn, slotWords, todayIn, type RoutineFields } from "../../src/core/routines";
 import { secretHostsWords } from "../../src/core/scouts";
+import { dayWords, momentWords } from "../../src/core/when";
 import { api, type SecretView, type WorkspaceView } from "../api";
 import { routineApi, type RoutineDraftView, type RoutineForm, type RoutineRendered, type RoutineSlot, type RoutineView } from "../scout-api";
 import { Dialog, useDialog } from "./dialog";
@@ -68,7 +69,8 @@ const sizeWords = (size: RoutineFields["size"]) => (size && (size.cpus || size.m
 const whereWords = (placement: RoutineFields["placement"]) => (placement === "same" ? "right in the private chat" : "in its own thread, in the private chat");
 const resultWords = (report: RoutineFields["report"]) => (report === "pet" ? "to you; its bot gets what you pass" : "to you only");
 const slotsWords = (params: RoutineFields["params"]) => Object.entries(params).map(([name, slot]) => `${name}: ${slotWords(slot)}`).join(" · ") || "none";
-const ago = (iso?: string) => (iso ? new Date(iso).toLocaleDateString() : "never");
+/** A routine's last run, as Household writes moments everywhere (`momentWords`: English, its zone's offset). */
+const lastRunWords = (iso?: string) => (iso ? momentWords(iso) : "never");
 
 /** Routines, and bots' drafts of them: list, edit, start, review. */
 export function RoutinesSection({ house, notify, editing, setEditing }: { house: WorkspaceView; notify: Notify; editing?: { form: Partial<RoutineForm>; notes: string[] }; setEditing: (value?: { form: Partial<RoutineForm>; notes: string[] }) => void }) {
@@ -85,20 +87,7 @@ export function RoutinesSection({ house, notify, editing, setEditing }: { house:
     <>
       <Section title="Routines" hint="Saved scout briefs with blanks a bot fills in. A routine grants nothing: each run a bot starts still shows you its full Run card, and its scout works only in your private chat with that bot (or the web chat)." actions={<button type="button" className="btn small" onClick={() => setEditing({ form: {}, notes: [] })}>New routine</button>}>
         {error && <p className="error" role="alert">{error}</p>}
-        <List columns="minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 0.7fr) auto" head={["Routine", "Purpose", "Bots", "Runs", ""]} empty={routines ? "No routines yet. Save one from a successful run, or write one." : "Loading…"}>
-          {(routines ?? []).map((routine) => (
-            <ListRow key={routine.id} actions={<>
-              <button type="button" className="btn small" onClick={() => setStart(routine)}>Start…</button>
-              <button type="button" className="text-btn plain" onClick={() => setEdit(routine)}>Edit</button>
-              <button type="button" className="text-btn plain" onClick={() => remove(routine)}>Delete</button>
-            </>}>
-              <Cell lines><span className="strong ellipsis">{routine.emoji ? `${routine.emoji} ` : ""}{routine.title}</span><span className="hint mono">{routine.name} · r{routine.revision}</span></Cell>
-              <Cell label="Purpose"><span className="ellipsis" title={routine.purpose}>{routine.purpose}{routine.secretProblems ? " · needs attention: a secret" : ""}</span></Cell>
-              <Cell label="Bots"><span className="ellipsis">{botNames(routine.bots, house.pets)}</span></Cell>
-              <Cell label="Runs" lines><span>{routine.runs}</span><span className="hint">last: {ago(routine.lastRun)}</span></Cell>
-            </ListRow>
-          ))}
-        </List>
+        <RoutineList house={house} routines={routines} start={setStart} edit={setEdit} remove={remove} />
       </Section>
       {drafts.length > 0 && (
         <Section title="Proposed by bots" hint="Review each proposal whole before you save it. Nothing is saved until you press Save.">
@@ -116,6 +105,30 @@ export function RoutinesSection({ house, notify, editing, setEditing }: { house:
       {review && <DraftReview house={house} draft={review} notify={notify} onClose={() => { setReview(undefined); void load(); }} />}
       {dialog.element}
     </>
+  );
+}
+
+/** The routines, each with what it needs (a secret scouts may not use now, named), its bots, runs and last run. */
+export function RoutineList({ house, routines, start, edit, remove }: { house: WorkspaceView; routines?: RoutineView[]; start: (routine: RoutineView) => void; edit: (routine: RoutineView) => void; remove: (routine: RoutineView) => void }) {
+  return (
+    <List columns="minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 0.7fr) auto" head={["Routine", "Purpose", "Bots", "Runs", ""]} empty={routines ? "No routines yet. Save one from a successful run, or write one." : "Loading…"}>
+      {(routines ?? []).map((routine) => (
+        <ListRow key={routine.id} actions={<>
+          <button type="button" className="btn small" onClick={() => start(routine)}>Start…</button>
+          <button type="button" className="text-btn plain" onClick={() => edit(routine)}>Edit</button>
+          <button type="button" className="text-btn plain" onClick={() => remove(routine)}>Delete</button>
+        </>}>
+          <Cell lines><span className="strong ellipsis">{routine.emoji ? `${routine.emoji} ` : ""}{routine.title}</span><span className="hint mono">{routine.name} · r{routine.revision}</span></Cell>
+          <Cell label="Purpose" lines={!!routine.secretProblems}>
+            <span className="ellipsis" title={routine.purpose}>{routine.purpose}</span>
+            {/* The owner's page names the secret and what to do (a bot is never told which). */}
+            {routine.secretProblems?.map((problem) => <span key={problem} className="hint danger">Needs attention: {problem}</span>)}
+          </Cell>
+          <Cell label="Bots"><span className="ellipsis">{botNames(routine.bots, house.pets)}</span></Cell>
+          <Cell label="Runs" lines><span>{routine.runs}</span><span className="hint">last: {lastRunWords(routine.lastRun)}</span></Cell>
+        </ListRow>
+      ))}
+    </List>
   );
 }
 
@@ -255,6 +268,9 @@ function sampleParams(params: RoutineFields["params"], today: string): Record<st
   return Object.fromEntries(Object.entries(params).map(([name, slot]) => [name, slot.type === "choice" ? slot.values[0] : slot.type === "number" ? slot.min : slot.type === "date" ? day(sampleOffset(slot)) : slot.type === "yesno" ? false : "…"]));
 }
 
+/** The sample values a preview filled in, each by its blank: "date = 2027-01-01 · passengers = 1". */
+export const sampleWords = (samples: Record<string, unknown>) => Object.entries(samples).map(([name, value]) => `${name} = ${typeof value === "boolean" ? (value ? "yes" : "no") : String(value)}`).join(" · ");
+
 /** One blank's settings, as its type takes them. */
 function SlotRow({ name, draft, onChange }: { name: string; draft: SlotDraft; onChange: (next: SlotDraft) => void }) {
   const set = (change: Partial<SlotDraft>) => onChange({ ...draft, ...change });
@@ -307,7 +323,8 @@ export function RoutineEditor({ house, routine, start, onClose, save }: { house:
     try {
       const form = formOf(text, enabled.map((pet) => pet.name));
       parseRoutineForm(form);
-      return { task: renderTask(form.task, parseParams(form.params, sampleParams(form.params, today), today)), form };
+      const samples = sampleParams(form.params, today);
+      return { task: renderTask(form.task, parseParams(form.params, samples, today)), form, samples };
     } catch (error) { return { problem: error instanceof Error ? error.message.replace(/^✖ /, "") : "Check the form" }; }
   }, [text, today, enabled]);
   const usable = secrets.filter((secret) => secret.scouts === "on");
@@ -359,7 +376,7 @@ export function RoutineEditor({ house, routine, start, onClose, save }: { house:
                 <p className="hint">🔁 Household routine: {preview.form.name} · on every Run card a bot's run shows you, then:</p>
                 <p className="pre-wrap">{preview.task}</p>
                 <p className="hint">🌐 {routineNetworkWords(preview.form.network)} · 🔑 {preview.form.secrets.join(", ") || "no secrets"} · works {whereWords(preview.form.placement)} · reports {resultWords(preview.form.report)}</p>
-                <p className="hint">Sample values: {slotsWords(preview.form.params)}</p>
+                {Object.keys(preview.samples).length > 0 && <p className="hint">Sample values: {sampleWords(preview.samples)}</p>}
               </div>
             )}
           </FormGroup>
@@ -374,14 +391,34 @@ export function RoutineEditor({ house, routine, start, onClose, save }: { house:
 /** One blank's input on the owner's start, as its type takes it: a number kept as typed, a date from a picker. */
 function SlotInput({ name, slot, value, onChange, today }: { name: string; slot: RoutineSlot; value: string | boolean | undefined; onChange: (value: string | boolean) => void; today: string }) {
   const id = useId();
-  const hint = slotWords(slot);
-  if (slot.type === "choice") return <SelectField label={name} value={typeof value === "string" ? value : ""} onChange={onChange} options={[{ value: "", label: "Choose…" }, ...slot.values.map((each) => ({ value: each, label: each }))]} />;
-  if (slot.type === "yesno") return <Switch label={name} on={value === true} onChange={onChange} />;
-  if (slot.type === "date") {
-    const day = (offset?: number) => { if (offset === undefined) return undefined; const [y, m, d] = today.split("-").map(Number) as [number, number, number]; return new Date(Date.UTC(y, m - 1, d + offset)).toISOString().slice(0, 10); };
-    return <Field id={id} label={name} hint={hint}><input id={id} type="date" className="control" value={typeof value === "string" ? value : ""} min={day(slot.from)} max={day(slot.to)} onChange={(event) => onChange(event.target.value)} /></Field>;
-  }
-  return <TextField label={name} hint={hint} value={typeof value === "string" ? value : ""} inputMode={slot.type === "number" ? "decimal" : undefined} onChange={onChange} />;
+  // Labelled in words; its {name}, as the task and bots write it, first in the hint.
+  const label = blankLabel(name);
+  const hint = `{${name}} · ${slot.type === "date" ? dateWindowWords(slot, today) : slotWords(slot)}`;
+  if (slot.type === "choice") return <SelectField label={label} hint={`{${name}}`} value={typeof value === "string" ? value : ""} onChange={onChange} options={[{ value: "", label: "Choose…" }, ...slot.values.map((each) => ({ value: each, label: each }))]} />;
+  if (slot.type === "yesno") return <Switch label={`${label} ({${name}})`} on={value === true} onChange={onChange} />;
+  if (slot.type === "date") return <Field id={id} label={label} hint={hint}><input id={id} type="date" className="control" value={typeof value === "string" ? value : ""} min={dayAt(today, slot.from)} max={dayAt(today, slot.to)} onChange={(event) => onChange(event.target.value)} /></Field>;
+  return <TextField label={label} hint={hint} value={typeof value === "string" ? value : ""} inputMode={slot.type === "number" ? "decimal" : undefined} onChange={onChange} />;
+}
+
+/** A blank's name in words, for its label: "time_of_day" and "timeOfDay" read "Time of day". */
+export function blankLabel(name: string): string {
+  const words = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").trim().toLowerCase();
+  return words ? `${words[0]!.toUpperCase()}${words.slice(1)}` : name;
+}
+
+/** The day `offset` days from `today` (YYYY-MM-DD, Household's), as a date input takes it; undefined for none. */
+const dayAt = (today: string, offset?: number) => { if (offset === undefined) return undefined; const [y, m, d] = today.split("-").map(Number) as [number, number, number]; return new Date(Date.UTC(y, m - 1, d + offset)).toISOString().slice(0, 10); };
+
+/**
+ * A date blank's window as the owner picks from it, in the days themselves («1 Jan 2027»: the words Household writes
+ * dates in), never a format the browser's picker does not show.
+ */
+export function dateWindowWords(slot: { from?: number; to?: number }, today: string): string {
+  const day = (offset: number) => `${dayWords(`${dayAt(today, offset)!}T00:00:00Z`, "UTC")}${offset === 0 ? " (today)" : ""}`;
+  if (slot.from === undefined && slot.to === undefined) return "any day";
+  if (slot.to === undefined) return `a day from ${day(slot.from!)} on`;
+  if (slot.from === undefined) return `a day up to ${day(slot.to)}`;
+  return `a day from ${day(slot.from)} to ${day(slot.to)}`;
 }
 
 /**

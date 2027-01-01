@@ -100,7 +100,8 @@ export function ScoutsPage({ house, agents, keys, refresh, notify, initial }: Sc
   const saveAsRoutine = (run: ScoutRunView) => { void routineApi.prefill(house.name, run.id).then(setRoutineFrom, (error: unknown) => notify(error instanceof Error ? error.message : "That run can't be read now", true)); };
   if (!enabled) return <Page title="Scouts"><FeatureOff house={house.name} text={OFF_TEXT} />{view?.old && <OldScouts old={view.old} />}</Page>;
   const running = (view?.runs ?? []).filter(run => !done(run));
-  const ended = (view?.runs ?? []).filter(done);
+  // The API lists runs oldest first: the recent ones are the newest, first (as `house scout runs` shows them).
+  const ended = (view?.runs ?? []).filter(done).reverse();
   const shown = all ? ended : ended.slice(0, 5);
   return (
     <Page title="Scouts" actions={<><button type="button" className="btn" disabled={!view} onClick={() => setSettings(true)}>Settings</button><button type="button" className="btn primary" disabled={!view?.agent} onClick={() => setStarting(true)}>Start a scout</button></>}>
@@ -251,7 +252,7 @@ export function ScoutRuns({ house, pets = [], runs, running = false, refresh, sa
               {running ? (
                 <Cell lines>
                   <span className="strong ellipsis">{run.title}</span>
-                  <span className="hint"><span className={`dot ${state.tone}`} /> {state.label}</span>
+                  <span className="hint"><span className={`dot ${state.tone}`} /> {state.label}{run.fromRoutine ? ` · routine ${run.fromRoutine.name} r${run.fromRoutine.revision}` : ""}</span>
                 </Cell>
               ) : (
                 <Cell lines>

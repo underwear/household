@@ -28,6 +28,9 @@ export const showsInFull = (text: string): boolean => text.length <= RENDER_CAP;
 export const CARD_REFERENCE_RESERVE = 64;
 export const showsWithReference = (text: string): boolean => text.length + CARD_REFERENCE_RESERVE <= RENDER_CAP;
 
+/** A card's title (HTML) as bold can hold it: its `code` and `pre` tags dropped, their words kept (Telegram refuses code inside bold). */
+export const boldTitle = (title: string): string => title.replace(/<\/?(?:code|pre)(?:\s[^>]*)?>/gi, "");
+
 /** A line break of any kind: in a fact it never starts a line of its own. */
 const BREAKS = /\s*[\r\n\v\f\u0085\u2028\u2029]+\s*/g;
 
@@ -61,13 +64,15 @@ function escapedUpTo(text: string, max: number): string {
  * and a card is never so long a client shows it as plain text; an approval's never is (D-50: the owner approves only
  * what they see in full): an approval that would not show in full (`showsInFull`) throws a `HouseholdError`
  * (`TOO_LONG_TO_REVIEW`), and the request it is for is refused. A fact is one line: a line break of any kind in what
- * it shows (a file's name) never starts a line of its own; a block of lines is one fact per line.
+ * it shows (a file's name) never starts a line of its own; a block of lines is one fact per line. The title is bold,
+ * and code can't be inside bold in every messenger (Telegram refuses the whole card): a code span in a title shows as
+ * its words, in bold (`boldTitle`).
  */
 export function cardText(card: { title: string; facts?: readonly string[]; note?: string } & ({ quote?: undefined } | { quote: { label: string; text: string }; cut: boolean })): string {
   const { title, quote, facts = [], note } = card;
   const cut = "cut" in card && card.cut;
   const text = [
-    `<b>${title}</b>`,
+    `<b>${boldTitle(title)}</b>`,
     ...(quote ? [`${quote.label}:\n<blockquote>${cut ? escapedUpTo(quote.text, QUOTE_MAX) : html(quote.text)}</blockquote>`] : []),
     ...(facts.length ? [facts.map((fact) => fact.replace(BREAKS, " ")).join("\n")] : []),
     ...(note ? [note] : []),

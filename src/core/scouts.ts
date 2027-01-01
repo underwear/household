@@ -229,6 +229,17 @@ export function scoutsBlock(house: { features?: Partial<HouseFeatures> }, routin
 
 export type ScoutStatus = "waiting_approval" | "running" | "waiting_owner" | "done" | "failed" | "cancelled";
 export type ScoutOutcome = "success" | "failed" | "blocked";
+/**
+ * A run's state in the owner's words, as its cards say it (never its record's code word): `preparing` is an approved
+ * run still getting ready (its record says waiting_approval), as the Scouts page and `house scout status` say. An
+ * outcome it finished with is kept with it (a run kept going after it finished blocked still says so).
+ */
+export function runStatusWords(run: { status: ScoutStatus; outcome?: ScoutOutcome }, preparing = false): string {
+  const state = run.status === "waiting_approval" ? (preparing ? "getting ready" : "waiting for your Run")
+    : run.status === "running" ? "working" : run.status === "waiting_owner" ? "waiting for you" : run.status === "cancelled" ? "stopped" : run.status === "failed" ? "failed" : "done";
+  const outcome = run.outcome === "success" ? "succeeded" : run.outcome === "blocked" ? "blocked" : run.outcome === "failed" ? "failed" : undefined;
+  return outcome && outcome !== state ? `${state} (it finished: ${outcome})` : state;
+}
 export interface ScoutFile { id: string; type: string; size: number; sha256: string }
 /**
  * A run as its record keeps it (the agents' table, role scout). A row from an earlier release is kept exactly as read
@@ -253,6 +264,8 @@ export interface ScoutRun {
    */
   secretRequests: { key: string; status: "pending" | "delivering" | "given" | "refused" }[];
   files: ScoutFile[]; definition: ScoutRunDefinition; reportText?: string;
+  /** What `reportText` is written in: `html` (its channel's reply markup, `ReplyFormat.markup`); none, plain text as written. */
+  reportFormat?: "html";
   /**
    * Its bot's incarnation as the run started (D-39): what the run gives its bot later (a message, a card's outcome, a
    * file) goes only to that one; deleted (and another made under its name) meanwhile, nothing does.

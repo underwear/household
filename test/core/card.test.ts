@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { cardText, html, QUOTE_MAX, RENDER_CAP, showsInFull, TOO_LONG_TO_REVIEW } from "../../src/core/card";
 import { HouseholdError } from "../../src/core/errors";
+import { telegramHtml } from "../../src/plugins/telegram/html";
 
 test("a card reads block by block: bold title, the quoted words under their label, facts one per line, then a note", () => {
   expect(cardText({ title: "🐾 Pet wants to reach <code>x.com</code>", quote: { label: "Why", text: "to <read> & check" }, cut: false, facts: ["Resolves to: <code>1.2.3.4</code>", "For: 15 minutes"], note: "Allow or deny." }))
-    .toBe("<b>🐾 Pet wants to reach <code>x.com</code></b>\n\nWhy:\n<blockquote>to &lt;read&gt; &amp; check</blockquote>\n\nResolves to: <code>1.2.3.4</code>\nFor: 15 minutes\n\nAllow or deny.");
+    .toBe("<b>🐾 Pet wants to reach x.com</b>\n\nWhy:\n<blockquote>to &lt;read&gt; &amp; check</blockquote>\n\nResolves to: <code>1.2.3.4</code>\nFor: 15 minutes\n\nAllow or deny.");
   expect(cardText({ title: "Send it as is?" })).toBe("<b>Send it as is?</b>"); // blocks it has not are left out
   expect(html(`"a" <b>`)).toBe("&quot;a&quot; &lt;b&gt;");
 });
@@ -32,4 +33,13 @@ test("a fact is one line, whatever its line breaks (\\v, \\f, U+0085, U+2028, U+
   expect(cardText({ title: "T", facts })).toBe("<b>T</b>\n\nFile: <code>a b c d e f g</code>");
   expect(cardText({ title: "T", facts: ["Before:", "Header: <code>a</code>", "After:", "Header: <code>b</code>"] }))
     .toBe("<b>T</b>\n\nBefore:\nHeader: <code>a</code>\nAfter:\nHeader: <code>b</code>");
+});
+
+test("QA F1: a title's code span shows as its words in bold, so every messenger takes the card (Telegram refuses code inside bold)", () => {
+  const text = cardText({ title: `Bot wants to change routine <code>${html("a<b")}</code> (revision 2) <pre>x</pre>`, facts: ["Name: <code>bus</code>"] });
+  expect(text.split("\n")[0]).toBe("<b>Bot wants to change routine a&lt;b (revision 2) x</b>");
+  expect(text).toContain("Name: <code>bus</code>"); // facts keep theirs
+  expect(telegramHtml(text).entities.map((entity) => entity.type)).toEqual(["bold", "code"]);
+  // The check is Telegram's own: the same title left as it was is refused.
+  expect(() => telegramHtml(`<b>Bot wants to change routine <code>bus</code></b>`)).toThrow("code/pre cannot be nested in formatting");
 });

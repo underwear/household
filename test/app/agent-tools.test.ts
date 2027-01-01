@@ -691,3 +691,20 @@ test("Scouts may use turned off while a scout's VM is being made (and on again b
     await daemon.stop();
   }
 }, 30_000);
+
+test("QA m6 review: a scout's reply is kept with what its channel writes it in (Telegram's HTML), a rich (Markdown) one without: house scout status reads each as it is", async () => {
+  const f = await householdFixture();
+  const { daemon, scout } = await started(f);
+  try {
+    const view = async () => (await f.api("GET", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.body as { report?: string; reportFormat?: string };
+    const replied = await f.mcp(scout, { method: "tools/call", params: { name: "reply", arguments: { text: '<a href="https://example.org/ticket/42">Book here</a>' } } });
+    expect(replied.error).toBeUndefined();
+    expect(await view()).toMatchObject({ report: '<a href="https://example.org/ticket/42">Book here</a>', reportFormat: "html" });
+    await f.mcp(scout, { method: "tools/call", params: { name: "reply", arguments: { text: "**Done** <b>literal</b>", format: "rich" } } });
+    const rich = await view();
+    expect(rich.report).toBe("**Done** <b>literal</b>");
+    expect(rich.reportFormat).toBeUndefined();
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);

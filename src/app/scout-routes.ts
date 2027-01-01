@@ -42,7 +42,7 @@ export const runView = (run: ScoutRun, live: { stage?: "preparing"; startFailure
     parent: run.parent, task: run.task, status: run.status, ...(live.stage ? { stage: live.stage } : {}), steps: run.steps,
     ...(run.startedAt ? { startedAt: new Date(run.startedAt).toISOString() } : {}),
     ...(run.endedAt ? { endedAt: new Date(run.endedAt).toISOString() } : {}),
-    ...(run.outcome ? { outcome: run.outcome } : {}), ...(run.reportText ? { report: run.reportText } : {}), ...(run.setupFailure ? { setupFailure: run.setupFailure } : {}),
+    ...(run.outcome ? { outcome: run.outcome } : {}), ...(run.reportText ? { report: run.reportText, ...(run.reportFormat ? { reportFormat: run.reportFormat } : {}) } : {}), ...(run.setupFailure ? { setupFailure: run.setupFailure } : {}),
     ...(live.startFailure ? { startFailure: live.startFailure } : {}),
   };
 };

@@ -222,3 +222,13 @@ test("QA m8 (GPT 5): a start the server took (201) is done: said with where its 
   await expect(startScout(async () => { throw new Error("secrets: scouts may not use stripe"); }, async () => {}, (text, warning) => { told.push([text, warning]); })).rejects.toThrow("scouts may not use stripe");
   expect(told).toEqual([]);
 });
+
+test("QA F2, m5: recent runs are the newest first (the API lists oldest first), five shown; a running routine run says its routine", () => {
+  const runs = Array.from({ length: 7 }, (_, i) => run({ id: `run-${i + 1}`, title: `🧭 Scout #${i + 1}`, startedAt: `2027-01-01T1${i}:00:00Z`, endedAt: `2027-01-01T1${i}:05:00Z` }));
+  const html = renderToStaticMarkup(<ScoutsPage {...props} initial={view({ runs })} />);
+  const order = [...html.matchAll(/🧭 Scout #(\d)/g)].map((match) => Number(match[1]));
+  expect(order).toEqual([7, 6, 5, 4, 3]);
+  expect(html).toContain("Show all 7");
+  const busy = renderToStaticMarkup(<ScoutsPage {...props} initial={view({ runs: [run({ status: "running", outcome: undefined, fromRoutine: { id: "rt-1", name: "bus-ticket", revision: 3 } })] })} />);
+  expect(busy).toContain("Working · routine bus-ticket r3");
+});

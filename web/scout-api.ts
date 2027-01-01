@@ -36,6 +36,8 @@ export interface ScoutRunView {
   outcome?: string;
   threadUrl?: string;
   report?: string;
+  /** What `report` is written in: `html` (its channel's reply markup); none, plain text as written. */
+  reportFormat?: "html";
 }
 /** One workspace's scouts from before v0.29, inert: names and counts only. */
 export interface OldScoutsWorkspace {

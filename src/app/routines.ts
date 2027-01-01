@@ -70,7 +70,19 @@ export interface RoutinesDeps {
   tell?(house: string, to: RoutineMember, text: string): void;
   log(text: string): void;
   now?(): number;
+  /** How long `routine_draft` waits to learn whether its Save card is up before it answers the bot (`CARD_WAIT_MS`). */
+  cardWaitMs?: number;
 }
+
+/** How long a bot's `routine_draft` waits to learn whether its Save card is up: past it, the bot is told it is being posted. */
+export const CARD_WAIT_MS = 10_000;
+
+/**
+ * Whether a Save card is up for the owner, as far as Household knows when it answers the bot: `up` (posted), `not-up`
+ * (nowhere to post it, its messenger refused it, or it closed first), `uncertain` (its messenger may have posted it,
+ * but its answer was lost), `posting` (its post still under way after the wait).
+ */
+export type CardShown = "up" | "not-up" | "uncertain" | "posting";
 
 /** A Save card's state: pending, then what the press did. */
 export type DraftState = { kind: "pending" } | { kind: "saved"; name: string; revision: number } | { kind: "declined" } | { kind: "refused"; why: string };
@@ -361,9 +373,10 @@ export class Routines {
    * one under the form's name. Its bots: those it names, each bound now; none named, the routine's as they are kept
    * (their incarnations, a replaced one staying off), or the proposing bot for a new one. Each proposal gets a new id and
    * its own Save card, in the bot's private place only. A newer draft of the same bot for the same routine replaces its
-   * older one (that card closed). Returns its id.
+   * older one (that card closed). Returns its id, and whether its card is up (`shown`, settled within `cardWaitMs`):
+   * the bot is never told a card waits when it does not.
    */
-  propose(c: PetIdentity, input: { form: RoutineFields; edit?: { id: string; revision: number }; bots?: readonly string[]; from?: string; copied?: string[] }): { draft: string } {
+  propose(c: PetIdentity, input: { form: RoutineFields; edit?: { id: string; revision: number }; bots?: readonly string[]; from?: string; copied?: string[] }): { draft: string; shown: Promise<CardShown> } {
     const live = this.deps.incarnation(c.house, c.pet);
     if (live === undefined || (c.incarnation !== undefined && c.incarnation !== live)) throw new HouseholdError("Only an enabled bot may propose a routine");
     const me: RoutineMember = { name: c.pet, incarnation: live };
@@ -400,13 +413,20 @@ export class Routines {
       return older;
     });
     for (const each of replaced) this.closeCard(each.id);
-    this.ask(c.house, draft, text);
-    return { draft: draft.id };
+    return { draft: draft.id, shown: this.ask(c.house, draft, text) };
   }
 
-  /** The draft's Save card, posted in its bot's private place; Save and Decline act on the draft as it is then. */
-  private ask(house: string, draft: RoutineDraft, text: string): void {
-    if (!this.deps.card) return;
+  /**
+   * The draft's Save card, posted in its bot's private place; Save and Decline act on the draft as it is then. Resolves
+   * to whether it is up (`CardShown`): once it is posted, once it is not (its messenger refused it, nowhere to post it,
+   * closed first), or `posting` after `cardWaitMs`.
+   */
+  private ask(house: string, draft: RoutineDraft, text: string): Promise<CardShown> {
+    if (!this.deps.card) return Promise.resolve("not-up");
+    const { promise, resolve } = Promise.withResolvers<CardShown>();
+    const timer = setTimeout(() => resolve("posting"), this.deps.cardWaitMs ?? CARD_WAIT_MS);
+    timer.unref?.();
+    const settle = (shown: CardShown) => { clearTimeout(timer); resolve(shown); };
     const control = new AbortController();
     this.cards.set(draft.id, { house, control });
     const card: OwnerCard<DraftState> = {
@@ -423,10 +443,17 @@ export class Routines {
         catch (error) { return { kind: "refused", why: error instanceof HouseholdError ? error.message : "it could not be saved" }; }
       },
       cancelledText: () => `${text}\n\n<b>Withdrawn: this proposal was replaced, saved or declined elsewhere, or is no longer valid. Nothing was saved from this card.</b>`,
+      // Up only while this card is still the draft's own, and only once the chat is done with the post: a card closed
+      // (replaced, saved, declined) as it landed, or one its channel lost right after, is not up (GPT F1 review).
+      posted: () => queueMicrotask(() => { if (!control.signal.aborted && this.cards.get(draft.id)?.control === control) settle("up"); }),
+      // A lost answer is not a refusal: the card may be there (`uncertain`), never said to be missing.
+      unposted: (why) => settle(why.problem === "uncertain" ? "uncertain" : "not-up"),
     };
     void this.deps.card(house, draft.bot.name, card, control.signal)
       .catch(() => this.deps.log(`routines ${house}: the Save card of draft ${draft.id} could not be shown`))
-      .finally(() => { if (this.cards.get(draft.id)?.control === control) this.cards.delete(draft.id); });
+      // Ended before it was up (closed, refused): not up. Once it was, this changes nothing.
+      .finally(() => { settle("not-up"); if (this.cards.get(draft.id)?.control === control) this.cards.delete(draft.id); });
+    return promise;
   }
   private closeCard(id: string): void { const card = this.cards.get(id); if (card) { this.cards.delete(id); card.control.abort(); } }
   /** Every Save card of workspace `house` still up closes (the workspace went, or was made again): never read through its records. */
@@ -547,7 +574,7 @@ export class Routines {
       `Name: <code>${html(f.name)}</code>${was && changed("name") ? ` · <i>changed; now:</i> <code>${html(was.name)}</code>` : ""}${taken ? " · ⚠️ a routine with this name exists: saving this is refused" : ""}`,
       `Title: ${html(`${f.emoji ? `${f.emoji} ` : ""}${f.title}`)}${changed("title") || changed("emoji") ? ` · <i>changed; now:</i> ${html(`${was?.emoji ? `${was.emoji} ` : ""}${was?.title ?? ""}`)}` : ""}`,
       `Purpose: ${html(f.purpose)}${now("purpose", html(was?.purpose ?? ""))}`,
-      `Slots: ${slots(f.params)}${now("params", was ? slots(was.params) : "")}`,
+      `Blanks: ${slots(f.params)}${now("params", was ? slots(was.params) : "")}`,
       `🌐 Network: ${html(routineNetworkWords(f.network))}${mark("network")}${now("network", was ? html(routineNetworkWords(was.network)) : "")}`,
       `🔑 Secrets: ${f.secrets.length ? f.secrets.map((name) => `<code>${html(name)}</code>`).join(", ") : "none"}${mark("secrets")}${now("secrets", was ? was.secrets.map(html).join(", ") || "none" : "")}`,
       `Works: privately, ${where(f)}${mark("placement")}${now("placement", was ? where(was) : "")}`,
@@ -555,7 +582,8 @@ export class Routines {
       `Size: ${size(f.size)}${mark("size")}${now("size", size(was?.size))}`,
       `Who may use it: ${members.map((m) => `${title(m.name)}${stateWords[m.state]}`).join(", ") || "no bot"}${removed.length ? ` · <i>taken off:</i> ${removed.map(title).join(", ")}` : ""}`,
     ];
-    const heading = base ? `${title(draft.bot.name)} wants to change routine <code>${html(base.name)}</code> (revision ${base.revision})` : `${title(draft.bot.name)} wants to save a new routine`;
+    // The title is bold: the routine's name as plain words there (code inside bold is refused by Telegram: QA F1).
+    const heading = base ? `${title(draft.bot.name)} wants to change routine ${html(base.name)} (revision ${base.revision})` : `${title(draft.bot.name)} wants to save a new routine`;
     const note = [
       ...(was && changed("task") ? [`The task now:\n<blockquote>${html(was.task)}</blockquote>`] : []),
       `${draft.from ? `Based on scout run ${html(draft.from)}. ` : ""}Every run a bot starts from it still shows you its full Run card, privately.`,
@@ -565,6 +593,14 @@ export class Routines {
     return text;
   }
 }
+
+/** What a bot is told of its proposal's Save card: up, on its way, or not shown (then where its human finds the proposal). */
+const DRAFT_SAID: Record<CardShown, string> = {
+  up: "Your human has a Save card for it; you are told when they save or decline it.",
+  posting: "Household is still posting your human a Save card for it. If it does not arrive, the proposal waits for them in Household's admin, Scouts → Proposed by bots. You are told when they save or decline it.",
+  uncertain: "Household posted your human a Save card for it but could not confirm it arrived. Either way the proposal waits for them in Household's admin, Scouts → Proposed by bots (or house routine drafts). You are told when they save or decline it.",
+  "not-up": "Household could not show your human a Save card for it in the chat. The proposal is kept: tell your human it waits for them in Household's admin, Scouts → Proposed by bots (or house routine drafts). You are told when they save or decline it.",
+};
 
 /** What `routine_draft` takes besides its target (`routine`), source (`from`) and bots: a routine's fields. */
 const DRAFT_FIELDS = ["name", "title", "emoji", "purpose", "task", "params", "network", "secrets", "report", "placement", "cpus", "memoryMiB"];
@@ -601,8 +637,12 @@ export function routineTools(scouts: Pick<Scouts, "routineRun" | "draftSource">,
         const { cpus: _cpus, memoryMiB: _memory, ...rest } = given;
         const form = parseRoutineForm({ ...(base ? fieldsOf(base) : {}), ...fromRun, ...rest, ...size, ...(a.bots !== undefined ? { bots: a.bots } : {}) });
         const { bots, ...fields } = form;
-        const { draft } = routines.propose(c, { form: fields, ...(base ? { edit: { id: base.id, revision: base.revision } } : {}), ...(bots ? { bots } : {}), ...(typeof a.from === "string" ? { from: a.from } : {}), copied });
-        return { draft, status: "waiting_owner", said: "Your human has a Save card for it; you are told when they save or decline it.", ...(source?.left ? { note: `${source.left} secret${source.left === 1 ? "" : "s"} of that run ${source.left === 1 ? "is" : "are"} not available to scouts now and ${source.left === 1 ? "was" : "were"} left out` } : {}) };
+        const { draft, shown } = routines.propose(c, { form: fields, ...(base ? { edit: { id: base.id, revision: base.revision } } : {}), ...(bots ? { bots } : {}), ...(typeof a.from === "string" ? { from: a.from } : {}), copied });
+        // Told only what is so: a card up, one still on its way, one maybe there, or none (the proposal waits in the admin
+        // all the same); and never that it waits once this very proposal is no longer pending (replaced, saved, declined).
+        const card = await shown;
+        if (!routines.draft(c.house, draft)) return { draft, status: "closed", said: "This proposal is no longer waiting: it was replaced by a newer one of yours, or saved, declined or withdrawn already." };
+        return { draft, status: "waiting_owner", said: DRAFT_SAID[card], ...(source?.left ? { note: `${source.left} secret${source.left === 1 ? "" : "s"} of that run ${source.left === 1 ? "is" : "are"} not available to scouts now and ${source.left === 1 ? "was" : "were"} left out` } : {}) };
       }),
   ];
 }

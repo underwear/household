@@ -9,6 +9,7 @@ import type { Paths } from "../../src/infra/paths";
 import { routineApi } from "../../web/scout-api";
 import { form, routesFixture } from "../routines-helpers";
 import { tempDir } from "../helpers";
+import { momentWords } from "../../src/core/when";
 
 /*
  * Parity (AGENTS.md): `house routine` and the admin's Scouts → Routines call one `/api`, the routine router. Both are
@@ -155,4 +156,18 @@ test("C: a data name given twice is refused before anything is rendered or start
   expect(f.started).toEqual([]);
   const { runScouts } = await import("../../src/cli/scouts");
   await expect(runScouts(paths, "scout", ["run", "work"], { open: true, task: "x", "value-file": [`ref=${one}`, `ref=${two}`] })).rejects.toThrow("--value-file: the name ref is given twice");
+});
+
+test("QA m2: show says a routine's last run as Household writes moments (date, time, zone), never a bare ISO stamp", async () => {
+  const { f, paths, said, dir } = await both();
+  const file = join(dir, "find.yaml");
+  writeFileSync(file, "name: find\ntitle: Find\npurpose: Find a thing.\ntask: Find {note}.\nparams:\n  note: { type: text, maxLength: 40 }\nnetwork: open\nbots: [assistant]\n");
+  await runRoutines(paths, "routine", ["add", "work"], { file });
+  const routine = f.routines.get("work", "find")!;
+  const at = Date.parse("2027-01-01T18:18:22.936Z");
+  f.runs.push({ id: "scout-last", house: "work", scout: "scout", parent: "assistant", task: "Find x.", report: "owner", status: "done", outcome: "success", createdAt: at, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], fromRoutine: { id: routine.id, name: "find", revision: 1 }, definition: { name: "scout", description: "", instructions: "", capabilities: [], agent: "a", key: "k", resources: { cpus: 2, memoryMiB: 2048 } } } as never);
+  said.length = 0;
+  await runRoutines(paths, "routine", ["show", "work", "find"], {});
+  expect(said[0]).toBe(`# routine find, revision 1 (${routine.id}); runs: 1, last ${momentWords(at)}`);
+  expect(said[0]).toMatch(/last \d{1,2} Jan 2027, \d{2}:\d{2} UTC/);
 });

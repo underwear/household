@@ -342,3 +342,17 @@ test("the owner's scout secret typed in a private place is confirmed there: the 
   answer("yes");
   expect(await giving).toEqual({ status: "given" });
 });
+
+test("QA m6 review: a scout's last message keeps what it is written in: its channel's HTML as such, a plain parent_send (or an unmarked reply) as plain", async () => {
+  const { runView } = await import("../../src/app/scout-routes");
+  const f = fixture();
+  f.scouts.recordReply(self, '<a href="https://example.org/ticket/42">Book here</a>', "html");
+  expect(runView(f.scouts.list("work")[0]!)).toMatchObject({ report: '<a href="https://example.org/ticket/42">Book here</a>', reportFormat: "html" });
+  f.scouts.recordReply(self, "**Markdown** <b>literal</b>");
+  expect(f.scouts.list("work")[0]!.reportFormat).toBeUndefined();
+  f.scouts.recordReply(self, "<b>again</b>", "html");
+  await f.scouts.parentSend(self, "Use the literal string <b>A&amp;B</b>");
+  expect(f.scouts.list("work")[0]).toMatchObject({ reportText: "Use the literal string <b>A&amp;B</b>" });
+  expect(f.scouts.list("work")[0]!.reportFormat).toBeUndefined();
+  expect(runView(f.scouts.list("work")[0]!)).not.toHaveProperty("reportFormat");
+});
