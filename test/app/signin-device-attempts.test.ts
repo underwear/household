@@ -6,7 +6,7 @@ import type { CodeFlowCall } from "../../src/app/signin-attempts";
 import { DEVICE_PAGE } from "../../src/plugins/codex-chatgpt/facts";
 import { storeText } from "../plugins/codex-chatgpt-kit";
 import { CODEX_FACTS } from "./codex-source";
-import { attemptsOf, dispatched, folderOf, reconcileLives, rig } from "./signin-kit";
+import { attemptsOf, dispatched, drainLeases, folderOf, reconcileLives, rig } from "./signin-kit";
 
 /*
  * Core's device mode of a sign-in attempt (P6.9), on the ChatGPT source's shipped facts over a real household.yaml and
@@ -430,3 +430,71 @@ for (const mode of ["missing", "truncated", "removed"] as const) {
     expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("incomplete");
   });
 }
+
+// ---- P6.9 round 3 M1 (GPT): the same refresh token beside another access token -------------------------------------
+
+for (const mode of ["same", "rotated", "different", "format"] as const) {
+  test(`r3 M1 (${mode}): a restart ${mode === "different" ? "drops a candidate a real replacement (another credential) superseded" : mode === "format" ? "rebases a candidate over its base only reformatted" : "never installs an expired candidate over a newer file saved from outside with the same refresh token: both kept, withheld for repair"}`, async () => {
+    const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+    const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+    const dir = join(r.root, "k"), path = join(dir, "auth.json"), candidate = join(dir, ".household-candidate", "auth.json");
+    mkdirSync(dir, { recursive: true });
+    const now = Date.now(), h = 3_600_000;
+    const file = (at: number, expires: number, refresh = "refresh-fake-1") => storeText({ issuedAt: now + at * h, lastRefreshAt: now + at * h, expiresAt: now + expires * h, account: ACCOUNT, refresh });
+    const old = file(-24, -8);
+    // The candidate, issued eight hours ago, ran out an hour ago (Household stopped meanwhile).
+    const stale = file(-8, -1, mode === "same" ? undefined : "rotated-fake");
+    const newer = mode === "format" ? JSON.stringify(JSON.parse(old)) : file(-2, 220, mode === "different" ? "different-fake" : undefined);
+    writeFileSync(path, old, { mode: 0o600 });
+    await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+    await reconcileLives(r);
+    const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, old);
+    expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, stale, lease)).toBeUndefined();
+    lease.end();
+    // Saved from outside while Household was stopped.
+    writeFileSync(path, newer);
+    const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+    await next.commits.recover(next.def);
+    await reconcileLives(next);
+    const life = next.lives.of(CODEX_FACTS.id, "k")!;
+    const check = next.keys.verifyLease(CODEX_FACTS.id, "k", life.id, drainLeases()) as { end(): void } | undefined;
+    check?.end();
+    expect(readFileSync(path, "utf8")).toBe(newer);
+    if (mode === "format") {
+      // Its base only reformatted: the candidate still renews it, pending and eligible for its check.
+      expect([life.withheld, check !== undefined, readFileSync(candidate, "utf8") === stale]).toEqual(["pending", true, true]);
+    } else if (mode === "different") {
+      // A real replacement: the candidate goes, the replacement is served.
+      expect([life.withheld, check, existsSync(candidate)]).toEqual([undefined, undefined, false]);
+    } else {
+      // Freshness unresolvable from the refresh token alone: neither lost, neither chosen, no check issued.
+      expect([life.withheld, check, readFileSync(candidate, "utf8") === stale]).toEqual(["incomplete", undefined, true]);
+      const again = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+      await again.commits.recover(again.def);
+      await reconcileLives(again);
+      expect([again.lives.of(CODEX_FACTS.id, "k")!.withheld, readFileSync(path, "utf8") === newer, readFileSync(candidate, "utf8") === stale]).toEqual(["incomplete", true, true]);
+    }
+  });
+}
+
+test("r3 M1 (live): a file saved from outside during the exchange with the same refresh token and another access token keeps the rotation beside it for repair, never rebased over it", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const dir = join(r.root, "k"), path = join(dir, "auth.json");
+  mkdirSync(dir, { recursive: true });
+  const old = storeText({ expiresAt: Date.now() - 1e5, account: ACCOUNT });
+  const fresh = storeText({ expiresAt: Date.now() + 9e8, account: ACCOUNT, refresh: "rotated-fake" });
+  const outside = storeText({ expiresAt: Date.now() + 8e8, account: ACCOUNT });
+  writeFileSync(path, old, { mode: 0o600 });
+  await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+  await reconcileLives(r);
+  const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, old);
+  writeFileSync(path, outside);
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, fresh, lease)).toBe("conflict");
+  const { sha256Hex } = await import("../../src/infra/plain-folder");
+  await expect(r.keys.promote(CODEX_FACTS.id, "k", id, sha256Hex(fresh), { account: ACCOUNT }, lease)).rejects.toThrow();
+  lease.end();
+  expect(readFileSync(path, "utf8")).toBe(outside);
+  expect(readFileSync(join(dir, ".household-candidate", "auth.json"), "utf8")).toBe(fresh);
+  expect(r.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("incomplete");
+});

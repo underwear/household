@@ -6,7 +6,7 @@ import type { EditOptions } from "../infra/config-store";
 import { listPlainFolder, plainEntryKind, RenamedNotSynced, sha256Hex } from "../infra/plain-folder";
 import { CANDIDATE, DESCRIPTOR, DISPOSAL_PREFIX, listDisposals, MANIFEST, parseManifest, removeDisposal, STAGE, VERDICT, type CommitManifest, type KeyFolder } from "../infra/signin-folders";
 import type { Fence, FencePermit, SigninFences } from "./signin-fences";
-import { credentialDigest, type SigninKeys, type SigninStoreDef } from "./signin-keys";
+import { credentialDigest, signinDigest, type SigninKeys, type SigninStoreDef } from "./signin-keys";
 import type { StoreKey, Withheld } from "./signin-lives";
 import type { SaveOp } from "./signin-saves";
 
@@ -347,15 +347,19 @@ export class SigninCommits {
     // to another account) and by credential, never bytes (H-A):
     // - a complete sign-in of the key's current account with another credential than the candidate's base, or of another
     //   account than the candidate was for: a real replacement; the candidate and any verdict go;
-    // - the candidate's own base reformatted (the same credential): the candidate still renews it, its base moved there;
-    // - anything else (half a file, no conclusive read, an older descriptor without its base's credential): both kept,
-    //   the key withheld for repair (`withheld`: incomplete), neither installed.
+    // - the candidate's own base reformatted (the same sign-in: its credential and what it serves, r3 M1): the candidate
+    //   still renews it, its base moved there;
+    // - anything else (half a file, no conclusive read, an older descriptor without its base's credential or sign-in, the
+    //   same credential beside another access token: a file saved from outside whose freshness against the candidate
+    //   nothing here can tell): both kept, the key withheld for repair (`withheld`: incomplete), neither installed, the
+    //   newer of the two never lost.
     const current = await this.currentAccount(def, key);
     if (current === undefined || !(await this.keys.completeSignin(def, folder, live.text, current))) return "done";
     const liveCredential = credentialDigest(def.facts, live.text);
     if (def.facts.credential !== undefined && current === descriptor.account) {
       if (descriptor.baseCredential === undefined || liveCredential === undefined) return "done";
       if (liveCredential === descriptor.baseCredential) {
+        if (descriptor.baseSignin === undefined || signinDigest(def.facts, live.text) !== descriptor.baseSignin) return "done";
         if (!foreign) await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, base: live.digest }));
         return "done";
       }

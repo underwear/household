@@ -42,6 +42,8 @@ interface ExchangeHolder {
   input?: string;
   /** The digest of that input's credential (`SigninFacts.credential`, H-A): the same sign-in reformatted is no change. */
   inputCredential?: string;
+  /** The digest of that input's sign-in (`signinDigest`, r3 M1): its access token changed beside the same credential is a change. */
+  inputSignin?: string;
 }
 interface VerifyHolder { kind: "verify"; id: string; lease: LeaseToken; life: string; marker: string; candidate: string; end(): void }
 interface AttemptHolder { kind: "attempt"; id: string; attempt: string }
@@ -333,7 +335,10 @@ export class SigninKeys {
           const credential = credentialDigest(facts, stdin ?? "");
           if (credential === undefined) delete holder.inputCredential;
           else holder.inputCredential = credential;
-        } else { delete holder.input; delete holder.inputCredential; }
+          const signin = signinDigest(facts, stdin ?? "");
+          if (signin === undefined) delete holder.inputSignin;
+          else holder.inputSignin = signin;
+        } else { delete holder.input; delete holder.inputCredential; delete holder.inputSignin; }
         mine = true;
         return true;
       },
@@ -342,6 +347,7 @@ export class SigninKeys {
         holder.state = "provisional";
         delete holder.input;
         delete holder.inputCredential;
+        delete holder.inputSignin;
         mine = false;
         // Taken back: whoever waits (a sign-in's reservation) is woken, and ends the provisional lease now (m3).
         this.wake(source, key);
@@ -452,10 +458,13 @@ export class SigninKeys {
       const account = marker.slice(def.facts.marker.prefix.length);
       const baseDigest = base?.digest ?? holder.input!;
       const baseCredential = base ? credentialDigest(def.facts, base.text) : holder.inputCredential;
-      // Not the file its exchange went out with (H3), decided by credential, never bytes (H-A): the same credential
-      // reformatted or rewritten goes on; a complete sign-in of the key's account with another credential (one saved
-      // meanwhile from outside) is kept and the rotation discarded (said by the caller, nothing of either file in the
-      // words); anything else (half a file, another account's) keeps the rotation beside it for repair, neither chosen.
+      const baseSignin = base ? signinDigest(def.facts, base.text) : holder.inputSignin;
+      // Not the file its exchange went out with (H3), decided by credential, never bytes (H-A): the same sign-in (its
+      // credential and what it serves, r3 M1) reformatted or rewritten goes on; a complete sign-in of the key's account
+      // with another credential (one saved meanwhile from outside) is kept and the rotation discarded (said by the caller,
+      // nothing of either file in the words); anything else (half a file, another account's, or the same credential beside
+      // another access token, whose freshness against the rotation nothing here can tell) keeps the rotation beside it for
+      // repair, neither chosen, neither lost.
       let conflict = base === undefined;
       if (base !== undefined && holder.input !== undefined && base.digest !== holder.input) {
         const same = baseCredential !== undefined && baseCredential === holder.inputCredential;
@@ -463,16 +472,16 @@ export class SigninKeys {
           if (def.facts.credential === undefined) return "changed";
           if (baseCredential !== undefined && (await this.completeSignin(def, folder, base.text, account))) return "changed";
           conflict = true;
-        }
+        } else if (baseSignin === undefined || baseSignin !== holder.inputSignin) conflict = true;
       }
       if ((await folder.kind([CANDIDATE])) !== "absent") throw new HouseholdError(`key '${key}': a candidate waits already`);
       const candidate = sha256Hex(text);
       this.deps.lives.bump(source, key, conflict ? "incomplete" : "pending");
       if (!conflict) this.notePending(source, key, candidate);
-      const expected = { v: 1, base: baseDigest, candidate, account, ...(baseCredential === undefined ? {} : { baseCredential }), ...(conflict ? { conflict: true as const } : {}) };
+      const expected = { v: 1, base: baseDigest, candidate, account, ...(baseCredential === undefined ? {} : { baseCredential }), ...(baseSignin === undefined ? {} : { baseSignin }), ...(conflict ? { conflict: true as const } : {}) };
       const descriptor = JSON.stringify(expected);
       // The descriptor read back is this one, every field of it.
-      const isOurs = (there: CandidateDescriptor | undefined) => there !== undefined && there.base === expected.base && there.candidate === candidate && there.account === account && there.baseCredential === expected.baseCredential && (there.conflict === true) === conflict;
+      const isOurs = (there: CandidateDescriptor | undefined) => there !== undefined && there.base === expected.base && there.candidate === candidate && there.account === account && there.baseCredential === expected.baseCredential && there.baseSignin === expected.baseSignin && (there.conflict === true) === conflict;
       // A write renamed into place whose folder's sync failed is written (m3): taken as done, never retried as missing.
       const landed = async (write: () => Promise<unknown>) => { try { await write(); } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; } };
       try {
@@ -709,6 +718,17 @@ class Undecided extends Error {}
 /** Ends lease `lease` (core's drain lease: its `end`). */
 function endOf(lease: LeaseToken): void {
   try { (lease as { end?: () => void }).end?.(); } catch { /* ended as far as it can be */ }
+}
+
+/**
+ * The digest of the sign-in canonical file `text` holds as its source parses it (P6.9 r3 M1): what the gateway serves of
+ * it (`SigninFacts.published`) and its credential together, or undefined when either is missing. The same sign-in only
+ * reformatted keeps it; an access token changed beside the same refresh token (a file saved from outside) does not.
+ */
+export function signinDigest(facts: Pick<SigninFacts, "published" | "credential">, text: string): string | undefined {
+  let published: string | undefined, credential: string | undefined;
+  try { published = facts.published?.(text); credential = facts.credential?.(text); } catch { return undefined; }
+  return typeof published === "string" && published.length > 0 && typeof credential === "string" && credential.length > 0 ? sha256Hex(JSON.stringify([published, credential])) : undefined;
 }
 
 /** The digest of the credential canonical file `text` carries (`SigninFacts.credential`), or undefined. */
