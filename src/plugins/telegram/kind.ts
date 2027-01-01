@@ -27,8 +27,10 @@ export const telegram: PlatformSpec = {
 const TOKEN_FIELD = { key: "token", label: "Bot token", mono: true, wide: true as const, secret: true as const, issued: true as const, placeholder: "123456789:AAH4x…from @BotFather" };
 const REPLY_FORMAT = {
   name: "telegram-html",
-  markup: "html" as const,
   instructions: 'reply text uses Telegram HTML by default, not Markdown. Use <b>bold</b>, <i>italic</i>, <code>inline code</code>, <pre>multiline code or keys</pre>, <a href="https://example.com">link</a>, <blockquote>quote</blockquote>. Escape literal & as &amp;, < as &lt;, > as &gt;, including inside code/pre. Use newlines, not <br>; no Markdown fences, headings, tables or paragraph tags. Buttons and send_file captions are plain text.',
+  // Its regular replies are HTML (a rich reply is Markdown): Household reads them back as such. After its instructions,
+  // in the order a header writes a reply format.
+  markup: "html" as const,
 };
 
 /** `telegram-private`: a private chat of the owner with the house's bot, in Threaded Mode. */
