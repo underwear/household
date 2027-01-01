@@ -668,7 +668,7 @@
   },
   {
    "name": "routine_run",
-   "description": "Start one of your human's saved routines (the scouts tool lists those you may use, with their slots). Household fills your params into its task and asks exactly as scout_spawn would: your human sees the full Run card, with the routine named on top, privately, and presses Run. params: a value for each slot ({date: \"2027-01-05\"}). values, report, place, placement as scout_spawn takes them.",
+   "description": "Start one of your human's saved routines (the scouts tool lists those you may use, with their slots). Household fills your params into its task and asks exactly as scout_spawn would: your human sees the full Run card, with the routine named on top, privately. A routine's scout works and reports only in your private chat with your human (or the web chat), never in a group. params: a value for each slot ({date: \"2027-01-05\"}). values, report and placement as scout_spawn takes them.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -692,9 +692,6 @@
        "owner"
       ]
      },
-     "place": {
-      "type": "string"
-     },
      "placement": {
       "type": "string",
       "enum": [
@@ -710,7 +707,7 @@
   },
   {
    "name": "routine_draft",
-   "description": "Propose a routine (a saved scout brief) for your human to save, or a change to one you may use (routine: its name). Your human gets a Save card, privately; nothing is saved until they press Save. from: a run of yours that is done with success, whose network, secrets, report, placement and size are the defaults. task: the brief with {slot} where each run's value goes (at most 10 lines, 1000 characters besides slots); params: each slot's type and domain: {type: \"choice\", values: [...]}, {type: \"number\", min, max, decimals}, {type: \"date\", from, to} (days from today), {type: \"yesno\"}, {type: \"text\", maxLength}. Returns the draft's id.",
+   "description": "Propose a routine (a saved scout brief) for your human to save, or a change to one you may use (routine: its name). Your human gets a Save card, privately; nothing is saved until they press Save. from: a run of yours that is done with success, whose network, secrets, report, placement and size are the defaults. task: the brief with {slot} where each run's value goes (at most 10 lines, 1000 characters besides slots); params: each slot's type and domain: {type: \"choice\", values: [...]}, {type: \"number\", min, max, decimals}, {type: \"date\", from, to} (days from today), {type: \"yesno\"}, {type: \"text\", maxLength}. bots: who may use it (left out: as the routine lists them now, or you for a new one). Returns the draft's id.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
