@@ -10,6 +10,7 @@ import { parseOutboundOrigins } from "../../src/core/outbound";
 import type { House } from "../../src/core/household";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { EventLog } from "../../src/infra/event-log";
+import type { OutboundIO } from "../../src/app/plugin-net";
 import { tempDir } from "../helpers";
 import { describe } from "../../src/plugins/slack/daemon.ts";
 import { slackAppTokenCheck, slackTokenCheck } from "../../src/plugins/slack/kind.ts";
@@ -156,7 +157,7 @@ export const slackOrigins = (port: number, socketPort = port) => parseOutboundOr
  * `kv` (Household's key-value records); and a channel registry with it attached (core's kinds and its own). `log`: the
  * host's lines.
  */
-export async function slackHost(port: number, options: { socketPort?: number; kv?: SqliteStore; houses?: () => readonly House[]; log?: string[]; events?: EventLog; timeouts?: ConstructorParameters<typeof PluginHost>[0]["timeouts"]; redact?: (text: string) => string } = {}) {
+export async function slackHost(port: number, options: { socketPort?: number; kv?: SqliteStore; houses?: () => readonly House[]; log?: string[]; events?: EventLog; timeouts?: ConstructorParameters<typeof PluginHost>[0]["timeouts"]; redact?: (text: string) => string; outbound?: Partial<OutboundIO> } = {}) {
   const stateDir = tempDir();
   const lines = options.log ?? [];
   const events = options.events;
@@ -167,7 +168,7 @@ export async function slackHost(port: number, options: { socketPort?: number; kv
     coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }), houses: options.houses ?? (() => []), ports: new PortBook(new Set()),
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     kv: options.kv ?? new SqliteStore(":memory:"),
-    outbound: { origins: slackOrigins(port, options.socketPort) },
+    outbound: { origins: slackOrigins(port, options.socketPort), ...options.outbound },
     ...(options.timeouts ? { timeouts: options.timeouts } : {}),
   });
   host.discover();

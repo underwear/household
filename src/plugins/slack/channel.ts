@@ -12,10 +12,14 @@ const MAX_FILE = 20 * 1024 * 1024;
 /** The statuses `fetch` follows; Slack's file URLs are fetched without following them. A download's cap is MAX_FILE's
  * own check below, the transport's (`maxBytes`) above it by more than a read brings at once. */
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
-/** A file's download or upload that got no answer: why, as `ctx.net` said it, when it did (a host and at most a code, never the URL). */
-const failedFile = (what: "download" | "upload", error: unknown, url: URL) => {
+/**
+ * A file's download or upload that got no answer: why, as `ctx.net` said it, when it did (a host and at most a code,
+ * never the URL), in words Household passes on as they are (`lib.userError`: safe, rebuilt from known parts). A download
+ * that failed so is tried again by core as ever (only `DownloadRefused` is for good).
+ */
+const failedFile = (lib: PluginLib, what: "download" | "upload", error: unknown, url: URL) => {
   const reason = netReason(error, hostOf(url));
-  return new Error(`Slack file ${what} failed${reason ? ` (${reason})` : ""}`);
+  return reason ? lib.userError(`Slack file ${what} failed (${reason})`) : new Error(`Slack file ${what} failed`);
 };
 /** A notice of Household's as Slack shows it: its heading, then its text (HTML or plain) in Slack's markup. */
 const noticeText = (text: string, format?: "plain" | "html") => `🏠 *Household*\n${format === "html" ? slackHtml(slackCommandsHtml(text)) : slackCommandsPlain(escapeSlack(text))}`;
@@ -295,7 +299,7 @@ export class SlackChannel implements Channel {
     if (!file || (file.size ?? 0) > MAX_FILE) throw new this.lib.DownloadRefused("Slack file is missing or larger than 20 MB");
     const url = new URL(file.url_private_download ?? file.url_private ?? "https://invalid.invalid");
     if (url.protocol !== "https:" || url.hostname !== "files.slack.com" || url.username || url.password || url.port) throw new this.lib.DownloadRefused("Slack file URL is not trusted");
-    const response = await this.bot.transport.fetch(url, { headers: { Authorization: `Bearer ${this.bot.options.token}` }, signal, timeoutMs: 30_000, maxBytes: MAX_FILE + 1024 * 1024 }).catch((error: unknown) => { throw failedFile("download", error, url); });
+    const response = await this.bot.transport.fetch(url, { headers: { Authorization: `Bearer ${this.bot.options.token}` }, signal, timeoutMs: 30_000, maxBytes: MAX_FILE + 1024 * 1024 }).catch((error: unknown) => { throw failedFile(this.lib, "download", error, url); });
     // A redirect is never followed (the token would go with it): it fails as an unreachable file does.
     if (REDIRECTS.has(response.status)) { await response.body?.cancel().catch(() => {}); throw new Error("Slack file download failed"); }
     if (!response.ok || !response.body) throw new this.lib.DownloadRefused("Slack file download was refused");
@@ -317,7 +321,7 @@ export class SlackChannel implements Channel {
     if (url.protocol !== "https:" || url.hostname !== "files.slack.com" || url.username || url.password || url.port) throw new Error("Slack upload URL is not trusted");
     this.bot.uploadingTo(url.hostname);
     // The upload URL is authorized by itself: no token goes with it, and a redirect is not followed (it fails).
-    const response = await this.bot.transport.fetch(url, { method: "POST", body: new Blob([attachment.bytes as BlobPart]), ...(signal ? { signal } : {}), timeoutMs: 60_000 }).catch((error: unknown) => { throw failedFile("upload", error, url); });
+    const response = await this.bot.transport.fetch(url, { method: "POST", body: new Blob([attachment.bytes as BlobPart]), ...(signal ? { signal } : {}), timeoutMs: 60_000 }).catch((error: unknown) => { throw failedFile(this.lib, "upload", error, url); });
     if (!response.ok) { await response.body?.cancel().catch(() => {}); throw new Error("Slack file upload failed"); }
     await this.bot.api.call("files.completeUploadExternal", { files: [{ id: upload.file_id, title: attachment.name }], channel_id: this.chat, ...where, initial_comment: escapeSlack(`${place.title}${attachment.caption ? `: ${attachment.caption}` : ""}`) });
     return `${this.prefix}.file.${upload.file_id}` as PostRef;

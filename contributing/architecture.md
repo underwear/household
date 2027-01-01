@@ -1295,7 +1295,10 @@ fake Slack (`bunTransport` in `test/plugins/slack-kit.ts`). `test/fixtures/slack
 of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them. A call, socket or file
 transfer that gets no answer says why as Telegram's does: `ctx.net`'s words rebuilt from known parts (`netReason` in
 `api.ts`: the host the client dialed, a transport code from an allow-list or a bounded number, never the failure's own
-text), in the error a bot or the owner reads (code `request_failed` kept), the channel's problem and its log line.
+text), in the error a bot or the owner reads (code `request_failed` kept; "could not be reached" only when nothing was
+sent, else "connection lost" or "no answer in time, so it may or may not have gone through", as Telegram words it), the
+channel's problem and its log line; a body that fails as it is read (a reset after the head, the size cap) says why as
+well, and a file transfer's words are a `lib.userError`, so the host passes them to its caller.
 
 The flow of a message:
 

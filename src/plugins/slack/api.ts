@@ -26,12 +26,22 @@ export interface SlackError extends Error {
 
 /**
  * A SlackError of `code`: `lib.userError`'s, with the code it carries. One that got no answer and knows why (`reason`)
- * says so rather than that Slack refused it: "Slack could not be reached (request_failed): could not reach slack.com (ECONNRESET)".
+ * says so rather than that Slack refused it, in Telegram's words for the same: one that never reached Slack (`postFailure`
+ * "unreachable") "Slack could not be reached (request_failed): could not reach slack.com: its name does not resolve";
+ * one that may have (a reset, a time-out after it was sent) "Slack call failed (request_failed): connection lost, so it
+ * may or may not have gone through (could not reach slack.com (ECONNRESET))", or "no answer in time, …".
  */
 export const slackError = (lib: Pick<PluginLib, "userError">, code: string, postFailure?: "unreachable" | "uncertain" | "refused", reason?: string): SlackError =>
-  Object.assign(lib.userError(reason ? `Slack could not be reached (${code}): ${reason}` : `Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`), {
+  Object.assign(lib.userError(reason ? noAnswerWords(code, reason, postFailure) : `Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`), {
     slack: true as const, code, ...(postFailure ? { postFailure } : {}), ...(reason ? { reason } : {}),
   });
+
+/** A call that got no answer, with why (`reason`): whether it can have reached Slack said as a post's outcome is. */
+function noAnswerWords(code: string, reason: string, postFailure: "unreachable" | "uncertain" | "refused" | undefined): string {
+  if (postFailure === "unreachable") return `Slack could not be reached (${code}): ${reason}`;
+  const how = /took longer than/.test(reason) ? "no answer in time" : "connection lost";
+  return `Slack call failed (${code}): ${how}, so it may or may not have gone through (${reason})`;
+}
 
 /** Error codes of the connection a reason may carry: the transport's and TLS's own, never one an upstream made up. */
 const TRANSPORT_CODES = new Set([
@@ -150,7 +160,14 @@ export async function slackCall(transport: SlackTransport, base: string, token: 
       return seconds === undefined ? { kind: "rate-limited" } : { kind: "rate-limited", retryAfter: seconds };
     }
     if (response.status !== 200) { await response.body?.cancel().catch(() => {}); return { kind: "http" }; }
-    const text = await response.text();
+    let text: string;
+    // Its body failing as it is read (a reset, the time, the size cap): no answer after all, with why when `ctx.net`
+    // said it (the request was sent: it may have reached Slack); anything else is an answer that could not be read.
+    try { text = await response.text(); }
+    catch (error) {
+      const reason = netReason(error, hostOf(`${base}${method}`));
+      return reason === undefined ? { kind: "broken" } : { kind: "request", reason };
+    }
     let data: unknown;
     try { data = JSON.parse(text); } catch { data = { ok: false, error: text }; }
     // The SDK failed on an answer that is not an object (null, a string); an array it read as a refusal.

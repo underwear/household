@@ -8,8 +8,11 @@ import { SlackBot } from "../../src/plugins/slack/bot.ts";
 import { SlackChannel } from "../../src/plugins/slack/channel.ts";
 import { SlackSocketMode, SlackSocketUnavailable } from "../../src/plugins/slack/socket.ts";
 import { netTransport, type SlackTransport } from "../../src/plugins/slack/transport.ts";
+import { channelKey, type ChannelConfig } from "../../src/core/channels";
+import type { House } from "../../src/core/household";
 import { waitFor } from "../helpers";
-import { botOptions, testRuntime } from "./slack-kit";
+import { fakeSlack } from "./slack-fake";
+import { botOptions, slackHost, testRuntime } from "./slack-kit";
 
 /*
  * A Slack call, socket or file that gets no answer says why, in `ctx.net`'s own words rebuilt from known parts (the host
@@ -90,8 +93,12 @@ test("ctx.net's words are rebuilt with the dialed host: a code from the allow-li
 test("a Web API call that gets no answer says why in ctx.net's words, keeps its code and how a post failed, and never the token", async () => {
   const reset = await failure(new SlackWebApi(BOT, testRuntime({ transport: ctxNet({}) })).call("chat.postMessage", { channel: "D1", text: "hi" }));
   expect(isSlackError(reset)).toBe(true);
-  expect(reset.message).toBe("Slack could not be reached (request_failed): could not reach slack.com (ECONNRESET)");
+  // A reset after it was sent: it may have gone through (review m3), never "could not be reached".
+  expect(reset.message).toBe("Slack call failed (request_failed): connection lost, so it may or may not have gone through (could not reach slack.com (ECONNRESET))");
   expect(reset).toMatchObject({ code: "request_failed", reason: "could not reach slack.com (ECONNRESET)", postFailure: "uncertain" });
+  const slow = await failure(new SlackWebApi(BOT, testRuntime({ transport: ctxNet({ fetch: (_target, request) => new Promise<Response>((_, reject) => request.signal?.addEventListener("abort", () => reject(request.signal!.reason), { once: true })) }) }), undefined, 200).call("chat.postMessage", { channel: "D1", text: "hi" }));
+  expect(slow.message).toBe("Slack call failed (request_failed): no answer in time, so it may or may not have gone through (could not reach slack.com: the request took longer than 0.2 s)");
+  expect(slow).toMatchObject({ postFailure: "uncertain" });
   const unresolved = await failure(new SlackWebApi(BOT, testRuntime({ transport: ctxNet({ unresolved: true }) })).call("auth.test"));
   expect(unresolved.message).toBe("Slack could not be reached (request_failed): could not reach slack.com: its name does not resolve");
   expect(unresolved).toMatchObject({ code: "request_failed", postFailure: "unreachable" });
@@ -99,7 +106,47 @@ test("a Web API call that gets no answer says why in ctx.net's words, keeps its 
   const raw = await failure(new SlackWebApi(BOT, testRuntime({ transport: { fetch: () => Promise.reject(dialFailure("ECONNRESET")), socket: () => Promise.reject(new Error("no")) } })).call("auth.test"));
   expect(raw.message).toBe("Slack refused the call: request_failed");
   expect((raw as { reason?: string }).reason).toBeUndefined();
-  for (const error of [reset, unresolved, raw]) expect(JSON.stringify([error.message, error.stack, { ...error }])).not.toContain(BOT.slice(5));
+  for (const error of [reset, slow, unresolved, raw]) expect(JSON.stringify([error.message, error.stack, { ...error }])).not.toContain(BOT.slice(5));
+});
+
+/** An answer whose head comes (200) and whose body then fails as `fail` says, or runs past `bytes` (in 1 MiB pieces). */
+const halfAnswer = (options: { reset?: true; bytes?: number }): OutboundDialer["fetch"] => async () => {
+  const piece = new Uint8Array(1024 * 1024).fill(32);
+  let sent = 0;
+  return new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (options.reset) { controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })); return; }
+      if (sent >= (options.bytes ?? 0)) { controller.close(); return; }
+      sent += piece.byteLength;
+      controller.enqueue(piece);
+    },
+  }), { status: 200, headers: { "content-type": "application/json" } });
+};
+
+test("an answer whose body fails as it is read (a reset after its head, the size cap) says why too, as one that may have gone through; never the tokens (review M3)", async () => {
+  const reset = await failure(new SlackWebApi(BOT, testRuntime({ transport: ctxNet({ fetch: halfAnswer({ reset: true }) }) })).call("auth.test"));
+  expect(reset.message).toBe("Slack call failed (request_failed): connection lost, so it may or may not have gone through (could not reach slack.com (ECONNRESET))");
+  expect(reset).toMatchObject({ code: "request_failed", postFailure: "uncertain" });
+  const big = await failure(new SlackWebApi(BOT, testRuntime({ transport: ctxNet({ fetch: halfAnswer({ bytes: 17 * 1024 * 1024 }) }) })).call("conversations.history"));
+  expect(big.message).toBe("Slack call failed (request_failed): connection lost, so it may or may not have gone through (could not read slack.com: its answer is larger than 16777216 bytes)");
+  // A body that is no JSON is still an answer that could not be read: no reason.
+  const garbled = await failure(new SlackWebApi(BOT, testRuntime({ transport: ctxNet({ fetch: async () => new Response("null", { status: 200 }) }) })).call("auth.test"));
+  expect(garbled.message).toBe("Slack refused the call: request_failed");
+
+  // The bot: the network is why, not its tokens or Socket Mode.
+  const logged: string[] = [];
+  const bot = new SlackBot(botOptions({ token: BOT, appToken: APP, state: new Map(), log: { info: (line) => logged.push(line), error: (line) => logged.push(line) }, transport: ctxNet({ fetch: halfAnswer({ reset: true }) }) }));
+  const channel = new SlackChannel(bot, "TTEST:DTEST");
+  channel.start(async () => {});
+  stops.push(() => channel.stop());
+  await waitFor(() => bot.problem() !== undefined, 5_000);
+  expect(bot.problem()).toBe("Slack connection failed (could not reach slack.com (ECONNRESET)); Household tries again every 30 s");
+
+  // Socket Mode's ask for a socket: a failure with why, not a quiet retry.
+  const asking = new SlackSocketMode({ appToken: APP, runtime: testRuntime({ transport: ctxNet({ fetch: halfAnswer({ reset: true }) }) }), timeoutMs: 1_000 });
+  const refused = await failure(asking.start());
+  await asking.disconnect();
+  expect(refused.message).toBe("Slack could not be asked for a Socket Mode connection (could not reach slack.com (ECONNRESET))");
 });
 
 test("Socket Mode says why it could not ask for a socket, or open one, without the socket's URL or its ticket", async () => {
@@ -182,3 +229,30 @@ test("a file download or upload that gets no answer says why, naming the file ho
   expect(upload.message).toBe("Slack file upload failed (could not reach files.slack.com (ECONNRESET))");
   for (const error of [download, upload]) expect(JSON.stringify([error.message, error.stack])).not.toContain(BOT.slice(5));
 });
+
+test("through the plugin's host, a file transfer's reason reaches its caller, not only the log (review M4)", async () => {
+  const fake = fakeSlack();
+  stops.push(() => fake.stop());
+  // The Web API as the fake answers it; every dial to the file host reset.
+  const dialer: OutboundDialer = {
+    fetch: async (target, request) => {
+      if (target.serverName === "files.slack.com") throw dialFailure("ECONNRESET");
+      const headers = new Headers(request.headers);
+      headers.delete("host");
+      return fetch(`http://127.0.0.1:${target.port}${request.path}`, { method: request.method, headers, body: request.body as BodyInit | null, signal: request.signal });
+    },
+    socket: () => { throw dialFailure("ECONNREFUSED"); },
+  };
+  const lines: string[] = [];
+  const sk = await slackHost(fake.port, { log: lines, outbound: { dialer } });
+  stops.push(() => sk.stop());
+  const dm: ChannelConfig = { kind: "slack-private", chat: "TTEST:DTEST", token: BOT, fields: { appToken: APP }, pets: ["sibling"], default: "sibling" };
+  const house = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [] }, channels: [dm] } as unknown as House;
+  const channel = sk.host.messengers()[0]!.reconcile([{ id: `work/${channelKey(dm)}`, house: house as never, key: channelKey(dm), config: dm }], new Set()).get(`work/${channelKey(dm)}`)!.channel!;
+  const download = await failure(channel.download!({ kind: "document", file: "slack.TTEST.DTEST.file.F0FILE1" as never, size: 1 }, new AbortController().signal));
+  expect(download.message).toBe("Slack file download failed (could not reach files.slack.com (ECONNRESET))");
+  expect(download.name).not.toBe("DownloadRefused"); // tried again by core, as a passing failure
+  const upload = await failure(channel.sendAttachment!({ id: "inbox", kind: "house-inbox", title: "Inbox" }, { kind: "document", name: "a.txt", bytes: new Uint8Array([1]) }));
+  expect(upload.message).toBe("Slack file upload failed (could not reach files.slack.com (ECONNRESET))");
+  expect(JSON.stringify([download.message, upload.message, lines])).not.toContain(BOT.slice(5));
+}, 20_000);
