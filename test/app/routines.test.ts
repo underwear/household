@@ -37,7 +37,7 @@ const busParams = { date: "2027-01-05", time_of_day: "morning", note: "window se
 interface Posted { house: string; pet: string; card: OwnerCard<DraftState>; signal: AbortSignal; resolve: (state: DraftState | undefined) => void }
 
 /** Two workspaces (one with a bot of the same name), bots bound to incarnations the test changes, routines and scouts. */
-function world({ run = true, extra = {}, cards = "up" }: { run?: boolean; extra?: Partial<ScoutDeps>; /** What becomes of each Save card: posted, refused by its messenger, or left on its way. */ cards?: "up" | "refused" | "hanging" } = {}) {
+function world({ run = true, extra = {}, cards = "up" }: { run?: boolean; extra?: Partial<ScoutDeps>; /** What becomes of each Save card: posted, refused by its messenger, or left on its way. */ cards?: "up" | "refused" | "hanging" | "uncertain" | "lost" } = {}) {
   let now = Date.parse("2027-01-01T10:00:00Z");
   const config: Household = { daemon: {}, keys: [], houses: [
     { name: "work", network: { kind: "allowlist", allow: [] }, features: { scouts: true }, scoutAgent: { agent: "codex-app-server", key: "codex" }, secrets: [secret("alsa"), secret("stripe")], resources: { cpus: 16, memoryMiB: 32768 },
@@ -56,6 +56,10 @@ function world({ run = true, extra = {}, cards = "up" }: { run?: boolean; extra?
       // As the chat says it: up once posted; refused by its messenger (not up, and the chat's promise ends undefined).
       if (cards === "up") queueMicrotask(() => card.posted?.({} as never));
       if (cards === "refused") queueMicrotask(() => { card.unposted?.({ problem: "refused", detail: "Invalid Telegram HTML" } as never); resolve(undefined); });
+      // Its messenger's answer lost (a 200 that can't be read): it may be up.
+      if (cards === "uncertain") queueMicrotask(() => { card.unposted?.({ problem: "uncertain", detail: "unreadable answer" } as never); resolve(undefined); });
+      // Posted, then its channel reloaded away at once (chat.ts: posted, then unposted as channel-closed).
+      if (cards === "lost") queueMicrotask(() => { card.posted?.({} as never); card.unposted?.({ problem: "channel-closed", detail: "its channel was reloaded while the card was posted" } as never); resolve(undefined); });
     }),
     cardWaitMs: 50,
     tell: (house, to, text) => { if (incarnation(house, to.name) === to.incarnation) told.push({ house, to: to.name, text }); },
@@ -839,4 +843,30 @@ test("QA m5, m3: a routine run's thread card keeps its routine's line on top, as
   expect(card).toContain("Status: waiting for your Run");
   expect(card).not.toContain("waiting_approval");
   await waiting.scouts.stop();
+});
+
+test("GPT review of the QA fixes, F1: a proposal closed meanwhile is never said to wait; a lost answer says it could not be confirmed; a card lost right after its post is not up", async () => {
+  // Two drafts for the same name at once: the first is replaced by the second before its card is up.
+  const w = world();
+  const draft = routineTools(w.scouts, w.routines).find((t) => t.name === "routine_draft")!;
+  const [first, second] = await Promise.all([draft.call(parent, { ...busForm, name: "twice", title: "One" }), draft.call(parent, { ...busForm, name: "twice", title: "Two" })]).then((answers) => answers.map((each) => JSON.parse(each)));
+  expect(w.routines.drafts("work").map((d) => d.id)).toEqual([second.draft]);
+  expect(first).toEqual({ draft: first.draft, status: "closed", said: "This proposal is no longer waiting: it was replaced by a newer one of yours, or saved, declined or withdrawn already." });
+  expect(second).toMatchObject({ status: "waiting_owner", said: "Your human has a Save card for it; you are told when they save or decline it." });
+  // Saved in the admin while its card is still on its way: closed, never "still posting".
+  const slow = world({ cards: "hanging" });
+  const slowDraft = routineTools(slow.scouts, slow.routines).find((t) => t.name === "routine_draft")!;
+  const pending = slowDraft.call(parent, { ...busForm, name: "saved-meanwhile" });
+  await settle();
+  slow.routines.save("work", slow.routines.drafts("work")[0]!.id);
+  expect(JSON.parse(await pending)).toMatchObject({ status: "closed" });
+  // Its messenger's answer lost: maybe up; said so, and where the proposal waits.
+  const unsure = world({ cards: "uncertain" });
+  const unsureAnswer = JSON.parse(await routineTools(unsure.scouts, unsure.routines).find((t) => t.name === "routine_draft")!.call(parent, { ...busForm, name: "unsure" }));
+  expect(unsureAnswer).toMatchObject({ status: "waiting_owner", said: "Household posted your human a Save card for it but could not confirm it arrived. Either way the proposal waits for them in Household's admin, Scouts → Proposed by bots (or house routine drafts). You are told when they save or decline it." });
+  // Posted, then its channel reloaded away at once: not up.
+  const lost = world({ cards: "lost" });
+  const lostAnswer = JSON.parse(await routineTools(lost.scouts, lost.routines).find((t) => t.name === "routine_draft")!.call(parent, { ...busForm, name: "lost" }));
+  expect(lostAnswer.said).toStartWith("Household could not show your human a Save card for it in the chat.");
+  for (const each of [w, slow, unsure, lost]) await each.scouts.stop();
 });

@@ -79,9 +79,10 @@ export const CARD_WAIT_MS = 10_000;
 
 /**
  * Whether a Save card is up for the owner, as far as Household knows when it answers the bot: `up` (posted), `not-up`
- * (nowhere to post it, its messenger refused it, or it closed first), `posting` (still on its way after the wait).
+ * (nowhere to post it, its messenger refused it, or it closed first), `uncertain` (its messenger may have posted it,
+ * but its answer was lost), `posting` (its post still under way after the wait).
  */
-export type CardShown = "up" | "not-up" | "posting";
+export type CardShown = "up" | "not-up" | "uncertain" | "posting";
 
 /** A Save card's state: pending, then what the press did. */
 export type DraftState = { kind: "pending" } | { kind: "saved"; name: string; revision: number } | { kind: "declined" } | { kind: "refused"; why: string };
@@ -442,8 +443,11 @@ export class Routines {
         catch (error) { return { kind: "refused", why: error instanceof HouseholdError ? error.message : "it could not be saved" }; }
       },
       cancelledText: () => `${text}\n\n<b>Withdrawn: this proposal was replaced, saved or declined elsewhere, or is no longer valid. Nothing was saved from this card.</b>`,
-      posted: () => settle("up"),
-      unposted: () => settle("not-up"),
+      // Up only while this card is still the draft's own, and only once the chat is done with the post: a card closed
+      // (replaced, saved, declined) as it landed, or one its channel lost right after, is not up (GPT F1 review).
+      posted: () => queueMicrotask(() => { if (!control.signal.aborted && this.cards.get(draft.id)?.control === control) settle("up"); }),
+      // A lost answer is not a refusal: the card may be there (`uncertain`), never said to be missing.
+      unposted: (why) => settle(why.problem === "uncertain" ? "uncertain" : "not-up"),
     };
     void this.deps.card(house, draft.bot.name, card, control.signal)
       .catch(() => this.deps.log(`routines ${house}: the Save card of draft ${draft.id} could not be shown`))
@@ -594,6 +598,7 @@ export class Routines {
 const DRAFT_SAID: Record<CardShown, string> = {
   up: "Your human has a Save card for it; you are told when they save or decline it.",
   posting: "Household is still posting your human a Save card for it. If it does not arrive, the proposal waits for them in Household's admin, Scouts → Proposed by bots. You are told when they save or decline it.",
+  uncertain: "Household posted your human a Save card for it but could not confirm it arrived. Either way the proposal waits for them in Household's admin, Scouts → Proposed by bots (or house routine drafts). You are told when they save or decline it.",
   "not-up": "Household could not show your human a Save card for it in the chat. The proposal is kept: tell your human it waits for them in Household's admin, Scouts → Proposed by bots (or house routine drafts). You are told when they save or decline it.",
 };
 
@@ -633,8 +638,11 @@ export function routineTools(scouts: Pick<Scouts, "routineRun" | "draftSource">,
         const form = parseRoutineForm({ ...(base ? fieldsOf(base) : {}), ...fromRun, ...rest, ...size, ...(a.bots !== undefined ? { bots: a.bots } : {}) });
         const { bots, ...fields } = form;
         const { draft, shown } = routines.propose(c, { form: fields, ...(base ? { edit: { id: base.id, revision: base.revision } } : {}), ...(bots ? { bots } : {}), ...(typeof a.from === "string" ? { from: a.from } : {}), copied });
-        // Told only what is so: a card up, one still on its way, or none (the proposal waits in the admin all the same).
-        return { draft, status: "waiting_owner", said: DRAFT_SAID[await shown], ...(source?.left ? { note: `${source.left} secret${source.left === 1 ? "" : "s"} of that run ${source.left === 1 ? "is" : "are"} not available to scouts now and ${source.left === 1 ? "was" : "were"} left out` } : {}) };
+        // Told only what is so: a card up, one still on its way, one maybe there, or none (the proposal waits in the admin
+        // all the same); and never that it waits once this very proposal is no longer pending (replaced, saved, declined).
+        const card = await shown;
+        if (!routines.draft(c.house, draft)) return { draft, status: "closed", said: "This proposal is no longer waiting: it was replaced by a newer one of yours, or saved, declined or withdrawn already." };
+        return { draft, status: "waiting_owner", said: DRAFT_SAID[card], ...(source?.left ? { note: `${source.left} secret${source.left === 1 ? "" : "s"} of that run ${source.left === 1 ? "is" : "are"} not available to scouts now and ${source.left === 1 ? "was" : "were"} left out` } : {}) };
       }),
   ];
 }
