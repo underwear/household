@@ -1489,8 +1489,8 @@ async function cutOff(file: string) {
 test("running the import again after a restore was cut off, refused before it commits, keeps the record of the cut-off one", async () => {
   const { file } = await exported();
   const dest = await cutOff(file);
-  // Run again without --force: refused (it would replace), and the record of the first stays, as it was.
-  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file))).toStartWith("would replace:");
+  // Run again without --force: refused (finishing it is the owner's explicit say), and the record of the first stays.
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file))).toStartWith("a restore stopped midway at ");
   const there = readBackupLock(dest.paths.stateDir);
   expect(there && "state" in there ? there.state.phase?.name : undefined).toBe("committing");
   await expect(backupAtDaemonStart(dest.paths.stateDir, dest.runtime, () => {})).rejects.toThrow("a restore stopped midway at");
@@ -1499,6 +1499,25 @@ test("running the import again after a restore was cut off, refused before it co
   await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, file, { force: true }));
   abandonImport(dest.paths.stateDir, () => {});
   expect(readFileSync(dest.paths.configFile, "utf8")).toBe(dest.before);
+});
+
+test("a restore run again over one cut off right after a move it never recorded keeps that original: an abandon puts it back", async () => {
+  const { file } = await exported();
+  const dest = await cutOff(file);
+  // As if the first restore was cut off right after it moved the config aside, before it recorded that (or wrote the
+  // backup's config): its record says the move was not done, and nothing is at the config's name.
+  const lock = join(dest.paths.stateDir, "backup.lock");
+  const record = JSON.parse(readFileSync(lock, "utf8"));
+  const config = dest.paths.configFile;
+  record.phase.moved = record.phase.moved.map((each: { path: string; aside: string; done?: true }) => (each.path === config ? { path: each.path, aside: each.aside } : each));
+  record.phase.written = record.phase.written.map((each: { path: string; done?: true }) => (each.path === config ? { path: each.path } : each));
+  writeFileSync(lock, JSON.stringify(record));
+  rmSync(config);
+  // Run again, cut off once more: the original stays in the record, and the abandon puts it back.
+  dest.runtime.fail.add("load");
+  await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file, { force: true }));
+  abandonImport(dest.paths.stateDir, () => {});
+  expect(readFileSync(config, "utf8")).toBe(dest.before);
 });
 
 test("a committing lock is never given up but on success: not when saying it failed fails too", async () => {

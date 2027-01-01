@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
 import { BackupLock, clearStaleLock, cutOffRestore, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type ImportPhase, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
@@ -432,8 +432,11 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
   if (!there) throw new HouseholdError("no restore was cut off: nothing to abandon");
   if ("unreadable" in there) {
     if (!yes) throw new HouseholdError(`${file} cannot be read (${there.unreadable}), so what the restore moved aside is not known: nothing can be put back. Run \`house import --abandon --yes\` to clear it anyway, then look for *.bak-* files by hand`);
-    rmSync(file, { force: true });
-    log(`cleared ${file}: nothing was put back; look for *.bak-* files beside the config and the database`);
+    // Kept aside, never deleted: what it holds may still say what the restore moved (read by hand).
+    let aside = `${file}.unreadable-${new Date(now).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
+    for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${aside.replace(/-\d+$/, "")}-${n}`;
+    renameSync(file, aside);
+    log(`cleared ${file} (kept as ${aside}): nothing was put back; look for *.bak-* files beside the config and the database`);
     return;
   }
   const { state } = there;

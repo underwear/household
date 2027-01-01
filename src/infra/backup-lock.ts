@@ -132,7 +132,8 @@ export class BackupLock {
   /**
    * Takes the lock for a `kind` (`mode` as far as it is known). A live one refuses, saying who holds it; one that cannot
    * be read refuses, naming the file. A stale one is taken over: `previous` is its state, for the taker to clean up
-   * after (a VM its holder left paused, what it left staged).
+   * after (a VM its holder left paused, what it left staged). A restore cut off midway is taken over only by an import
+   * (anything else is refused), its record carried in the new lock.
    */
   static acquire(stateDir: string, kind: LockState["kind"], mode: LockState["mode"], options: LockOptions = {}): { lock: BackupLock; previous?: LockState } {
     const now = options.now ?? Date.now;
@@ -151,6 +152,9 @@ export class BackupLock {
         throw new HouseholdError(`${file} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it`);
       }
       if (live(there.state)) return { held: there.state };
+      // A restore cut off midway is only an import's to take up (to finish it, or abandon it): decided here, on the very
+      // record judged, never by a look before.
+      if (there.state.phase?.name === "committing" && kind !== "import") throw new HouseholdError(cutOffRestore(there.state.phase));
       // Its pid there, only its heartbeat old: watched a while first (its holder may have slept; the clock may have jumped).
       if (!there.state.failed && (options.alive ?? pidAlive)(there.state.pid)) {
         Bun.sleepSync(options.settleMs ?? 2 * HEARTBEAT_MS);
@@ -160,10 +164,19 @@ export class BackupLock {
       const stale = there.state;
       return { stale: text, still: () => !live(stale) };
     };
-    const taking = takeLock(file, JSON.stringify(state), judge, now);
+    /**
+     * The record written: a restore cut off midway that this takes over keeps its record in the same write (its phase:
+     * what it moved aside and wrote), so no moment, and no crash, ever leaves a lock without it.
+     */
+    const stateFor = (replaced: string | undefined): LockState => {
+      const there = replaced === undefined ? undefined : parseLock(replaced);
+      const phase = there && "state" in there && there.state.phase?.name === "committing" ? there.state.phase : undefined;
+      return phase ? { ...state, phase } : state;
+    };
+    const taking = takeLock(file, (replaced) => JSON.stringify(stateFor(replaced)), judge, now);
     if ("held" in taking) throw new HouseholdError(`${heldBy(taking.held)}: wait for it to finish (${taking.held.kind === "export" ? `if none runs, this clears once process ${taking.held.pid} ends` : `if none runs, this clears at ${clearsAt(taking.held)}`})`);
     const replaced = taking.replaced === undefined ? undefined : parseLock(taking.replaced);
-    return { lock: new BackupLock(stateDir, state, now), ...(replaced && "state" in replaced ? { previous: replaced.state } : {}) };
+    return { lock: new BackupLock(stateDir, stateFor(taking.replaced), now), ...(replaced && "state" in replaced ? { previous: replaced.state } : {}) };
   }
 
   get state(): Readonly<LockState> { return this.current; }
@@ -202,7 +215,11 @@ export class BackupLock {
    */
   release({ committed = false }: { committed?: boolean } = {}): void {
     this.stop();
-    if (this.current.phase?.name === "committing" && !committed) return;
+    if (this.current.phase?.name === "committing" && !committed) {
+      // Given up unfinished (refused before it went on, say): failed, so it is stale for every reader at once.
+      if (!this.current.failed) try { this.update({ failed: true }); } catch { /* lost already: nothing of it is this holder's */ }
+      return;
+    }
     changeIfOwn(lockFile(this.stateDir), this.owns, undefined);
   }
 

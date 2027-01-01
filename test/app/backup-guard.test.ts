@@ -228,9 +228,12 @@ test("`--abandon` refuses while a restore runs or when none was cut off midway; 
   writeFileSync(join(stateDir, "backup.lock"), "garbage");
   expect(fails(() => abandonImport(stateDir, () => {}))).toStartWith(`${join(stateDir, "backup.lock")} cannot be read (not JSON), so what the restore moved aside is not known`);
   const lines: string[] = [];
-  abandonImport(stateDir, (line) => lines.push(line), { yes: true });
+  abandonImport(stateDir, (line) => lines.push(line), { yes: true, now: T0 });
   expect(readBackupLock(stateDir)).toBeUndefined();
-  expect(lines).toEqual([`cleared ${join(stateDir, "backup.lock")}: nothing was put back; look for *.bak-* files beside the config and the database`]);
+  // Kept aside, never deleted: what it holds may still be read by hand.
+  const kept = join(stateDir, "backup.lock.unreadable-20261103T211507Z");
+  expect(readFileSync(kept, "utf8")).toBe("garbage");
+  expect(lines).toEqual([`cleared ${join(stateDir, "backup.lock")} (kept as ${kept}): nothing was put back; look for *.bak-* files beside the config and the database`]);
 });
 
 test("status and doctor say a backup running, one stopped, and a VM it left paused", () => {

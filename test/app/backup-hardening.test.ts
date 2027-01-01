@@ -17,6 +17,8 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { houseSkillsRoot } from "../../src/infra/house-skills";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { BackupLock, readBackupLock } from "../../src/infra/backup-lock";
+import { refuseStartForBackup } from "../../src/app/backup-guard";
 
 /*
  * The backup, parked-data and import hardening (P6.3d review: H2, H9, the parked index's temporary file): what is read is
@@ -168,3 +170,47 @@ for (const mode of ["drop-index", "drop-rm"]) {
     expect(readdirSync(setup.restoreDir).sort()).toEqual(["parked.json", "unknown-later.bin"]);
   });
 }
+
+// ---- The import journal's takeover (paired-snapshots review H2, H3) ------------------------------------------------
+
+const T0 = Date.parse("2026-11-03T21:15:07.000Z");
+const cutOffPhase = { name: "committing" as const, suffix: "S", at: "t", moved: [{ path: "/config", aside: "/config.bak-S", done: true as const }], written: [{ path: "/config", done: true as const }], homes: [] };
+
+/** A state dir with a restore cut off midway: its lock failed, committing. */
+function cutOffLock() {
+  const stateDir = tempDir();
+  const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive: () => true }).lock;
+  cut.update({ phase: cutOffPhase });
+  cut.fail();
+  return stateDir;
+}
+
+test("a restore cut off midway, taken over, keeps its record in the very write that takes it: a taker that dies at once leaves it", () => {
+  const stateDir = cutOffLock();
+  // An import (a rerun, a forced one, an abandon) takes it over and dies before it writes anything more.
+  const { lock, previous } = BackupLock.acquire(stateDir, "import", "pending", { now: () => T0 });
+  expect(previous?.phase).toEqual(cutOffPhase);
+  expect(lock.state.phase).toEqual(cutOffPhase);
+  const there = readBackupLock(stateDir);
+  expect(there && "state" in there ? there.state.phase : undefined).toEqual(cutOffPhase);
+  // Its process gone: a start is still refused, as after the first.
+  expect(() => refuseStartForBackup(stateDir, T0, () => false)).toThrow("a restore stopped midway at t");
+});
+
+test("only an import takes a restore cut off midway over: anything else is refused by the taking itself, the record kept", () => {
+  for (const kind of ["export", "parked"] as const) {
+    const stateDir = cutOffLock();
+    const before = readFileSync(join(stateDir, "backup.lock"), "utf8");
+    expect(() => BackupLock.acquire(stateDir, kind, "pending", { now: () => T0 })).toThrow("a restore stopped midway at t: run `house import --force <file>` again, or `house import --abandon`");
+    expect(readFileSync(join(stateDir, "backup.lock"), "utf8")).toBe(before);
+  }
+});
+
+test("a taker of a cut-off restore that gives up unfinished leaves its record, failed: stale for every reader at once", () => {
+  const stateDir = cutOffLock();
+  const { lock } = BackupLock.acquire(stateDir, "import", "pending", { now: () => T0 });
+  lock.release();
+  const there = readBackupLock(stateDir);
+  expect(there && "state" in there ? { phase: there.state.phase, failed: there.state.failed } : undefined).toEqual({ phase: cutOffPhase, failed: true });
+  expect(() => refuseStartForBackup(stateDir, T0)).toThrow("a restore stopped midway at t");
+});

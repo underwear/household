@@ -288,8 +288,11 @@ type Committing = Extract<ImportPhase, { name: "committing" }>;
  * it is not of an original; one `prior` had yet to move is this one's original.
  */
 function mergeCutOff(prior: Committing, planned: Committing): Committing {
-  const touched = (path: string) => prior.moved.some((each) => each.path === path && each.done) || prior.written.some((each) => each.path === path && each.done);
-  const moved = [...prior.moved.filter((each) => each.done), ...planned.moved.filter((each) => !touched(each.path))];
+  // Decided by the disk too, as an abandon decides (a move done but not recorded, its record's write failed or cut off):
+  // its aside there is an original, kept in the record so an abandon still puts it back.
+  const priorMoved = prior.moved.filter((each) => each.done || lstatSync(each.aside, { throwIfNoEntry: false })).map((each) => ({ ...each, done: true as const }));
+  const touched = (path: string) => priorMoved.some((each) => each.path === path) || prior.written.some((each) => each.path === path && each.done);
+  const moved = [...priorMoved, ...planned.moved.filter((each) => !touched(each.path))];
   const written = [...prior.written.filter((each) => each.done), ...planned.written.filter((each) => !prior.written.some((done) => done.done && done.path === each.path))];
   const homes = [...prior.homes.filter((each) => each.done), ...planned.homes.filter((each) => !prior.homes.some((done) => done.done && done.path === each.path))];
   return { ...prior, moved, written, homes };
@@ -304,6 +307,9 @@ async function importHeld(
   prior?: Committing,
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
+  // A restore cut off midway is finished only on the owner's explicit say (what it moved aside may already be all of
+  // what would be replaced, so nothing else would ask): its record stays as it is.
+  if (prior && !force) throw new HouseholdError(`a restore stopped midway at ${prior.at}: finish it with \`house import --force <file>\`, or put back what it moved aside with \`house import --abandon\``);
   // A sign-in being saved or checked here (a stage, a candidate: A3): refused before anything changes, whatever --force
   // says. Recovery never promotes, and a restored key of the same name and marker must not meet an unfinished save.
   for (const folder of signinFolders) {
