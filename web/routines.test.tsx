@@ -117,3 +117,30 @@ test("I: the review shows a changed choice list as changed, each choice quoted",
   expect(review).toContain('when: one of: "A", "B, C"');
   expect(review).toContain('now: when: one of: "A, B", "C"');
 });
+
+test("QA m1, m2: the routines list names a secret that needs attention, with what to do (the owner's page), and says the last run as Household writes moments", async () => {
+  const { RoutineList } = await import("./components/routines");
+  const { momentWords } = await import("../src/core/when");
+  const routine: RoutineView = { ...(current as unknown as RoutineView), runs: 2, lastRun: "2027-01-01T18:18:22.936Z", secretProblems: ["scouts may not use bus-key: allow it in Secrets → Scouts may use (house secret scouts work bus-key on)"] };
+  const html = strip(renderToStaticMarkup(<RoutineList house={house} routines={[routine]} start={() => {}} edit={() => {}} remove={() => {}} />));
+  expect(html).toContain("Needs attention: scouts may not use bus-key: allow it in Secrets → Scouts may use (house secret scouts work bus-key on)");
+  expect(html).not.toContain("needs attention: a secret");
+  expect(html).toContain(`last: ${momentWords("2027-01-01T18:18:22.936Z")}`);
+  expect(strip(renderToStaticMarkup(<RoutineList house={house} routines={[{ ...routine, lastRun: undefined, secretProblems: undefined }]} start={() => {}} edit={() => {}} remove={() => {}} />))).toContain("last: never");
+});
+
+test("QA m4: Start labels each blank in words with its {name} beside it, and a date's window in days, as the picker shows them; the editor's preview says the sample values it used", async () => {
+  const { StartRoutineDialog, blankLabel, dateWindowWords, sampleWords } = await import("./components/routines");
+  expect(["time_of_day", "timeOfDay", "passengers", "round-trip", "x"].map(blankLabel)).toEqual(["Time of day", "Time of day", "Passengers", "Round trip", "X"]);
+  expect(dateWindowWords({ from: 0, to: 60 }, "2027-01-01")).toBe("a day from 1 Jan 2027 (today) to 2 Mar 2027");
+  expect([dateWindowWords({}, "2027-01-01"), dateWindowWords({ from: 2 }, "2027-12-31"), dateWindowWords({ to: -1 }, "2027-03-01")]).toEqual(["any day", "a day from 2 Jan 2028 on", "a day up to 28 Feb 2027"]);
+  const routine = { ...(current as unknown as RoutineView), task: "Buses {date}, {time_of_day}, {passengers}, {back}.", params: { date: { type: "date", from: 0, to: 60 }, time_of_day: { type: "choice", values: ["morning", "evening"] }, passengers: { type: "number", min: 1, max: 6, decimals: 0 }, back: { type: "yesno" } }, runs: 0 } as RoutineView;
+  const start = strip(renderToStaticMarkup(<StartRoutineDialog house={house} routine={routine} notify={() => {}} onClose={() => {}} />));
+  expect(start).toMatch(/Time of day Choose… morning evening \{time_of_day\}/);
+  for (const shown of ["Passengers {passengers} · a number from 1 to 6 (whole)", "Date {date} · a day from", "Back ({back})"]) expect([shown, start.includes(shown)]).toEqual([shown, true]);
+  expect(start).not.toContain("YYYY-MM-DD");
+  expect(sampleWords({ date: "2027-01-01", time_of_day: "morning", passengers: 1, back: false })).toBe("date = 2027-01-01 · time_of_day = morning · passengers = 1 · back = no");
+  const editor = strip(renderToStaticMarkup(<RoutineEditor house={house} routine={routine} onClose={() => {}} save={async () => {}} />));
+  expect(editor).toMatch(/Sample values: date = \d{4}-\d{2}-\d{2} · time_of_day = morning · passengers = 1 · back = no/);
+  expect(editor).not.toContain("Sample values: date: a date");
+});
