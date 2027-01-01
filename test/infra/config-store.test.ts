@@ -1449,3 +1449,30 @@ test("a document with no settings (blank, whitespace, comments only, a bare ---)
   await config.addKey("first", { provider: "anthropic", value: "sk-ant-api03-first-key-of-the-test" });
   expect(readFileSync(fresh, "utf8")).toContain(`version: ${CONFIG_VERSION}`);
 });
+
+test("the version stamp keeps a comment on `version:` and its anchor's other uses: each alias of it keeps the old number as its own; a version written as an alias is read as what it names", async () => {
+  const base = "    network: { allow: [] }\n    pets: {}\n    channels: []\n";
+  // An anchor on the version, used again below: stamped, nothing left naming an anchor that is gone.
+  const anchored = join(tempDir(), "household.yaml");
+  writeFileSync(anchored, `version: &v 10 # written by hand\nhouses:\n  work:\n    resources: { cpus: *v, memoryMiB: 8192 }\n${base}`);
+  const config = new ConfigStore(anchored, knownChannelKinds, []);
+  expect(await config.version()).toBe(10);
+  const ran = (await config.migrate()).map((migration) => migration.id);
+  expect(ran.length > 0 && ran.every((id) => id > 10)).toBe(true);
+  const text = readFileSync(anchored, "utf8");
+  expect(text.split("\n")[0]).toBe(`version: ${CONFIG_VERSION} # written by hand`);
+  expect(text).toContain("resources: { cpus: 10, memoryMiB: 8192 }");
+  expect(text).not.toMatch(/[&*]v\b/);
+  expect((await config.load()).houses[0]!.resources).toEqual({ cpus: 10, memoryMiB: 8192 });
+  // An alias as the version: read as the number it names (never as none, which would run every migration again), and
+  // stamped as a number of its own; the anchor stays where it is, for whatever else uses it.
+  const aliased = join(tempDir(), "household.yaml");
+  writeFileSync(aliased, `houses:\n  work:\n    resources: { cpus: &n 10, memoryMiB: 8192 }\n${base}version: *n # by hand\n`);
+  const other = new ConfigStore(aliased, knownChannelKinds, []);
+  expect(await other.version()).toBe(10);
+  expect((await other.migrate()).map((migration) => migration.id)).toEqual(ran);
+  const after = readFileSync(aliased, "utf8");
+  expect(after).toContain(`version: ${CONFIG_VERSION} # by hand`);
+  expect(after).toContain("cpus: &n 10");
+  expect((await other.load()).houses[0]!.resources).toEqual({ cpus: 10, memoryMiB: 8192 });
+});

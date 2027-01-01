@@ -1,4 +1,4 @@
-import { isAlias, isMap, isNode, isSeq, Pair, Scalar, visit, type Document, type Node } from "yaml";
+import { isAlias, isMap, isNode, isScalar, isSeq, Pair, Scalar, visit, type Document, type Node } from "yaml";
 import { HouseholdError } from "../core/errors";
 
 /** doc.setIn cannot descend into a valueless key (`pets:` is a null scalar), so such parents become empty maps. */
@@ -10,21 +10,42 @@ export function setIn(doc: Document, path: string[], value: unknown): void {
   doc.setIn(path, value);
 }
 
-/** The config's `version`: the last config migration it has had; 0 when it has none (written before versions). */
+/**
+ * The config's `version`: the last config migration it has had; 0 when it has none (written before versions). One
+ * written as a YAML alias (`version: *v`) is read as what it names, as any other reader of the file reads it.
+ */
 export function configVersionOf(doc: Document): number {
-  const version = doc.get("version");
+  const node = doc.get("version", true);
+  const resolved = isAlias(node) ? node.resolve(doc) : node;
+  const version = isScalar(resolved) ? resolved.value : undefined;
   return typeof version === "number" && Number.isInteger(version) && version >= 0 ? version : 0;
 }
 
-/** Sets the config's `version`, as its first key: the first thing a person opening the file sees. */
+/**
+ * Sets the config's `version`, as its first key: the first thing a person opening the file sees. One already there is
+ * changed as it stands, its comments kept (`version: 13 # by hand`); made the document's own first (`unshared`): an
+ * alias there is replaced, and an anchor on it is taken off, each alias naming it given the old value as its own
+ * (`version: &v 13` with `cpus: *v` elsewhere: that stays 13, never an alias left without its anchor).
+ */
 export function setConfigVersion(doc: Document, version: number): void {
   if (!isMap(doc.contents)) {
     doc.contents = doc.createNode({ version }) as typeof doc.contents;
     return;
   }
   const pair = doc.contents.items.find((item) => item.key instanceof Scalar ? item.key.value === "version" : item.key === "version");
-  if (pair) pair.value = new Scalar(version);
-  else doc.contents.items.unshift(new Pair(new Scalar("version"), new Scalar(version)));
+  if (!pair) {
+    doc.contents.items.unshift(new Pair(new Scalar("version"), new Scalar(version)));
+    return;
+  }
+  unshared(doc, ["version"]);
+  const stamped = new Scalar(version);
+  const before = pair.value;
+  if (isNode(before)) {
+    stamped.comment = before.comment;
+    stamped.commentBefore = before.commentBefore;
+    stamped.spaceBefore = before.spaceBefore;
+  }
+  pair.value = stamped;
 }
 
 /**
