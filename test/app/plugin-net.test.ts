@@ -126,6 +126,8 @@ interface NetOptions {
   hosts?: string[];
   dns?: Record<string, Answer>;
   origins?: Map<string, OutboundOrigin>;
+  /** In place of the spy over the real dialer: what answers every request (a response whose body cancels slowly). */
+  fetch?: OutboundDialer["fetch"];
 }
 
 const DECLARED = ["api.example.org", "other.example.org", "files.example.org:8443", "rebind.example.org", "*.example.net"];
@@ -147,7 +149,7 @@ function net(options: NetOptions = {}) {
     throw new Error(`the test dialer reaches no other address (${target.address})`);
   };
   const dialer: OutboundDialer = {
-    fetch(target, request) { dials.push(target); return real.fetch(local(target), request); },
+    fetch(target, request) { dials.push(target); return options.fetch ? options.fetch(target, request) : real.fetch(local(target), request); },
     socket(target, path, protocols) { dials.push(target); return (target.address === SILENT ? quiet : real).socket(local(target), path, protocols); },
   };
   const dns: Record<string, Answer> = { "silent.example.net": [SILENT], "api.example.org": [API], "other.example.org": [OTHER], "files.example.org": [API], "x.example.net": [V6], ...options.dns };
@@ -162,6 +164,8 @@ function net(options: NetOptions = {}) {
     offWords: () => "plugin Fixture is turned off",
     redact: (text) => text.replaceAll("s3cretvalue", "[redacted]"),
     enter: (what, fn) => { if (!gen.alive) return; try { fn(); } catch (error) { failures.push(`${what}: ${(error as Error).message}`); } },
+    // As the host keeps them: what a bot's lock waits for at the generation's finish.
+    inFlight: (settling) => gen.track(settling),
     ledger,
   };
   const io = {
@@ -469,6 +473,45 @@ describe("the generation's end", () => {
     expect(await rejection(response.text())).toBe("plugin Fixture is turned off");
     expect(await rejection(resolving)).toBe("plugin Fixture is turned off");
     expect(dials).toHaveLength(1);
+  });
+
+  test("a body's cancellation counts among the requests in flight until its transport let it go: the finish's, and the plugin's own", async () => {
+    /** A response whose first chunk comes at once, then nothing; its cancellation done only once `done` is called. */
+    const slowly = () => {
+      const cancel = Promise.withResolvers<void>();
+      const cancelled = { asked: 0 };
+      const fetch: OutboundDialer["fetch"] = async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(encoder.encode("first")); },
+        cancel() { cancelled.asked++; return cancel.promise; },
+      }));
+      return { fetch, cancelled, done: () => cancel.resolve() };
+    };
+    // The generation's finish closes a body being read: its lock-holder's wait covers that cancellation to its end.
+    const finish = slowly();
+    const ending = net({ fetch: finish.fetch });
+    const reader = (await ending.fetch("https://api.example.org/stream")).body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+    await waitFor(() => ending.gen.dispatching.size === 0); // the exchange's head settled
+    ending.gen.end();
+    await waitFor(() => finish.cancelled.asked === 1);
+    await Bun.sleep(50);
+    expect(ending.gen.dispatching.size).toBe(1);
+    finish.done();
+    await waitFor(() => ending.gen.dispatching.size === 0);
+
+    // The plugin cancelling a body itself, its generation alive: the same until the transport let it go.
+    const own = slowly();
+    const live = net({ fetch: own.fetch });
+    const response = await live.fetch("https://api.example.org/stream");
+    await waitFor(() => live.gen.dispatching.size === 0);
+    const cancelling = response.body!.cancel();
+    await waitFor(() => own.cancelled.asked === 1);
+    await Bun.sleep(50);
+    expect(live.gen.dispatching.size).toBe(1);
+    own.done();
+    await cancelling;
+    await waitFor(() => live.gen.dispatching.size === 0);
+    live.gen.end();
   });
 
   test("closes an open socket, and tells its listeners nothing after", async () => {

@@ -61,7 +61,8 @@ export interface NetScope {
   dispatched?(): void;
   /**
    * A dispatched request's exchange with the dialer, settling once its transport has let it go (answered, failed, or its
-   * cancellation done): what the host waits for before a bot's lock goes at a generation's finish (P5.7 re-check M1).
+   * cancellation done), and each cancellation of a response's body until it is done (the generation's finish cancels
+   * every body still open): what the host waits for before a bot's lock goes at a generation's finish (P5.7 re-check M1).
    */
   inFlight?(settling: Promise<unknown>): void;
   /** Runs `fn` when everything open must close: the generation's finish (the drain's end). */
@@ -134,6 +135,16 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
 
   const words = (text: string) => {
     try { return scope.redact(text); } catch { return `plugin ${scope.label} could not reach a host`; }
+  };
+  /**
+   * `cancelling`, a response body's cancellation under way (the plugin's, a redirect's, a cap's or the generation's
+   * finish), told to the host among the requests in flight (`inFlight`) until the transport has let it go: a bot's lock
+   * never goes while the body's connection may still be read.
+   */
+  const letGo = (cancelling: Promise<unknown>): Promise<void> => {
+    const settling = cancelling.then(() => undefined, () => undefined);
+    scope.inFlight?.(settling);
+    return settling;
   };
   const fail = (text: string) => new HouseholdError(words(`plugin ${scope.label} ${text}`));
   const refuse = (text: string) => { scope.ledger.refused++; return fail(text); };
@@ -298,7 +309,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         if (hop >= follow || !isRedirectStatus(response.status) || location === null || (next.keepBody && body instanceof ReadableStream)) {
           return tracked(response, target, controller, release, stopped, maxBytes, (fn) => { closeBody = fn; });
         }
-        await response.body?.cancel().catch(() => {});
+        if (response.body) await letGo(response.body.cancel());
         const to = checked(outboundTarget(location, "https:", target.url));
         method = next.method;
         if (!next.keepBody) { body = null; dropBodyHeaders(headers); }
@@ -321,7 +332,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
     const source = response.body;
     let out: Response;
     if (!source || NULL_BODY.has(response.status)) {
-      void source?.cancel().catch(() => {});
+      if (source) void letGo(source.cancel());
       release();
       out = new Response(null, init);
     } else {
@@ -340,7 +351,7 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
               release();
               controller.error(fail(`could not read ${target.authority}: its answer is larger than ${maxBytes} bytes`));
               abort.abort();
-              void reader.cancel().catch(() => {});
+              void letGo(reader.cancel());
               return;
             }
             controller.enqueue(value);
@@ -352,12 +363,12 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         cancel(reason) {
           release();
           abort.abort();
-          return reader.cancel(reason).catch(() => {});
+          return letGo(reader.cancel(reason));
         },
       });
       onClose(() => {
         try { sink?.error(new HouseholdError(scope.offWords())); } catch { /* already closed */ }
-        void reader.cancel().catch(() => {});
+        void letGo(reader.cancel());
       });
       out = new Response(stream, init);
     }

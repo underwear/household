@@ -1272,7 +1272,8 @@ bot the registry can't tell (an id over 20 digits) is unavailable with words, an
 source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). With the disable protocol of P6.3b, the provider
 goes at step 1 (`disabling`: its generation ends, `inboxSourcesChanged` fires from `markOrigins("hold")` there), so the
 kind gate and the administrative stop act at step 1; its bots' locks are let go at the finish (step 6, outside the reload
-queue), and only once the requests it dispatched have settled (`Generation.dispatching`); an async timer's failure
+queue), and only once the requests it dispatched have settled (`Generation.dispatching`: each exchange with the dialer,
+and each cancellation of a response's body until it is done, the finish's own included); an async timer's failure
 counts only for the live run it came from. A lock's letting go the plugin calls is honoured only while its generation
 lives; from its end on the host's release at the finish is the only one. Every reader of a Telegram bot (its channels'
 poller, the setup's wait, a list of its groups) hands the bot on through one helper (`src/plugins/telegram/release.ts`):
