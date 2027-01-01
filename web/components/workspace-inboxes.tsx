@@ -327,7 +327,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
           onClose={() => setEditing(undefined)}
           save={async (inbox) => {
             let destination: InboxDestinationView | undefined;
-            const saving = (editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox)).then((answer) => { destination = answer.destination; return answer; });
+            const saving = (editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox, editing.revision)).then((answer) => { destination = answer.destination; return answer; });
             // Its warnings (still applying, an address whose class could not be kept) from written(), each once.
             const warning = await written(saving);
             await refresh();

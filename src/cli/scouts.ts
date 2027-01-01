@@ -78,6 +78,8 @@ export interface ScoutValues {
 
 interface ScoutAgent { agent: string; key: string; model?: string; reasoningEffort?: string; mode?: string }
 interface Limits { maxScouts?: number; cpus: number; memoryMiB: number }
+/** A setting as the daemon reads it out: with its revision in the config, which a save gives back. */
+type Revised<T> = T & { revision?: string };
 interface RunView {
   id: string; scout: string; title: string; blueprint?: string; capabilities?: string[]; number?: number; byOwner?: boolean; network?: string; secrets: string[]; secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[]; values: { name: string; size: number }[];
   image?: ScoutImage; fromRoutine?: { id: string; name: string; revision: number }; parent: string; task: string; status: string; stage?: "preparing"; startFailure?: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; reportFormat?: "html"; setupFailure?: string;
@@ -171,7 +173,7 @@ export async function runScouts(paths: Paths, command: string | undefined, args:
 async function features(paths: Paths, args: string[], values: ScoutValues): Promise<boolean> {
   const [name, ...changes] = args;
   if (!name) return false;
-  const view = await api<{ features: Record<string, boolean>; preview: { bindAddress: string; publicHost: string }; pets?: { state: string }[] }>(paths, "GET", house(name));
+  const view = await api<{ features: Record<string, boolean>; preview: { bindAddress: string; publicHost: string }; pets?: { state: string }[]; parts?: { features?: string } }>(paths, "GET", house(name));
   const linksChanged = values["preview-listen"] !== undefined || values["preview-host"] !== undefined;
   type Listed = { name: string; plugin?: string; off?: string; kept?: true };
   const featureList = async () => { const listed = await api<unknown>(paths, "GET", "/api/features"); return Array.isArray(listed) ? listed as Listed[] : []; };
@@ -204,7 +206,7 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
   const listed = changed.length ? await featureList() : [];
   const plugins = new Set(listed.filter((feature) => feature.plugin && !feature.kept).map((feature) => feature.name));
   const waiting = new Map(listed.filter((feature) => feature.kept && feature.off).map((feature) => [feature.name, feature.off!]));
-  const answer = await api<{ house?: { features?: Record<string, boolean>; preview?: { bindAddress: string; publicHost: string } }; applying?: true; previews?: { closed: number } }>(paths, "PUT", `${house(name)}/features`, { features: requested, preview });
+  const answer = await api<{ house?: { features?: Record<string, boolean>; preview?: { bindAddress: string; publicHost: string } }; applying?: true; previews?: { closed: number } }>(paths, "PUT", `${house(name)}/features`, { features: requested, preview, ...(view.parts?.features === undefined ? {} : { revision: view.parts.features }) });
   // What was saved, as the daemon answers it (a switch another edit changed meanwhile included); what became of open
   // previews only as the daemon reports it once applied, never worked out here from the config.
   const saved = answer?.house?.features ?? wanted;
@@ -273,19 +275,23 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     });
   }
   if (verb === "settings" && !name) {
-    const [limits, agent] = await Promise.all([api<Limits>(paths, "GET", `${house(h)}/scout-limits`), api<ScoutAgent | null>(paths, "GET", `${house(h)}/scout-agent`)]);
+    const [{ revision: limitsRevision, ...limits }, read] = await Promise.all([api<Revised<Limits>>(paths, "GET", `${house(h)}/scout-limits`), api<Revised<ScoutAgent> | null>(paths, "GET", `${house(h)}/scout-agent`)]);
+    // Each saved over what was read here, by its revision ("none": it had no harness): a change made since is refused.
+    const { revision: agentRevision, ...agent } = read ?? {};
     const changed = { limits: false, agent: false };
     if (values.max !== undefined) throw new Error("--max was removed; configure houses.<name>.resources CPU/RAM budget in household.yaml");
     const resources = resourcesOf(values, limits);
     if (resources) {
-      Object.assign(limits, await api<Limits>(paths, "PUT", `${house(h)}/scout-limits`, resources));
+      const { revision: _saved, ...saved } = await api<Revised<Limits>>(paths, "PUT", `${house(h)}/scout-limits`, { ...resources, ...(limitsRevision === undefined ? {} : { revision: limitsRevision }) });
+      Object.assign(limits, saved);
       changed.limits = true;
     }
-    const nextAgent = agentOf(values, agent ?? undefined);
+    const nextAgent = agentOf(values, read ? agent as ScoutAgent : undefined);
     if (nextAgent === null) throw new UsageError("the workspace's scouts need a harness: --harness <a> --key <k>");
-    let shownAgent = agent;
+    let shownAgent = read ? agent as ScoutAgent : null;
     if (nextAgent) {
-      shownAgent = await api<ScoutAgent>(paths, "PUT", `${house(h)}/scout-agent`, nextAgent);
+      const { revision: _saved, ...saved } = await api<Revised<ScoutAgent>>(paths, "PUT", `${house(h)}/scout-agent`, { ...nextAgent, revision: read ? agentRevision : "none" });
+      shownAgent = saved;
       changed.agent = true;
     }
     return out(values, { limits, agent: shownAgent }, () => {

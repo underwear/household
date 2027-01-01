@@ -74,3 +74,38 @@ test("a refusal keeps its status and what came with it (a 409's entry)", async (
     globalThis.fetch = original;
   }
 });
+
+test("saves of what a page shows whole give back the revision it showed; none given, the body is as before", async () => {
+  const original = globalThis.fetch;
+  const requests: { url: string; method: string; body?: unknown }[] = [];
+  try {
+    globalThis.fetch = (async (url, options) => {
+      requests.push({ url: String(url), method: options!.method!, ...(options!.body ? { body: JSON.parse(options!.body as string) } : {}) });
+      return Response.json({});
+    }) as typeof fetch;
+    const r = "0123456789abcdef";
+    const volume = { path: "/srv/photos", access: "read" as const, bots: [] };
+    const inbox = { name: "feed", title: "Feed", channel: "1", pets: [], source: { kind: "rss", url: "https://feeds.example.com/rss" } } as never;
+    const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
+    await api.updateVolume("work", "photos", volume, r);
+    await api.updateVolume("work", "photos", volume);
+    await api.setWorkspaceResources("work", { cpus: 4, memoryMiB: 4096 }, r);
+    await api.setSideworkerProfiles("work", [], r);
+    await api.setWorkspaceFeatures("work", { features: { scouts: true }, preview }, r);
+    await api.updateInbox("work", inbox, r);
+    await scoutApi.setLimits("work", { cpus: 2, memoryMiB: 2048 }, r);
+    await scoutApi.setHarness("work", { agent: "claude-code-tmux", key: "claude" }, "none");
+    expect(requests.map(({ body }) => body)).toEqual([
+      { ...volume, revision: r },
+      volume,
+      { cpus: 4, memoryMiB: 4096, revision: r },
+      { profiles: [], revision: r },
+      { features: { scouts: true }, preview, revision: r },
+      { ...(inbox as object), revision: r },
+      { cpus: 2, memoryMiB: 2048, revision: r },
+      { agent: "claude-code-tmux", key: "claude", revision: "none" },
+    ]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

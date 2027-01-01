@@ -15,7 +15,8 @@ export function SideworkerProfiles({ house, agents, keys, refresh, notify }: {
   const [editing, setEditing] = useState<SideworkerProfile | "new">();
   const dialog = useDialog();
   const save = async (next: SideworkerProfile[]) => {
-    const warning = await written(api.setSideworkerProfiles(house.name, next));
+    // Over the list as this page showed it: one changed since is refused, in words.
+    const warning = await written(api.setSideworkerProfiles(house.name, next, house.parts?.sideworkerProfiles));
     await refresh();
     notify(warning ?? "Sideworker profiles saved", warning !== undefined);
   };

@@ -350,11 +350,16 @@ export interface HouseView {
    * again under its name since. None while Household's records can't be read.
    */
   revision?: string;
-  resources?: import("../core/resources").WorkspaceBudget;
+  resources?: WorkspaceBudgetView;
   /** Its switches: Household's own features, then those of the plugins on (`FeatureRegistry.switches`). */
   features?: FeatureSwitches;
   preview?: PreviewSettings;
   sideworkerProfiles?: SideworkerProfile[];
+  /**
+   * The revisions of what its pages save whole (its budget's is in `resources`) (`ConfigStore.partRevision`): each save gives its own back, and is refused
+   * once that part changed since (a stale page never writes over a newer change).
+   */
+  parts?: { features: string; sideworkerProfiles: string };
   name: string;
   /** The allowlist, then the hosts its pets' agents add. */
   allow: AllowView[];
@@ -386,6 +391,8 @@ export interface VolumeView {
   /** Why it is not mounted: `missing`, or `unsafe` (its path is a link now, or leads into Household's own data); null when it can be. */
   /** `protected`: it overlaps Household's or microsandbox's own folders (msb's storage moved there, say): its bots are not started. */
   problem: "missing" | "unsafe" | "protected" | null;
+  /** Its revision in the config as read: a save gives it back, and is refused once the volume changed since. */
+  revision: string;
 }
 
 /** A bot's home: Household's own, shown so the owner sees what is where; never edited here. */
@@ -400,6 +407,12 @@ export interface HomeView {
   /** The sideworkers that also see it (their parent's home), and where. */
   sharedWith: { bot: string; at: string }[];
 }
+
+/**
+ * A workspace's budget as its Resources page reads it, with the revision of the budget in the config (a save gives it
+ * back, as `HouseView.parts`); Household's answers always have it.
+ */
+export type WorkspaceBudgetView = import("../core/resources").WorkspaceBudget & { revision?: string };
 
 export interface VolumesView {
   volumes: VolumeView[];

@@ -57,6 +57,8 @@ A few changes have no counterpart in the admin, so they're refused while Househo
 - `house secret set --keep-value` with a `--host` the secret didn't go to: sending a typed secret's saved value to another host. The admin asks for the value again instead; give it with `--value`, or stop Household first. Narrowing a secret's hosts, or adding a host to a value a credential source gives, goes through.
 - `house onboard --cli` for a workspace you already have: with Household running, onboarding makes a new workspace through Household's own setup, so it offers only a new one. Change an existing workspace, or its channels, in the admin (`house dashboard`).
 
+A page or a command that saves a whole setting at once (a shared folder, a workspace's budget, features or sideworker profiles, an inbox, the scouts' size and harness) saves only over what it showed. If the setting changed since (in another tab, a command, a bot's approved request), the save is refused with "changed since you looked" and nothing is written: look again and make your change there. A stale page can't put back a bot you removed from a folder, for example. The same happens after Household restarts, since it can't tell what an older page showed. `house inbox show` prints the inbox's revision; `house inbox set` with it in the file is refused the same way.
+
 `house onboard --cli` asks everything first and saves at the end, as one change: if something it chose changed while you answered (another command or the admin wrote the settings meanwhile, a key was replaced), it stops, and nothing is written. A key you sign in to on the way is saved as you sign in, and stays; a bot's webhook you agree to remove is removed right away.
 
 ## Run it in the background

@@ -41,6 +41,24 @@ async function daemon(answers: Record<string, { status?: number; body: unknown }
 }
 
 
+test("features and scout settings are saved over what was read, by its revision: the features' from the workspace's view; the size's and harness's from theirs (\"none\": no harness yet)", async () => {
+  const { paths, calls } = await daemon({
+    "GET /api/houses/work": { body: { features: { scouts: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, parts: { features: "0123456789abcdef", sideworkerProfiles: "none" } } },
+    "GET /api/houses/work/scout-limits": { body: { cpus: 2, memoryMiB: 2048, revision: "fedcba9876543210" } },
+    "GET /api/houses/work/scout-agent": { body: null },
+    "PUT /api/houses/work/scout-limits": { body: { cpus: 4, memoryMiB: 2048, revision: "1111111111111111" } },
+    "PUT /api/houses/work/scout-agent": { body: { agent: "claude-code-tmux", key: "claude", revision: "2222222222222222" } },
+  });
+  await runScouts(paths, "features", ["work", "scouts=on"], {});
+  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, revision: "0123456789abcdef" } });
+  calls.length = 0;
+  await runScouts(paths, "scout", ["settings", "work"], { cpus: "4", agent: "claude-code-tmux", key: "claude", json: true });
+  expect(calls.slice(2)).toEqual([
+    { method: "PUT", path: "/api/houses/work/scout-limits", body: { cpus: 4, memoryMiB: 2048, revision: "fedcba9876543210" } },
+    { method: "PUT", path: "/api/houses/work/scout-agent", body: { agent: "claude-code-tmux", key: "claude", revision: "none" } },
+  ]);
+});
+
 test("features: one changes, only it is sent (the route keeps the others as written), the preview settings stay", async () => {
   const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: { features: { scouts: false, preview: false, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } } });
   await runScouts(paths, "features", ["work", "scouts=on"], {});

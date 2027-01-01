@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { roleOf } from "../core/agent-profile";
 import { configInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { legacyKeyUsers, oldScoutSecretWords, oldScoutTies, type ScoutAgent, type ScoutLimits } from "../core/scouts";
@@ -28,6 +29,7 @@ import { withFileLock } from "./file-lock";
 import { canonicalConfigPath, countFileOf, nextConfigCount, readConfigCount, readConfigCountAsync } from "./config-count";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
 import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
+import type { ConfigPart } from "../core/config-parts";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
 export class NotFoundError extends HouseholdError {}
@@ -42,6 +44,11 @@ export class Indeterminate extends HouseholdError {
  * out of date, and it shows it again (the admin's page, onboarding's choice of channel), never another channel taken.
  */
 export class StaleChannel extends NotFoundError {}
+/** A save of a part of the config made from a view of it older than what the config holds now (`EditOptions.seen`). */
+export class ChangedSince extends HouseholdError {}
+
+/** A part's revision as a save gives it back (`ConfigStore.partRevision`): "none" for a part there was none of. */
+export const partRevisionSchema = z.string().regex(/^(none|[0-9a-f]{16})$/, "revision: the one shown with what you looked at");
 
 /**
  * What an edit writes, as digests (sha256, hex) of the whole config text: `before` it, and `after` (what it writes).
@@ -70,6 +77,12 @@ export interface EditOptions {
    * fence by it (p68-design.md §3.1's private permit).
    */
   permit?: unknown;
+  /**
+   * The part the edit replaces as the caller saw it: its revision then (`ConfigStore.partRevision`). Checked under the
+   * file's lock with the config as it is now: a part that holds anything else refuses the edit (`ChangedSince`), nothing
+   * written. None given: not checked (an older client's save).
+   */
+  seen?: { part: ConfigPart; revision: string | undefined };
 }
 
 /** A pet's settings as an edit gives them: a field left out stays as it is; null, "" or no aliases removes it. */
@@ -222,6 +235,8 @@ export class ConfigStore {
   private readonly ownerIds = channelIds(randomBytes(32));
   /** The revision of each household this store read or wrote (`revisionOf`). */
   private readonly revisions = new WeakMap<Household, string>();
+  /** What its parts' revisions are keyed by (`partRevision`). */
+  private readonly partKey = randomBytes(32);
 
   constructor(
     private readonly path: string,
@@ -259,6 +274,23 @@ export class ConfigStore {
     const revision = this.revisions.get(household);
     if (revision === undefined) throw new StaleChannel("the page is out of date (Household restarted, or its config changed since): look again");
     return revision;
+  }
+
+  /**
+   * The revision of one part of a config (`ConfigPart.of` of a household this store read or wrote): "none" when it has
+   * none, else an HMAC of what it holds, under this store's own key. Keyed, it tells nothing of what the part holds (an
+   * inbox's password); this store's alone, a revision shown before a restart reads as changed after it (looked at again).
+   */
+  partRevision(part: ConfigPart, household: Household): string {
+    const value = part.of(household);
+    return value === undefined || value === null ? "none" : createHmac("sha256", this.partKey).update(JSON.stringify(value)).digest("hex").slice(0, 16);
+  }
+
+  /** Refuses an edit whose part (`EditOptions.seen`) holds anything else in `household` than what its caller saw. */
+  private assertSeen(household: Household, seen: EditOptions["seen"]): void {
+    if (!seen || seen.revision === undefined || this.partRevision(seen.part, household) === seen.revision) return;
+    const what = seen.part.what;
+    throw new ChangedSince(`${what.charAt(0).toUpperCase()}${what.slice(1)} changed since you looked (another change, or Household restarted): nothing was saved. Look at it again, then make your change.`);
   }
 
   /** Notes `household` as read from, or written as, `text`, after `count` writes of the file. */
@@ -547,7 +579,7 @@ export class ConfigStore {
    * build does not have among them, stay as written, comments too. What another workspace shares by YAML alias is
    * copied to it first (`unshared`): a save changes this workspace only.
    */
-  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures & Record<KeptSwitch, boolean>> | FeatureSettings["features"]; preview: PreviewSettings }, names?: readonly string[]): Promise<Household> {
+  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures & Record<KeptSwitch, boolean>> | FeatureSettings["features"]; preview: PreviewSettings }, names?: readonly string[], options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value: FeatureSettings = (names ? featureSettingsSchema(names) : houseFeatureSettingsSchema).parse(settings);
     return this.edit((doc, household) => {
       const house = knownHouse(household, name);
@@ -567,30 +599,31 @@ export class ConfigStore {
         const pet = house.pets.find(each => each.enabled !== false && each.key);
         if (pet) setIn(doc, ["houses", name, "scoutAgent"], doc.createNode({ agent: pet.agent ?? DEFAULT_HARNESS, key: pet.key, ...(pet.model ? { model: pet.model } : {}) }));
       }
-    });
+    }, false, options);
   }
 
-  async setWorkspaceResources(name: string, resources: PetResources): Promise<Household> {
+  async setWorkspaceResources(name: string, resources: PetResources, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = workspaceResourcesSchema.parse(resources);
     return this.edit((doc, household) => {
       knownHouse(household, name);
       setIn(doc, ["houses", name, "resources"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
-  async setSideworkerProfiles(name: string, profiles: SideworkerProfile[]): Promise<Household> {
+  async setSideworkerProfiles(name: string, profiles: SideworkerProfile[], options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = sideworkerProfilesSchema.parse(profiles);
     return this.edit((doc, household) => {
       knownHouse(household, name);
       setIn(doc, ["houses", name, "sideworkerProfiles"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
   /**
    * Adds a volume (`create`) or replaces one whole; its path is the caller's to have checked on disk (absolute, links
-   * resolved). `expected`: the volume as an approval saw it, refused when it changed since.
+   * resolved). `expected`: the volume as an approval saw it, refused when it changed since; `seen`: its revision as the
+   * owner's page or command saw it (`EditOptions.seen`).
    */
-  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected, verify }: { create?: boolean; expected?: Volume | null; verify?: () => void } = {}): Promise<Household> {
+  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected, verify, seen }: { create?: boolean; expected?: Volume | null; verify?: () => void; seen?: EditOptions["seen"] } = {}): Promise<Household> {
     const parsedName = volumeNameSchema.safeParse(name);
     if (!parsedName.success) throw new HouseholdError(parsedName.error.issues[0]!.message);
     const parsed = volumeFieldsSchema.safeParse(fields);
@@ -611,7 +644,7 @@ export class ConfigStore {
       const unknown = value.bots.filter(bot => !h.pets.some(pet => pet.name === bot));
       if (unknown.length) throw new HouseholdError(`unknown bot${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")} in workspace '${house}'`);
       setIn(doc, ["houses", house, "volumes", name], doc.createNode({ path: value.path, access: value.access, bots: value.bots, ...(value.note ? { note: value.note } : {}) }));
-    });
+    }, false, { seen });
   }
 
   /** Removes a volume: it is unmounted from its bots' VMs; its folder and files stay as they are. */
@@ -626,20 +659,20 @@ export class ConfigStore {
   }
 
   /** The agent every scout of the house runs on (a pet's key it may use is checked when the config loads). */
-  async setScoutAgent(house: string, agent: ScoutAgent): Promise<Household> {
+  async setScoutAgent(house: string, agent: ScoutAgent, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = scoutAgentSchema.parse(agent);
     return this.edit((doc, household) => {
       knownHouse(household, house);
       setIn(doc, ["houses", house, "scoutAgent"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
-  async setScoutLimits(house: string, limits: Partial<ScoutLimits>): Promise<Household> {
+  async setScoutLimits(house: string, limits: Partial<ScoutLimits>, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = scoutLimitsSchema.parse(limits);
     return this.edit((doc, household) => {
       knownHouse(household, house);
       setIn(doc, ["houses", house, "scoutLimits"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
   /** `options.beforeWrite`: run under the lock once the edit holds, before it is written (a refusal there writes nothing). */
@@ -1227,6 +1260,7 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         const refused = await options.precondition?.(household);
         if (refused) throw new HouseholdError(refused);
+        this.assertSeen(household, options.seen);
         // A new config (or one with no settings yet) is written at the latest: nothing to migrate.
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const written = this.changed(doc, household, change);
@@ -1284,6 +1318,7 @@ export class ConfigStore {
   private async step(session: Session, change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun: boolean, options: EditOptions): Promise<Household> {
     const refused = await options.precondition?.(session.household);
     if (refused) throw new HouseholdError(refused);
+    this.assertSeen(session.household, options.seen);
     const doc = session.doc.clone();
     const written = this.changed(doc, session.household, change);
     if (dryRun) return written;

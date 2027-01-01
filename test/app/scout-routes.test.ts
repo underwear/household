@@ -83,12 +83,39 @@ test("where the owner's own run may open its thread: a bot's places a run can op
 
 test("harness and default size: read and set; an unknown workspace is a 404", async () => {
   const f = await fixture();
-  expect(await f.json("GET", "/api/houses/work/scout-limits")).toEqual({ cpus: 2, memoryMiB: 2048 });
+  expect(await f.json("GET", "/api/houses/work/scout-limits")).toEqual({ cpus: 2, memoryMiB: 2048, revision: "none" });
   expect((await f.call("PUT", "/api/houses/work/scout-limits", { maxScouts: 4, cpus: 4, memoryMiB: 4096 }))!.status).toBe(200);
-  expect(await f.json("GET", "/api/houses/work/scout-limits")).toEqual({ cpus: 4, memoryMiB: 4096 });
+  expect(await f.json("GET", "/api/houses/work/scout-limits")).toEqual({ cpus: 4, memoryMiB: 4096, revision: expect.stringMatching(/^[0-9a-f]{16}$/) });
+  expect(await f.json("GET", "/api/houses/work/scout-agent")).toBeNull();
   expect((await f.call("PUT", "/api/houses/work/scout-agent", { agent: "claude-code-tmux", key: "claude", model: "opus" }))!.status).toBe(200);
   expect((await f.config.load()).houses[0]!.scoutAgent).toEqual({ agent: "claude-code-tmux", key: "claude", model: "opus" });
+  expect(await f.json("GET", "/api/houses/work/scout-agent")).toEqual({ agent: "claude-code-tmux", key: "claude", model: "opus", revision: expect.stringMatching(/^[0-9a-f]{16}$/) });
   expect((await f.call("GET", "/api/houses/nope/scout-runs"))!.status).toBe(404);
+});
+
+test("harness and default size saved from a stale view: refused (409) in words, nothing written; the revision read now, or none given, saves", async () => {
+  const f = await fixture();
+  const limits = await f.json("GET", "/api/houses/work/scout-limits");
+  // Another page (or command) saves a size meanwhile: the first page's save would write it over.
+  const other = await f.json("PUT", "/api/houses/work/scout-limits", { cpus: 4, memoryMiB: 4096, revision: limits.revision });
+  expect(other).toEqual({ cpus: 4, memoryMiB: 4096, revision: expect.stringMatching(/^[0-9a-f]{16}$/) });
+  const stale = await f.call("PUT", "/api/houses/work/scout-limits", { cpus: 1, memoryMiB: 1024, revision: limits.revision });
+  expect(stale!.status).toBe(409);
+  expect((await stale!.json()).error).toBe("The scout size of workspace 'work' changed since you looked (another change, or Household restarted): nothing was saved. Look at it again, then make your change.");
+  expect((await f.config.load()).houses[0]!.scoutLimits).toEqual({ cpus: 4, memoryMiB: 4096 });
+  expect((await f.call("PUT", "/api/houses/work/scout-limits", { cpus: 1, memoryMiB: 1024, revision: other.revision }))!.status).toBe(200);
+  expect((await f.call("PUT", "/api/houses/work/scout-limits", { cpus: 2, memoryMiB: 2048 }))!.status).toBe(200); // an older client's save
+  expect((await f.call("PUT", "/api/houses/work/scout-limits", { cpus: 2, memoryMiB: 2048, revision: "not-one" }))!.status).toBe(400);
+  // The harness: a page that saw none ("none") is refused once one was set meanwhile.
+  expect((await f.call("PUT", "/api/houses/work/scout-agent", { agent: "claude-code-tmux", key: "claude", revision: "none" }))!.status).toBe(200);
+  const late = await f.call("PUT", "/api/houses/work/scout-agent", { agent: "codex", key: "openai", revision: "none" });
+  expect(late!.status).toBe(409);
+  expect((await late!.json()).error).toContain("The scout harness of workspace 'work' changed since you looked");
+  expect((await f.config.load()).houses[0]!.scoutAgent).toEqual({ agent: "claude-code-tmux", key: "claude" });
+  // A revision is this store's own: another store (Household restarted) reads it as changed.
+  const restarted = new ConfigStore((f.config as unknown as { path: string }).path, knownChannelKinds, []);
+  const now = (await f.json("GET", "/api/houses/work/scout-agent")).revision;
+  expect(restarted.partRevision({ of: (h) => h.houses[0]!.scoutAgent, what: "x" }, await restarted.load())).not.toBe(now);
 });
 
 test("the old scouts list: names and counts per workspace, the notice until it is dismissed; nothing when nothing is left", async () => {
