@@ -191,16 +191,18 @@ export class Routines {
     const form = parseRoutineForm(input);
     const house = await this.house(houseName);
     const bots = this.members(house, form.bots);
-    return this.deps.store.transaction(() => {
+    const made = this.deps.store.transaction(() => {
       const routines = this.editable(houseName);
       if (routines.some((each) => each.name === form.name)) throw new HouseholdError(`a routine named ${form.name} exists already`);
       if (routines.length >= ROUTINES_MAX) throw new HouseholdError(`workspace ${houseName} has ${ROUTINES_MAX} routines already: delete one first`);
       const now = this.now();
       const routine: Routine = { ...fieldsOf(form), id: newId("rt"), revision: 1, bots, createdAt: now, updatedAt: now };
       this.write(houseName, [...routines, routine]);
-      this.voidStale(houseName);
       return routine;
     });
+    // Drafts it makes stale go once it is written (their bots told, their cards closed: never inside the transaction).
+    this.voidStale(houseName);
+    return made;
   }
 
   /**
@@ -211,7 +213,7 @@ export class Routines {
     const form = parseRoutineForm(input);
     const house = await this.house(houseName);
     const bots = form.bots ? this.members(house, form.bots) : undefined;
-    return this.deps.store.transaction(() => {
+    const saved = this.deps.store.transaction(() => {
       const routines = this.editable(houseName);
       const routine = routines.find((each) => each.name === name);
       if (!routine) throw new HouseholdError(`no routine named ${name}`);
@@ -219,9 +221,10 @@ export class Routines {
       if (form.name !== name && routines.some((each) => each.name === form.name)) throw new HouseholdError(`a routine named ${form.name} exists already`);
       const next: Routine = { ...fieldsOf(form), id: routine.id, revision: routine.revision + 1, bots: bots ?? routine.bots, createdAt: routine.createdAt, updatedAt: this.now() };
       this.write(houseName, routines.map((each) => (each === routine ? next : each)));
-      this.voidStale(houseName);
       return next;
     });
+    this.voidStale(houseName);
+    return saved;
   }
 
   async rename(houseName: string, name: string, to: unknown, expected?: Expected): Promise<Routine> {
@@ -238,8 +241,8 @@ export class Routines {
       if (!routine) throw new HouseholdError(`no routine named ${name}`);
       Routines.expect(routine, expected);
       this.write(houseName, routines.filter((each) => each !== routine));
-      this.voidStale(houseName);
     });
+    this.voidStale(houseName);
   }
 
   // ---- Deletions ----
@@ -250,7 +253,7 @@ export class Routines {
    * made again under its name inherits nothing (it has another incarnation anyway).
    */
   forgetBot(house: string, pet: string): void {
-    this.deps.store.transaction(() => {
+    const gone = this.deps.store.transaction((): RoutineDraft[] => {
       const routines = this.read(house);
       if (routines?.some((each) => each.bots.some((m) => m.name === pet))) {
         const now = this.now();
@@ -258,13 +261,15 @@ export class Routines {
       }
       const drafts = this.readDrafts(house);
       if (drafts && (drafts.drafts.some((draft) => draft.bot.name === pet || draft.bots.some((m) => m.name === pet)) || drafts.ledger.some((each) => each.bot === pet))) {
-        const gone = drafts.drafts.filter((draft) => draft.bot.name === pet || draft.bots.some((m) => m.name === pet));
-        this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((draft) => !gone.includes(draft)), ledger: drafts.ledger.filter((each) => each.bot !== pet) });
-        for (const draft of gone) this.closeCard(draft.id);
+        const dropped = drafts.drafts.filter((draft) => draft.bot.name === pet || draft.bots.some((m) => m.name === pet));
+        this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((draft) => !dropped.includes(draft)), ledger: drafts.ledger.filter((each) => each.bot !== pet) });
+        return dropped;
       }
-      // A draft of another bot's based on a routine whose revision moved just now is stale: it goes too.
-      this.voidStale(house);
+      return [];
     });
+    for (const draft of gone) this.closeCard(draft.id);
+    // A draft of another bot's based on a routine whose revision moved just now is stale: it goes too.
+    this.voidStale(house);
   }
 
   /** A workspace removed: both its records go (one made again under its name starts with none). */
@@ -359,6 +364,8 @@ export class Routines {
       press: (state) => state,
       act: async (state, index) => {
         if (state.kind !== "pending") return state;
+        // This card's own press: what it does (save, decline) never closes it as withdrawn; its outcome is shown instead.
+        if (this.cards.get(draft.id) === control) this.cards.delete(draft.id);
         if (index !== 0) { try { this.decline(house, draft.id); } catch (error) { return { kind: "refused", why: error instanceof Error ? error.message : "it could not be declined" }; } return { kind: "declined" }; }
         try { const saved = this.save(house, draft.id); return { kind: "saved", name: saved.name, revision: saved.revision }; }
         catch (error) { return { kind: "refused", why: error instanceof HouseholdError ? error.message : "it could not be saved" }; }

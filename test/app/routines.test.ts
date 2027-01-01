@@ -508,3 +508,15 @@ test("the routine tools are a bot's only: a sideworker and a scout have neither"
   const w = world();
   expect(routineTools(w.scouts, w.routines).map((t) => [t.name, t.inputSchema.additionalProperties])).toEqual([["routine_run", false], ["routine_draft", false]]);
 });
+
+test("the Save card's own press shows what it did: its card is not withdrawn by its own save or decline", async () => {
+  const w = world();
+  w.routines.propose(parent, { form: { ...busForm } as never });
+  w.routines.propose(parent, { form: { ...busForm, name: "second" } as never });
+  const saved = await press(w.posted[0]!, 0);
+  expect(saved.view).toMatchObject({ outcome: "saved", text: expect.stringContaining("Saved: routine bus-tickets, revision 1.") });
+  expect(w.posted[0]!.signal.aborted).toBe(false); // the chat shows its outcome, not "Withdrawn"
+  const declined = await press(w.posted[1]!, 1);
+  expect(declined.view).toMatchObject({ outcome: "declined", text: expect.stringContaining("Declined. Nothing was saved.") });
+  expect(w.posted[1]!.signal.aborted).toBe(false);
+});
