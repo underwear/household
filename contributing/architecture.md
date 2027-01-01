@@ -1290,7 +1290,10 @@ apps (`SlackBot.problem`).
 Slack's client is Household's own, with no Slack SDK: the Web API and Socket Mode (`src/plugins/slack/api.ts`,
 `socket.ts`), both over the runtime's transport, `ctx.net` in the daemon (`transport.ts`), Bun's own in tests against a
 fake Slack (`bunTransport` in `test/plugins/slack-kit.ts`). `test/fixtures/slack-wire.json` holds the requests and frames
-of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them.
+of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them. A call, socket or file
+transfer that gets no answer says why as Telegram's does: `ctx.net`'s words rebuilt from known parts (`netReason` in
+`api.ts`: the host the client dialed, a transport code from an allow-list or a bounded number, never the failure's own
+text), in the error a bot or the owner reads (code `request_failed` kept), the channel's problem and its log line.
 
 The flow of a message:
 

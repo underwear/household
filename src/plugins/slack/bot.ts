@@ -1,10 +1,10 @@
 import type { Cancel } from "../../plugin-api/index.ts";
 import type { SlackApi } from "./api.ts";
-import { SlackWebApi } from "./api.ts";
+import { isSlackError, SlackWebApi } from "./api.ts";
 import type { SlackIdentity } from "./kind.ts";
 import type { SlackPayload } from "./events.ts";
 import type { SlackRuntime } from "./runtime.ts";
-import { SlackAppTokenRefused, SlackSocketHostRefused, SlackSocketMode, type SocketClient } from "./socket.ts";
+import { SlackAppTokenRefused, SlackSocketHostRefused, SlackSocketMode, SlackSocketUnavailable, type SocketClient } from "./socket.ts";
 import type { SlackTransport } from "./transport.ts";
 export type { SocketClient } from "./socket.ts";
 
@@ -30,10 +30,18 @@ function slackEvent(event: unknown): { body: SlackPayload; ack: () => Promise<un
   return { body, ack: async () => ack() };
 }
 
-/** What the log and the channel's problem say while Slack can't be reached (the socket reconnecting, every 30 s at most). */
-const UNREACHABLE = "Slack can't be reached; Household keeps reconnecting";
-/** The same when the bot could not connect at all (from its start): its tokens or Socket Mode may be why. */
-const NOT_CONNECTED = "Slack connection failed (check the bot and app tokens, and that Socket Mode is on); Household tries again every 30 s";
+/**
+ * What the log and the channel's problem say while Slack can't be reached (the socket reconnecting, every 30 s at most):
+ * why, as `ctx.net` said it, when it did (`reason`, a host and at most a code).
+ */
+const unreachable = (reason?: string) => `Slack can't be reached${reason ? ` (${reason})` : ""}; Household keeps reconnecting`;
+/**
+ * The same when the bot could not connect at all (from its start): the network, when `ctx.net` said why; else its tokens or
+ * Socket Mode may be why.
+ */
+const notConnected = (reason?: string) => `Slack connection failed (${reason ?? "check the bot and app tokens, and that Socket Mode is on"}); Household tries again every 30 s`;
+/** Why a call or the socket got no answer, as `ctx.net` said it (`SlackError.reason`, `SlackSocketUnavailable.reason`). */
+const reasonOf = (error: unknown): string | undefined => (isSlackError(error) || error instanceof SlackSocketUnavailable ? error.reason : undefined);
 
 /** One socket per installed bot; no user token, public listener, or credentials inside a pet. */
 export class SlackBot {
@@ -57,6 +65,11 @@ export class SlackBot {
    * once as it goes down, and again only once it is back (an outage tries again every 30 s at most: never a line each).
    */
   private down?: string;
+  /**
+   * What this outage has said in the log already (each why once: an outage whose reason alternates, a name that does not
+   * resolve, then a time-out, is not a line every try); forgotten once a socket is up.
+   */
+  private readonly downSaid = new Set<string>();
   /**
    * Why the socket cannot connect until Household is updated: Slack hands out a Socket Mode host the plugin does not
    * connect to (never an outage); each such host said in the log once.
@@ -104,12 +117,15 @@ export class SlackBot {
   private wentDown(problem: string): void {
     if (this.down === problem) return;
     this.down = problem;
+    if (this.downSaid.has(problem)) return;
+    this.downSaid.add(problem);
     this.runtime.log.error(problem);
   }
   /** A socket is up (on `host`, when the client says): a refusal or an outage is over, and a host not seen before is said. */
   private connected(host: string | undefined): void {
     if (this.refused) { this.refused = undefined; this.runtime.log.info("Slack accepts the app-level token again"); }
     if (this.down) { this.down = undefined; this.runtime.log.info("Slack is reachable again: Socket Mode connected"); }
+    this.downSaid.clear();
     this.unsupported = undefined;
     if (host === undefined) return;
     if (this.socketHosts.has(host)) return;
@@ -129,6 +145,7 @@ export class SlackBot {
     this.identity = undefined;
     this.refused = undefined;
     this.down = undefined;
+    this.downSaid.clear();
     this.unsupported = undefined;
     this.options.releaseIdentity?.(this);
   }
@@ -154,7 +171,7 @@ export class SlackBot {
       if (this.generation !== generation) return;
       if (error instanceof SlackAppTokenRefused) this.refusedBy(error);
       else if (error instanceof SlackSocketHostRefused) this.hostRefused(error);
-      else this.wentDown(UNREACHABLE);
+      else this.wentDown(unreachable(reasonOf(error)));
     });
     socket.on("connected", (host: unknown) => { if (this.generation === generation) this.connected(typeof host === "string" ? host : undefined); });
     try {
@@ -170,7 +187,7 @@ export class SlackBot {
       if (this.generation !== generation) return;
       this.socket = undefined;
       if (error instanceof SlackAppTokenRefused) this.refusedBy(error);
-      else this.wentDown(NOT_CONNECTED);
+      else this.wentDown(notConnected(reasonOf(error)));
       if (this.chats.size) this.retry = this.runtime.timeout(() => { this.retry = undefined; void this.connect(); }, 30_000);
     }
   }

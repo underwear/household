@@ -20,11 +20,68 @@ const SLACK_HINTS: Record<string, string> = {
 export interface SlackError extends Error {
   readonly slack: true;
   readonly code: string;
+  /** A call that got no answer (`request_failed`): why, as `ctx.net` said it (`netReason`), when it did. */
+  readonly reason?: string;
 }
 
-/** A SlackError of `code`: `lib.userError`'s, with the code it carries. */
-export const slackError = (lib: Pick<PluginLib, "userError">, code: string, postFailure?: "unreachable" | "uncertain" | "refused"): SlackError =>
-  Object.assign(lib.userError(`Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`), { slack: true as const, code, ...(postFailure ? { postFailure } : {}) });
+/**
+ * A SlackError of `code`: `lib.userError`'s, with the code it carries. One that got no answer and knows why (`reason`)
+ * says so rather than that Slack refused it: "Slack could not be reached (request_failed): could not reach slack.com (ECONNRESET)".
+ */
+export const slackError = (lib: Pick<PluginLib, "userError">, code: string, postFailure?: "unreachable" | "uncertain" | "refused", reason?: string): SlackError =>
+  Object.assign(lib.userError(reason ? `Slack could not be reached (${code}): ${reason}` : `Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`), {
+    slack: true as const, code, ...(postFailure ? { postFailure } : {}), ...(reason ? { reason } : {}),
+  });
+
+/** Error codes of the connection a reason may carry: the transport's and TLS's own, never one an upstream made up. */
+const TRANSPORT_CODES = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH", "EHOSTDOWN", "ENETUNREACH", "ENETDOWN", "ENETRESET", "EPIPE", "EADDRNOTAVAIL",
+  "EAI_AGAIN", "EAI_FAIL", "ENOTFOUND", "EPROTO",
+  "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "CERT_REVOKED", "CERT_UNTRUSTED", "CERT_REJECTED", "CERT_SIGNATURE_FAILURE", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "HOSTNAME_MISMATCH", "ERR_TLS_CERT_ALTNAME_INVALID", "ERR_TLS_HANDSHAKE_TIMEOUT", "ERR_SSL_WRONG_VERSION_NUMBER",
+]);
+
+/** A number a reason may say: digits alone, within `max`. */
+const bounded = (text: string | undefined, max: number): number | undefined => {
+  if (text === undefined) return undefined;
+  const value = Number(text);
+  return Number.isFinite(value) && value > 0 && value <= max ? value : undefined;
+};
+
+/**
+ * Why `ctx.net` gave no answer for a request to `host` (the host the caller dialed, from the URL it made: never one the
+ * failure names), rebuilt from known parts only: a failure in one of `ctx.net`'s fixed forms ("plugin <label> could not
+ * reach <host> (ECONNRESET)", "… its name does not resolve", "… the request took longer than 15 s", …) is told as that
+ * form with `host`, a transport code from `TRANSPORT_CODES` or a bounded number at most. Nothing of the failure's own text
+ * is copied, so neither a token nor a socket ticket can come through it. Anything else (a raw error, a cancellation):
+ * undefined.
+ */
+export function netReason(error: unknown, host: string): string | undefined {
+  if (!(error instanceof Error) || !/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/.test(host)) return undefined;
+  const form = /^plugin .{1,100}? (could not reach|may not reach|could not read) \S{1,300}?( \(([A-Z0-9_]{1,40})\))?(?:: (.{1,200}))?$/.exec(error.message);
+  if (!form) return undefined;
+  const [, verb, withCode, code, tail] = form;
+  if (withCode !== undefined) return verb === "could not reach" && tail === undefined && TRANSPORT_CODES.has(code!) ? `could not reach ${host} (${code})` : undefined;
+  if (verb === "could not reach") {
+    if (tail === undefined) return `could not reach ${host}`;
+    if (tail === "its name does not resolve") return `could not reach ${host}: its name does not resolve`;
+    const request = bounded(/^the request took longer than (\d{1,3}(?:\.\d{1,3})?) s$/.exec(tail)?.[1], 300);
+    if (request !== undefined) return `could not reach ${host}: the request took longer than ${request} s`;
+    const socket = bounded(/^the socket did not open within (\d{1,3}(?:\.\d{1,3})?) s$/.exec(tail)?.[1], 300);
+    return socket === undefined ? undefined : `could not reach ${host}: the socket did not open within ${socket} s`;
+  }
+  if (verb === "may not reach" && (tail === "it resolves to an address that is not public" || tail === "it is not among the hosts its manifest declares")) return `may not reach ${host}: ${tail}`;
+  if (verb === "could not read") {
+    const bytes = bounded(/^its answer is larger than (\d{1,10}) bytes$/.exec(tail ?? "")?.[1], 256 * 1024 * 1024);
+    return bytes === undefined ? undefined : `could not read ${host}: its answer is larger than ${bytes} bytes`;
+  }
+  return undefined;
+}
+
+/** `url`'s host (with a port it names), for `netReason`: "" when it is none. */
+export function hostOf(url: string | URL): string {
+  try { return new URL(String(url)).host; } catch { return ""; }
+}
 
 /** Whether `error` is a SlackError (by what it carries: errors cross Household's wrapping as they are). */
 export const isSlackError = (error: unknown): error is SlackError =>
@@ -43,8 +100,11 @@ export type SlackOutcome =
   | { kind: "refused"; error: unknown }
   | { kind: "rate-limited"; retryAfter?: number }
   | { kind: "http" }
-  /** The request failed with no answer: `unsent` when it never reached Slack (its name, a refused connection). */
-  | { kind: "request"; unsent?: true }
+  /**
+   * The request failed with no answer: `unsent` when it never reached Slack (its name, a refused connection); `reason`,
+   * why, as `ctx.net` said it (`netReason`), when it did.
+   */
+  | { kind: "request"; unsent?: true; reason?: string }
   | { kind: "broken" };
 
 /** Retry-After in whole seconds, as the SDK read it (`parseInt`): undefined when it is not a number. */
@@ -80,7 +140,8 @@ export async function slackCall(transport: SlackTransport, base: string, token: 
     // `unsent`, an own property of its error): it was not sent. Anything else (a time-out, a cut connection) may have.
     const flagged = !!error && typeof error === "object" && Object.hasOwn(error, "unsent") && (error as { unsent?: unknown }).unsent === true;
     const unsent = flagged || /does not resolve|may not reach|\((ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EAI_FAIL|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EHOSTDOWN|EADDRNOTAVAIL)\)/.test(error instanceof Error ? error.message : "");
-    return unsent ? { kind: "request", unsent: true } : { kind: "request" };
+    const reason = netReason(error, hostOf(`${base}${method}`));
+    return { kind: "request", ...(unsent ? { unsent: true as const } : {}), ...(reason === undefined ? {} : { reason }) };
   }
   try {
     if (response.status === 429) {
@@ -129,7 +190,7 @@ export class SlackWebApi implements SlackApi {
     // A refusal is Slack's own code; one with none (an answer that could not be read as JSON) may still have posted it.
     const coded = typeof code === "string" && /^[a-z_]{1,80}$/.test(code);
     const postFailure = outcome.kind === "request" ? (outcome.unsent ? "unreachable" : "uncertain") : outcome.kind === "refused" && coded ? "refused" : outcome.kind === "rate-limited" ? "refused" : "uncertain";
-    throw slackError(this.runtime.lib, coded ? code : "request_failed", postFailure);
+    throw slackError(this.runtime.lib, coded ? code : "request_failed", postFailure, outcome.kind === "request" ? outcome.reason : undefined);
   }
 }
 
