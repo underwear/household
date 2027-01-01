@@ -353,18 +353,29 @@ export class ScoutCreateFailed extends HouseholdError {
   constructor(readonly cause: unknown) { super(`its VM could not be made (${cause instanceof Error ? cause.message : "an error"})`); }
 }
 
+/** Why a started scout's VM would have to be booted again: gone, to be made anew, stopped, or to be restarted. */
+export type ScoutVmLoss = "gone" | "replaced" | "stopped" | "relaunch";
+const SCOUT_VM_LOSS: Record<ScoutVmLoss, string> = {
+  gone: "its VM is gone, and what it was given and its session with it; a scout's VM is never made again",
+  replaced: "its VM would have to be made anew, without what it was given and its session; a scout's VM is never made again",
+  stopped: "its VM stopped, and what it was given (kept in its memory) and its session with it; a scout's VM is never started again",
+  relaunch: "its VM would have to restart, without what it was given (kept in its memory) and its session; a scout's VM is never restarted",
+};
+
 /**
- * A running scout whose VM a later placement would have to make (it is gone, or would be made anew): never made again,
- * since the values it was given (in its VM's memory) and its session went with the old one. Its run ends
- * (`vm-gone`), its allocation freed, its task never sent again (`PetPlane.onScoutMakeGate`).
+ * A started scout whose VM a later placement would have to boot again (it is gone, would be made anew, stopped, or
+ * would restart with a new launch): never booted again, since the values it was given (in its VM's memory) and its
+ * session went, or would go, with the old boot. Nothing of it is touched; its run ends (`vm-gone` when its VM is not
+ * there, `vm-lost` when it is and its end removes it), its allocation freed, its task never sent again
+ * (`PetPlane.onScoutMakeGate`).
  */
 export class ScoutVmGone extends HouseholdError {
-  readonly outcome = "vm-gone" as const;
-  constructor(readonly replaced: boolean) { super(replaced ? "its VM would have to be made anew, without what it was given and its session; a scout's VM is never made again" : "its VM is gone, and what it was given and its session with it; a scout's VM is never made again"); }
+  readonly outcome: "vm-gone" | "vm-lost";
+  constructor(readonly loss: ScoutVmLoss) { super(SCOUT_VM_LOSS[loss]); this.outcome = loss === "gone" ? "vm-gone" : "vm-lost"; }
 }
 
 /** The outcome of a scout's VM that was not made, when it is one of those: what its run ends with. */
-export const scoutCreateOutcome = (error: unknown): "image-missing" | "create-failed" | "vm-gone" | undefined =>
+export const scoutCreateOutcome = (error: unknown): "image-missing" | "create-failed" | "vm-gone" | "vm-lost" | undefined =>
   error instanceof ScoutImageMissing || error instanceof ScoutCreateFailed || error instanceof ScoutVmGone ? error.outcome : undefined;
 
 /** Whether `prepared` is the image `approved` names: a pin by its config digest; a build here only as built here. */
@@ -491,9 +502,10 @@ export class PetPlane {
   onLaunchGate(gate: (house: string, pet: string) => boolean) { this.mayLaunch = gate; }
 
   /**
-   * Whether scout `house`/`pet` may have a VM made (created, or made anew) now: only by its initial placement, the launch
-   * its start waits for (app/scouts.ts `Scouts.mayMake`). Any later placement that would make one (its VM gone, or to be
-   * replaced) makes nothing and fails it (`ScoutVmGone`): its run ends rather than go on blank.
+   * Whether scout `house`/`pet` may have its VM booted (created, made anew, started or restarted) now: only once, by its
+   * first placement that makes it (app/scouts.ts `Scouts.mayMake`). Any later placement that would boot it again (its
+   * VM gone, to be replaced, stopped, or to restart) boots nothing and fails it (`ScoutVmGone`): its run ends rather
+   * than go on blank. A running (or paused) one is kept as it is, never asked.
    */
   private mayMakeScout: (house: string, pet: string) => boolean = () => true;
   onScoutMakeGate(gate: (house: string, pet: string) => boolean) { this.mayMakeScout = gate; }
@@ -773,6 +785,12 @@ export class PetPlane {
       const change = remount && current?.labels[LABEL.identity] === vm.identity ? "recreate" : petChange(current, vm);
       const before = this.launched.get(name);
       const changed = before ? launchChanges(before, launchOf(vm)) : undefined;
+      // A scout's VM boots once: one that would boot again (gone, made anew, stopped, restarted) boots nothing here,
+      // nothing of it touched; its run ends, and its end removes what is left of it.
+      if (placed.scout && change !== "adopt" && !this.mayMakeScout(placed.house, placed.pet)) {
+        failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutVmGone(!current ? "gone" : change === "recreate" ? "replaced" : change === "relaunch" ? "relaunch" : "stopped") });
+        continue;
+      }
       // Held for a backup meanwhile (its gate passed before): not relaunched or remade now; the reload after the hold is.
       if ((change === "relaunch" || change === "recreate") && current && current.state !== "stopped" && this.heldVm(name)) { skipped(); continue; }
       if (change === "relaunch" && current && current.state !== "stopped" && !this.mayRelaunch(placed.house, placed.pet, changed)) {
@@ -784,12 +802,6 @@ export class PetPlane {
         this.relaunching(placed.house, placed.pet, change === "recreate" ? { kind: "recreate" } : { kind: "relaunch", ...(changed ? { changed } : {}) });
       }
       if (change === "create" || change === "recreate") {
-        // A scout's VM is made once, by its initial placement: one to be made later (gone, or to be replaced) is not,
-        // nothing of it touched here; its run ends, and its end removes what is left of it.
-        if (placed.scout && !this.mayMakeScout(placed.house, placed.pet)) {
-          failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutVmGone(!!current) });
-          continue;
-        }
         // Asked before anything of the old VM goes: once it is removed, the launch is committed (a bot is never left
         // with no VM and its disk orphaned by a skip after its removal).
         if (current && !still()) { skipped(); continue; }

@@ -1269,7 +1269,7 @@ test("a scout's image is checked by its approved config digest alone: the manife
   expect(sameScoutImage(shownOnly, { kind: "pinned", ref: pin.ref, id: config, pin }, agent.name)).toBe(false);
 });
 
-test("a scout's VM is made only while its gate allows (its initial placement): one gone later, or to be made anew, is never made again, nothing of it touched; a bot is not gated (QA M2)", async () => {
+test("a scout's VM is booted only while its gate allows (its first placement): one gone later, to be made anew, restarted or stopped is never booted again, nothing of it touched; a running or paused one is kept; a bot is not gated (QA M2)", async () => {
   const {runtime,plane}=setup();
   runtime.held.set(scoutImageName(agent.name), "verified");
   let initial = true;
@@ -1300,9 +1300,26 @@ test("a scout's VM is made only while its gate allows (its initial placement): o
   const before = runtime.containers.get("household.work.sc-h");
   runtime.calls = [];
   const anew = await plane.reconcile({ wanted: [scoutRun("sc-h", { homePath: "/private/sc-h/other" })] });
-  expect(anew.failed.map((each) => [each.pet, scoutCreateOutcome(each.error), (each.error as ScoutVmGone).replaced])).toEqual([["sc-h", "vm-gone", true]]);
+  expect(anew.failed.map((each) => [each.pet, scoutCreateOutcome(each.error), (each.error as ScoutVmGone).loss])).toEqual([["sc-h", "vm-lost", "replaced"]]);
   expect(runtime.containers.get("household.work.sc-h")).toBe(before);
   expect(runtime.calls.filter((call) => call.startsWith("rm ") || call.startsWith("run "))).toEqual([]);
+  // One whose launch changed (its model): never restarted, which would lose its memory; failed the same way.
+  runtime.calls = [];
+  const restart = await plane.reconcile({ wanted: [{ ...scoutRun("sc-h"), model: "big" }] });
+  expect(restart.failed.map((each) => [each.pet, scoutCreateOutcome(each.error), (each.error as ScoutVmGone).loss])).toEqual([["sc-h", "vm-lost", "relaunch"]]);
+  expect(runtime.calls.filter((call) => call.startsWith("stop ") || call.startsWith("start ") || call.startsWith("run "))).toEqual([]);
+  expect(runtime.containers.get("household.work.sc-h")?.state).toBe("running");
+  // One whose VM stopped (a cold stop: its memory gone): never started again; failed, said so.
+  await runtime.stopContainer("household.work.sc-h");
+  runtime.calls = [];
+  const cold = await plane.reconcile({ wanted: [scoutRun("sc-h")] });
+  expect(cold.failed.map((each) => [each.pet, scoutCreateOutcome(each.error), (each.error as Error).message])).toEqual([["sc-h", "vm-lost", "its VM stopped, and what it was given (kept in its memory) and its session with it; a scout's VM is never started again"]]);
+  expect(runtime.calls.filter((call) => call.startsWith("start ") || call.startsWith("run "))).toEqual([]);
+  // A paused one (a backup reading it) is kept as it is, never asked.
+  runtime.containers.get("household.work.sc-h")!.state = "paused";
+  asked.length = 0;
+  expect((await plane.reconcile({ wanted: [scoutRun("sc-h")] })).failed).toEqual([]);
+  expect(asked).toEqual([]);
   // A bot whose VM is gone is made again, as ever.
   runtime.containers.delete("household.work.sibling");
   const bot = await plane.reconcile({ wanted: [pets[0]!] });

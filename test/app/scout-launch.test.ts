@@ -279,3 +279,154 @@ for (const imageToo of [false, true]) {
     }
   }, 20_000);
 }
+
+// Review of v0.29.1 (GPT): a scout's VM boots once, whichever reload makes it; a loss ends it without waiting for the
+// messenger, said once; a stopped VM is not booted again; a late readiness result never covers the reason it ended.
+
+/** Holds the next config read (a reload's) until released: `reached` once it has read. */
+function holdNextRead(f: HouseholdFixture) {
+  const held = gate();
+  let reached!: () => void;
+  const read = new Promise<void>((resolve) => { reached = resolve; });
+  const load = f.config.loadWithDigest.bind(f.config);
+  f.config.loadWithDigest = async () => { f.config.loadWithDigest = load; const config = await load(); reached(); await held.promise; return config; };
+  return { read, release: held.open };
+}
+
+test("a reload queued ahead of a scout's own makes its VM: its own reload, finding it gone, boots none; the run ends, said why (review 1)", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  readsItsScreen(f);
+  const daemon = await f.start();
+  try {
+    const earlier = holdNextRead(f);
+    const first = f.reload();
+    await earlier.read;
+    const scout = await ownerRun(f);
+    const vm = `household.${FIXTURE.house}.${scout}`;
+    await until(async () => (await runOf(f, scout)).status === "running");
+    // Its VM removed right after the earlier reload made it (and said it started).
+    const channel = f.channel!, notice = channel.notice.bind(channel);
+    let removed = false;
+    channel.notice = async (place, text, ...rest) => { const refs = await notice(place, text, ...rest); if (!removed && text.includes("Scout #1 started.")) { removed = true; f.runtime.containers.delete(vm); } return refs; };
+    earlier.release();
+    await first;
+    await until(async () => (await runOf(f, scout)).status === "failed");
+    await waitFor(() => f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout} failed`)), 5000);
+    expect(removed).toBe(true);
+    expect(f.runtime.specs.filter((each) => each.name === vm)).toHaveLength(1); // booted once, by the earlier reload
+    expect(channel.calls.filter((call) => call.includes("Scout #1 started."))).toHaveLength(1);
+    expect(f.runtime.execs.some((line) => line.startsWith(`${vm}: fake-send`))).toBe(false); // no task
+    expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: not started: vm-gone`))).toBe(true);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a reload queued ahead of a scout's own that fails to place it: its own reload boots none, and the run ends with the first reason (review 1)", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  readsItsScreen(f);
+  const daemon = await f.start();
+  try {
+    const earlier = holdNextRead(f);
+    const first = f.reload();
+    await earlier.read;
+    // The earlier reload finds its image gone; its own one, after it, would find it again.
+    const inspect = f.runtime.inspectImage.bind(f.runtime);
+    let looks = 0;
+    f.runtime.inspectImage = async (image, timeoutMs) => (image.ref === SCOUT_IMAGE && looks++ === 0 ? "absent" : inspect(image, timeoutMs));
+    const scout = await ownerRun(f);
+    const vm = `household.${FIXTURE.house}.${scout}`;
+    await until(async () => (await runOf(f, scout)).status === "running");
+    earlier.release();
+    await first;
+    await until(async () => (await runOf(f, scout)).status === "failed");
+    expect(f.runtime.specs.filter((each) => each.name === vm)).toHaveLength(0);
+    expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: not started: image-missing`))).toBe(true);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a lost scout ends at once, its allocation freed, while its thread notice is still on its way; a second reload's report says nothing again (review 2)", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    const scout = await ownerRun(f);
+    const vm = `household.${FIXTURE.house}.${scout}`;
+    const channel = f.channel!;
+    await waitFor(() => channel.calls.some((call) => call.includes("starts on the task")), 5000);
+    const notice = channel.notice.bind(channel), held = gate();
+    let stopped = 0;
+    channel.notice = async (place, text, ...rest) => { if (text.includes("Stopped: its VM is gone")) { stopped++; await held.promise; } return notice(place, text, ...rest); };
+    f.runtime.containers.delete(vm);
+    await f.reload();
+    await waitFor(() => stopped === 1, 5000);
+    // Ended with its notice still held on the messenger: its allocation back.
+    await until(async () => (await runOf(f, scout)).status === "failed");
+    expect(JSON.stringify((await f.api("GET", `/api/houses/${FIXTURE.house}/resources`))!.body)).not.toContain(scout);
+    await f.reload();
+    held.open();
+    await waitFor(() => channel.calls.some((call) => call.includes("Stopped: its VM is gone")), 5000);
+    await Bun.sleep(100);
+    expect(stopped).toBe(1);
+    expect(channel.calls.filter((call) => call.includes("Stopped: its VM is gone") && !call.startsWith("edit"))).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a started scout whose VM stopped is never booted again: the reload fails it, said why, its values never lost in a second boot (review 3)", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"], values: { city: "Paris" } });
+    const scout = (answer!.body as { id: string }).id, vm = `household.${FIXTURE.house}.${scout}`;
+    const channel = f.channel!;
+    await waitFor(() => channel.calls.some((call) => call.includes("starts on the task")), 5000);
+    await f.runtime.stopContainer(vm);
+    f.runtime.calls = [];
+    await f.reload();
+    await until(async () => (await runOf(f, scout)).status === "failed");
+    expect(f.runtime.calls.filter((call) => call === `start ${vm}` || call === `run ${vm}`)).toEqual([]);
+    expect(channel.calls.filter((call) => call.includes("Scout #1 started."))).toHaveLength(1);
+    expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: stopped: vm-lost`))).toBe(true);
+    expect(channel.calls.some((call) => call.includes("❌ Stopped: its VM stopped"))).toBe(true);
+    await waitFor(() => channel.calls.some((call) => call.includes("Scout #1 has ended; its VM was removed.")), 5000);
+    expect(f.runtime.containers.has(vm)).toBe(false); // its end removed it
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a readiness result that comes after the scout ended never covers why it ended (review 4)", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    // The run's readiness check (its second look at its screen) held until released, then answered "not ready".
+    const exec = f.runtime.exec.bind(f.runtime), held = gate();
+    let looks = 0;
+    f.runtime.exec = async (container, command, ...rest) => {
+      if (container.includes(".scout-") && command[0] === "screen" && ++looks === 2) { await held.promise; return { ok: false, output: "" }; }
+      return exec(container, command, ...rest);
+    };
+    const scout = await ownerRun(f);
+    const vm = `household.${FIXTURE.house}.${scout}`;
+    await waitFor(() => looks >= 2, 5000);
+    f.runtime.containers.delete(vm);
+    await f.reload();
+    await waitFor(() => f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout} failed`)), 5000);
+    held.open();
+    await Bun.sleep(200);
+    // Its thread's card (edited in place) still says why it ended.
+    const channel = f.channel!;
+    expect(channel.replaced.some((each) => each.text.includes("did not come up"))).toBe(false);
+    expect(channel.replaced.at(-1)!.text).toContain("Stopped: its VM is gone");
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);

@@ -3638,7 +3638,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       }
       // A scout whose VM this reload made: what its end says of it (its VM removed, not that it never had one).
       for (const pet of started) if (roleOf(pet) === "scout") scouts.vmMade(pet.house, pet.pet);
-      // Not a scout whose placement failed: it has no VM, and no screen to look at for a dialog (none is put to anyone).
+      // Not a scout whose placement failed: it is ending, and may have no VM, so no screen to look at for a dialog.
       const kept = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet) && !(roleOf(pet) === "scout" && scoutFailed(pet)));
       await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(kept));
       // What the bots were answering as Household stopped is told now that the chat knows their places and the bots are

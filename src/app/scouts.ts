@@ -30,6 +30,9 @@ import type { PreparedImage } from "../core/image-lock";
 /** What a bot is told of a paused workspace: that, never why (the reason is its owner's). */
 const PAUSED = "This workspace is paused: no scout can start in it now";
 
+/** Why a reload did not place a run's VM (app/pet-plane.ts `scoutCreateOutcome`): what the run ends with. */
+type ScoutVmOutcome = "image-missing" | "create-failed" | "vm-gone" | "vm-lost";
+
 /** What a workspace's scouts run on, as Household resolves it for a card: its provider hosts and its image. */
 export type ScoutHarness = { label: string; providers: AllowEntry[]; image: ScoutImage } | { problem: string };
 
@@ -704,18 +707,23 @@ export class Scouts {
   /** Runs whose values are in their VM: their digest is not asked again (the values are forgotten). */
   private readonly delivered=new Set<string>();
   /** Runs whose VM a reload did not make (`placementFailed`): what it ends with, and why, in Household's words. */
-  private readonly startFailures=new Map<string,{outcome:"image-missing"|"create-failed"|"vm-gone";reason:string}>();
+  private readonly startFailures=new Map<string,{outcome:ScoutVmOutcome;reason:string}>();
   /**
    * A reload did not make the run's VM (app/pet-plane.ts `ScoutImageMissing`, `ScoutCreateFailed`, `ScoutVmGone`): that
    * run alone ends with `outcome` once its launch returns, told no task; `reason` is what its card says.
    */
-  placementFailed(house:string,id:string,outcome:"image-missing"|"create-failed"|"vm-gone",reason:string){
+  placementFailed(house:string,id:string,outcome:ScoutVmOutcome,reason:string){
     const r=this.run(house,id);if(!r||terminal(r.status))return;
-    // Its initial placement (the launch its start waits for): its start ends it once that launch returns.
-    if(this.placing.has(id)){this.startFailures.set(id,{outcome,reason});return;}
-    // Any later one (a reload remade its VM, or found it gone, and could not make it): it gets no task from here on,
-    // even if its start is still under way, and it ends, its allocation freed. Outside the reload job that said so:
-    // its cleanup asks for a reload of its own.
+    // A run whose placement failed is never booted by another (its end is coming).
+    this.makeable.delete(id);
+    // Its initial placement (the launch its start waits for): its start ends it once that launch returns, with the
+    // first reason (a later reload's refusal to boot it is a consequence).
+    if(this.placing.has(id)){if(!this.startFailures.has(id))this.startFailures.set(id,{outcome,reason});return;}
+    // Said once: a second reload's report of the same loss changes nothing (one notice, one end).
+    if(this.lost.has(id))return;
+    // Any later one (a reload found its VM gone, or would have to boot it again, or could not place it): it gets no
+    // task from here on, even if its start is still under way, and it ends, its allocation freed. Outside the reload
+    // job that said so: its cleanup asks for a reload of its own (and the tick ends it if that end fails to be written).
     this.lost.add(id);
     setTimeout(()=>{void this.lateFailure(r,outcome,reason).catch(()=>this.log(`scout ${r.house}/${r.id}: cleanup failed`));},0);
   }
@@ -739,12 +747,20 @@ export class Scouts {
    * launch its start waits for (`placing`). Never after: a VM gone since, or one to be made anew, would come up blank,
    * without the values it was given and its session, so its run ends instead (`vm-gone`).
    */
-  mayMake(house:string,id:string):boolean{const r=this.run(house,id);return !!r&&!terminal(r.status)&&this.placing.has(id);}
+  mayMake(house:string,id:string):boolean{const r=this.run(house,id);return !!r&&!terminal(r.status)&&!this.lost.has(id)&&this.makeable.has(id);}
+  /**
+   * Runs whose VM may still be booted once (`mayMake`): from the moment their launch is published (any reload from then
+   * on may place it, an earlier one queued ahead of its own among them) until the first reload that makes it
+   * (`vmMade`), or one whose placement of it fails. A reload that skipped it (it lapsed) leaves it.
+   */
+  private readonly makeable=new Set<string>();
   /** Runs whose VM a reload made (the daemon says so): their end says it was removed (`closingWords`). */
   private readonly made=new Set<string>();
-  vmMade(house:string,id:string){const r=this.run(house,id);if(r&&(!terminal(r.status)||r.cleanupPending))this.made.add(id);}
+  vmMade(house:string,id:string){const r=this.run(house,id);this.makeable.delete(id);if(r&&(!terminal(r.status)||r.cleanupPending))this.made.add(id);}
   /** Runs whose VM a later reload could not make: never given their task, ending (`lateFailure`). */
   private readonly lost=new Set<string>();
+  /** Whether its start stops here: it ended, or its VM was lost (its end under way says why). */
+  private gone(r:ScoutRun){return terminal(r.status)||this.lost.has(r.id);}
   /**
    * A started run whose VM a later reload did not make (gone since, or it could not be made): ended, failed, its
    * allocation freed; its card, its launch card and its thread say why.
@@ -753,15 +769,17 @@ export class Scouts {
     if(terminal(r.status))return;
     this.log(`scout ${r.house}/${r.id}: stopped: ${outcome} (${reason})`);
     if(outcome==="vm-gone")this.vmGone.add(r.id);
-    const line=outcome==="vm-gone"?`❌ Stopped: ${reason}. Run it again if you still need it.`:`❌ Stopped: its VM could not be made again (${reason})`;
+    const line=outcome==="vm-gone"||outcome==="vm-lost"?`❌ Stopped: ${reason}. Run it again if you still need it.`:`❌ Stopped: its VM could not be made again (${reason})`;
     this.card(r,line);
     this.announce(r,line,true,true);
-    await this.deps.notice(r,line,"notice").catch(()=>this.log(`scout ${r.house}/${r.id}: why it stopped is not shown in its thread`));
+    // Its thread notice starts now, its place taken while it is still placed; its end never waits for the messenger.
+    void this.deps.notice(r,line,"notice").catch(()=>this.log(`scout ${r.house}/${r.id}: why it stopped is not shown in its thread`));
     await this.end(r,"failed");
   }
   /** The run's start ends here, failed, on `outcome` (its image could not be had, or its VM not made): no task. */
   private async startFailed(r:ScoutRun,outcome:string,reason:string){
     this.log(`scout ${r.house}/${r.id}: not started: ${outcome} (${reason})`);
+    if(outcome==="vm-gone")this.vmGone.add(r.id);
     this.startErrors.set(r.id,reason);
     this.card(r,`❌ Could not start: ${reason}`);
     // Its own thread may not be there yet: its launch card, in its bot's place, says it too, as its last word, even
@@ -774,8 +792,9 @@ export class Scouts {
    * approved, until the card links to its thread (`spawned`): then its thread's card says how it goes. `linked`: said
    * even once it links there, the link kept (a start that failed, a VM lost: "spawned" is not its last word).
    */
-  private announce(r:ScoutRun,line:string,final=false,linked=false){
-    const a=r.announcement;if(!a||!this.deps.rewrite||this.cardsFinal.has(r.id))return;
+  private announce(r:ScoutRun,line:string,final=false,linked=false,ending=false){
+    // An ended run's card said its last word as it ended (`markEnded`, `ending`): nothing later covers it.
+    const a=r.announcement;if(!a||!this.deps.rewrite||this.cardsFinal.has(r.id)||(terminal(r.status)&&!ending))return;
     const link=this.announced.has(r.id);if(link&&!linked)return;
     if(final)this.cardsFinal.add(r.id);
     this.cardEdit(r,()=>this.deps.rewrite!(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>${html(line)}</b>`,link));
@@ -869,30 +888,33 @@ export class Scouts {
     // Its thread opens with the next reload (`opened`): the card shows the task, and its status line how the start goes.
     this.card(r,"⏳ Starting its VM…",true);
     if((why=this.authority(r,h))){await this.changed(r,why);return;}
-    this.placing.add(r.id);
+    this.placing.add(r.id);this.makeable.add(r.id);
     try{await this.deps.launch();}finally{this.placing.delete(r.id);}
-    if(terminal(r.status))return;
+    if(this.gone(r))return;
     // Its VM not made by that reload (its image gone, its create failed): that run alone ends, told no task.
     const failure=this.startFailures.get(r.id);
     if(failure){this.startFailures.delete(r.id);await this.startFailed(r,failure.outcome,failure.reason);return;}
     // After its VM was made (a reload placed it): anything changed meanwhile ends it before it is told anything.
     why=await this.recheck(r);
-    if(terminal(r.status))return;
+    if(this.gone(r))return;
     if(why){await this.changed(r,why);return;}
     const ready=this.deps.held?.(r)?false:await this.deps.ready(r);
+    // Ended, or its VM lost, while its readiness was looked at: that end says why, never a late "did not come up".
+    if(this.gone(r))return;
     // Its bot became unavailable as it started: the run ends, cancelled, nothing but its own VM and storage gone.
     if(!ready&&this.deps.held?.(r)){await this.notStarted(r,"⏹ Not started: its bot can't run right now. Run it again once it can.");return;}
-    if(!ready){this.card(r,"❌ Could not start: its agent did not come up.");this.announce(r,"❌ Could not start: its agent did not come up.",true);throw new Error("Scout failed to become ready");}
+    // Its launch card's last word too, even once it links to its thread (its "spawned" was no success).
+    if(!ready){this.card(r,"❌ Could not start: its agent did not come up.");this.announce(r,"❌ Could not start: its agent did not come up.",true,true);throw new Error("Scout failed to become ready");}
     // Its values into the VM (amendment 7), after one more check, then the task.
     why=await this.recheck(r);
-    if(terminal(r.status))return;
+    if(this.gone(r))return;
     if(why){await this.changed(r,why);return;}
     // Each delivery is a wait: what was approved is checked again after every one, before the next (and the notice).
     for(const [key,value] of Object.entries(values)){
-      if(terminal(r.status))return;
+      if(this.gone(r))return;
       await this.deps.secret(r,key,value);
       why=await this.recheck(r);
-      if(terminal(r.status))return;
+      if(this.gone(r))return;
       if(why){await this.changed(r,why);return;}
     }
     this.values.delete(r.id);this.delivered.add(r.id);
@@ -901,9 +923,9 @@ export class Scouts {
     await this.deps.notice(r,`${this.name(r)} is ready (${took}) and starts on the task.`,"notice").catch(()=>{});
     // Right before its task is queued, after every await of its start: a run ended meanwhile gets nothing; anything
     // changed meanwhile (its bot's access among it) ends it, and nothing is queued.
-    if(terminal(r.status))return;
+    if(this.gone(r))return;
     why=await this.recheck(r);
-    if(terminal(r.status))return;
+    if(this.gone(r))return;
     if(why){await this.changed(r,why);return;}
     // Its VM lost since (a later reload could not make it again): no task, its gate stays shut; its end is under way.
     if(this.lost.has(r.id))return;
@@ -1351,9 +1373,7 @@ export class Scouts {
     if(terminal(r.status)&&!r.cleanupPending)return;
     // Its closing notice is prepared while it is still placed (its thread found by its placement).
     const initial=!terminal(r.status),notice=this.deps.closedNotice(r);
-    // Once its end is written (its launch card's last word said with it), nothing reads these for it any more: a run
-    // that has ended gets no task, and its card no "spawned" (`spawned`).
-    if(initial){this.markEnded(r,status);this.lost.delete(r.id);this.cardsFinal.delete(r.id);}
+    if(initial)this.markEnded(r,status);
     return this.cleanup(r,status,initial,notice);
   }
   /**
@@ -1370,8 +1390,11 @@ export class Scouts {
     const shown=this.cards.get(r.id)?.line??"";
     if(!shown.startsWith("❌"))this.card(r,status==="done"?`${r.outcome==="success"||!r.outcome?"✅":"⚠️"} Finished: ${r.outcome??"done"}${took}`:status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`);
     // Its launch card, while it links to no thread yet, says it too, unless a path said why already (its last word).
-    if(status!=="done")this.announce(r,status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`,true);
+    if(status!=="done")this.announce(r,status==="cancelled"?`⏹ Stopped${took}`:`❌ Failed${took}`,true,false,true);
     this.settle(r.id);
+    // Its end written and its last word said: nothing reads these for it any more (an ended run gets no task, no boot,
+    // and its launch card no later edit: `announce`, `spawned`), whether its cleanup succeeds or not, by any path.
+    this.lost.delete(r.id);this.cardsFinal.delete(r.id);this.makeable.delete(r.id);
   }
   /**
    * An ended run's cleanup: its files collected (`initial`: it ended just now), its VM gone (asked through the reload),
@@ -1422,6 +1445,8 @@ export class Scouts {
     for(const r of this.runs){
       if(r.cleanupPending){await this.end(r,r.status).catch(()=>{});continue;}
       if(terminal(r.status))continue;
+      // Its VM lost, and its end could not be written then: tried again (its loss was said once).
+      if(this.lost.has(r.id)){await this.end(r,"failed").catch(()=>{});continue;}
       const house=config.houses.find(h=>h.name===r.house);
       // A paused workspace's config drives nothing: a run of it is never ended for what that config says (its VM and
       // storage stay), only held with its bot, until the config is fixed.
@@ -1450,11 +1475,12 @@ export class Scouts {
   async stop(){clearInterval(this.timer);for(const id of this.cards.keys())this.settle(id);for(const set of this.controls.values())for(const c of set)c.abort();for(const r of this.runs.filter(r=>!terminal(r.status)))await this.end(r,"cancelled").catch(()=>{});for(const id of [...this.secrets.keys()])this.retireSecrets(id);this.redactors.clear();for(const id of [...this.decisions.keys()])this.forgetRun(id);}
   /**
    * What a run's closing notice says (its title given): its VM removed; gone already (`vm-gone`); or that it never had
-   * one (it ended before a reload made it). A run of an earlier process (ended by the restart) says its VM was removed.
+   * one (it ended before a reload made it). A run of an earlier process (ended by the restart), whose history this one
+   * does not know, says its VM was removed if it had one.
    */
   private closingWords(r:ScoutRun):(title:string)=>string{
-    const had=this.made.has(r.id)||!this.decisions.has(r.id),gone=this.vmGone.has(r.id);
-    const what=gone?"its VM was gone already":had?"its VM was removed":"it never had a VM";
+    const known=this.decisions.has(r.id),gone=this.vmGone.has(r.id);
+    const what=gone?"its VM was gone already":!known?"its VM, if it had one, was removed":this.made.has(r.id)?"its VM was removed":"it never had a VM";
     return title=>`${title} has ended; ${what}. Conversation history stays here.`;
   }
   /** Runs that ended because their VM was gone (`vm-gone`): their closing notice says so. */
