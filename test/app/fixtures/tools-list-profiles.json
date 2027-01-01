@@ -28,6 +28,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -78,7 +80,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
+      "sha256": "acc9355c232d3aecd7c64e690428b5356c3b9aa4ecdb7679ec5a276d7361da1e"
     },
     "sideworker": {
       "names": [
@@ -310,6 +312,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -360,7 +364,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
+      "sha256": "acc9355c232d3aecd7c64e690428b5356c3b9aa4ecdb7679ec5a276d7361da1e"
     },
     "sideworker": {
       "names": [
@@ -465,6 +469,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -515,7 +521,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
+      "sha256": "acc9355c232d3aecd7c64e690428b5356c3b9aa4ecdb7679ec5a276d7361da1e"
     },
     "sideworker": {
       "names": [
@@ -600,6 +606,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -647,7 +655,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "a09737983940b96033489a9020c0b6ce87b2a7e1d8b8cf9c0a67e351b24cae73"
+      "sha256": "00ecc6ec8eb717ab3ff4507d2736774eb43e057e0a32f390e591e6e4b8b0d662"
     },
     "sideworker": {
       "names": [
@@ -752,6 +760,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -802,7 +812,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "b0c454a82380be3590ce902a90f42a793e92880eefdc7c9e256728dac23bf942"
+      "sha256": "acc9355c232d3aecd7c64e690428b5356c3b9aa4ecdb7679ec5a276d7361da1e"
     },
     "sideworker": {
       "names": [
@@ -1011,6 +1021,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1055,7 +1067,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "9d3aecb3c538020eefeff72571c1811e2167b532bcc88795206aadf6229e6645"
+      "sha256": "b55a0622c0facb83ec9d659d726880693f7bfd4bc3fa6c9811810b61226e614c"
     },
     "sideworker": {
       "names": [
@@ -1154,6 +1166,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1198,7 +1212,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "9d3aecb3c538020eefeff72571c1811e2167b532bcc88795206aadf6229e6645"
+      "sha256": "b55a0622c0facb83ec9d659d726880693f7bfd4bc3fa6c9811810b61226e614c"
     },
     "sideworker": {
       "names": [
@@ -1297,6 +1311,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1342,7 +1358,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "6df445c558f691c6a6373e918b65fc39c22fd3315f06169266cc4c31330bf270"
+      "sha256": "e12b1cbedf902cc5b08589c79e675c66cf19dddafd2f0d0f79b913d0f99a5ed5"
     },
     "sideworker": {
       "names": [
@@ -1447,6 +1463,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1492,7 +1510,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "6df445c558f691c6a6373e918b65fc39c22fd3315f06169266cc4c31330bf270"
+      "sha256": "e12b1cbedf902cc5b08589c79e675c66cf19dddafd2f0d0f79b913d0f99a5ed5"
     },
     "sideworker": {
       "names": [
@@ -1597,6 +1615,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1644,7 +1664,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "a09dccca95ad4fef060b5e4117396716b01e327661f8b393611a21247002700a"
+      "sha256": "3101a4e24f0f77782850aa13a75d23f94d6d87c90ce4fdd44b0819044bc6a541"
     },
     "sideworker": {
       "names": [
@@ -1814,6 +1834,8 @@
         "scout_file",
         "scout_secret",
         "scout_secret_refuse",
+        "routine_run",
+        "routine_draft",
         "secret_request",
         "volume_request",
         "workspace_resources",
@@ -1855,7 +1877,7 @@
         "preview_list",
         "preview_close"
       ],
-      "sha256": "bf45e26f9461e7c895878f117699485a41c010e5e7c6a6712a1373dde3ce27f0"
+      "sha256": "dc7e69723c23d4ca649cf240811206f0435ce0fe55b4dfaec51b1788d5a233bd"
     },
     "sideworker": {
       "names": [
