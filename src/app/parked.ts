@@ -5,7 +5,7 @@ import { createWhole, sweepTemporaries, temporaryOf, withFileLock } from "../inf
 import { assertDataDestination, byTarget, dataTarget, publishedAlready, publishTarget, readDataFile, sweepStaged, unpublish, type DataContributor, type FilesContributor, type Published, type TargetFiles } from "./backup-data";
 import { syncFolder, writeNewSynced } from "../infra/durable-files";
 import type { AgentKey } from "../core/keys";
-import { declaredFile, shownName, validRelative, type BackupKey } from "../core/backup-data";
+import { declaredFile, keyOfPath, shownName, validRelative, type BackupKey } from "../core/backup-data";
 import { HouseholdError } from "../core/errors";
 import { copyPlainTree, sameFile } from "../infra/plain-tree";
 import { indexedFiles, MAX_INDEX_BYTES, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason, type ParkedRestore } from "../infra/parked-data";
@@ -359,7 +359,12 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
     const folder = join(dirname(configFile), contributor.folder);
     const files = entry.files.map((path) => {
       const file = declaredFile(contributor.data, path, owned);
-      if (!file) throw new HouseholdError(`${contributor.data.label}: parked ${shownName(path)} is not a file it keeps for this Household's keys: not restored`);
+      if (!file) {
+        // All or nothing: an entry is restored whole, never only the keys this Household has (its index never shrinks).
+        const key = keyOfPath(contributor.data, path);
+        if (key !== undefined) throw new HouseholdError(`${contributor.data.label}: parked entry ${shownName(id)} holds key ${shownName(key)}'s sign-in, and this Household has no such key of that account; an entry is restored whole or not at all, so nothing was restored: add that key again, or remove the entry (\`house parked remove ${id}\`)`);
+        throw new HouseholdError(`${contributor.data.label}: parked ${shownName(path)} is not a file it keeps for this Household's keys: not restored`);
+      }
       const content = readDataFile(contributor, join(dir, entry.name), file);
       assertDataDestination(contributor, folder, file);
       return { file, content, target: dataTarget(folder, file) };
@@ -374,8 +379,13 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
       // What holds exactly what it would be restored with already is done (one cut off after it published, before the
       // entry was dropped): never in the way, never written again.
       const pending = targets.filter((target) => !publishedAlready(folder, target));
-      const inTheWay = pending.map(({ aside }) => join(folder, aside)).filter((target) => lstatSync(target, { throwIfNoEntry: false }));
-      if (inTheWay.length && !force) throw new HouseholdError(`in the way: ${inTheWay.join(", ")}. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
+      const blocked = pending.filter(({ aside }) => lstatSync(join(folder, aside), { throwIfNoEntry: false }));
+      const inTheWay = blocked.map(({ aside }) => join(folder, aside));
+      if (inTheWay.length && !force) {
+        // Named by key where it has one: the entry is restored whole or not at all, so one key in the way stops every key.
+        const named = blocked.map(({ aside, files: each }) => { const key = each[0]?.file.key?.name; return key === undefined ? join(folder, aside) : `key ${key} (${join(folder, aside)})`; });
+        throw new HouseholdError(`in the way: ${named.join(", ")}; an entry is restored whole or not at all, so nothing was restored. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
+      }
       writeAll(inTheWay, pending);
     };
     const writeAll = (inTheWay: string[], pending: TargetFiles[]) => {

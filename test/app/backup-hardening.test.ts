@@ -158,7 +158,7 @@ test("a parked restore cut off after it published, before the entry was dropped:
   mkdirSync(dirname(again.auth), { recursive: true });
   writeFileSync(again.auth, CODEX_AUTH);
   writeFileSync(join(dirname(again.auth), "other.json"), "{}");
-  expect(await fails(restoreParked(again.paths.stateDir, again.paths.configFile, again.id, await keysOf(again.paths.configFile), contributors()))).toStartWith(`in the way: ${dirname(again.auth)}.`);
+  expect(await fails(restoreParked(again.paths.stateDir, again.paths.configFile, again.id, await keysOf(again.paths.configFile), contributors()))).toStartWith(`in the way: key codex (${dirname(again.auth)});`);
 });
 
 for (const mode of ["drop-index", "drop-rm"]) {
@@ -295,4 +295,39 @@ test("a local plugin added over a bundled one whose data holds secrets is still 
   const bundled = [{ manifest: { name: "household-plugin-keys", version: "1.0.0", household: { id: "keys", data: { holdsSecrets: true } } } }];
   expect(secretHolders([{ id: "keys", version: "1.1.0", source: "local", dataVersion: 1 }], bundled, () => ({ holdsSecrets: false }))).toEqual(["keys"]);
   expect(secretHolders([{ id: "other", version: "1.0.0", source: "local", dataVersion: 1 }], bundled, () => ({ holdsSecrets: false }))).toEqual([]);
+});
+
+// ---- H9: a parked entry is restored whole or not at all ------------------------------------------------------------
+
+/** `blank`, with keys `codex` and `other`'s ChatGPT sign-ins parked in one entry; `other` in the config only when `both`. */
+async function parkedTwo({ both }: { both: boolean }) {
+  const setup = await blank();
+  if (both) await new ConfigStore(setup.paths.configFile, withBundledKinds, []).addKey("other", { provider: "openai", value: "codex-chatgpt:portable-account" });
+  const from = tempDir();
+  for (const key of ["codex", "other"]) {
+    mkdirSync(join(from, key));
+    writeFileSync(join(from, key, "auth.json"), CODEX_AUTH);
+  }
+  const parking: Parking[] = [{ entry: { name: "codex-chatgpt", label: "Codex subscription", reason: "unknown", data: { id: "codex-chatgpt", version: 1 }, files: ["codex/auth.json", "other/auth.json"] }, from: { dir: from } }];
+  writeParked(setup.paths.stateDir, RESTORE, planParked({ created: "2026-12-23T12:00:00.000Z", household: "0.0.0" }, "2026-12-23T12:00:00.000Z", parking), parking);
+  const index = join(setup.paths.stateDir, "parked", RESTORE, "parked.json");
+  return { ...setup, id: `${RESTORE}/codex-chatgpt`, index, before: readFileSync(index, "utf8") };
+}
+
+test("a parked entry with a key this Household lacks is refused whole, naming the key: nothing restored, the entry as it was", async () => {
+  const setup = await parkedTwo({ both: false });
+  expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors()))).toBe(`Codex subscription: parked entry ${setup.id} holds key other's sign-in, and this Household has no such key of that account; an entry is restored whole or not at all, so nothing was restored: add that key again, or remove the entry (\`house parked remove ${setup.id}\`)`);
+  expect(existsSync(dirname(setup.auth))).toBe(false);
+  expect(readFileSync(setup.index, "utf8")).toBe(setup.before);
+});
+
+test("a parked entry with one key in the way is refused whole, naming that key: the other key is not restored either", async () => {
+  const setup = await parkedTwo({ both: true });
+  const other = join(dirname(dirname(setup.auth)), "other");
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, "auth.json"), "its own");
+  expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors()))).toStartWith(`in the way: key other (${other}); an entry is restored whole or not at all, so nothing was restored.`);
+  expect(existsSync(dirname(setup.auth))).toBe(false);
+  expect(readFileSync(join(other, "auth.json"), "utf8")).toBe("its own");
+  expect(readFileSync(setup.index, "utf8")).toBe(setup.before);
 });

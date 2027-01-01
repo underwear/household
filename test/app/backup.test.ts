@@ -1672,7 +1672,7 @@ test("parked data: listed with whether it can be restored here; restored where i
   const auth = join(dedicatedAuthRoot(dest.paths.configFile), "codex", "auth.json");
   mkdirSync(dirname(auth), { recursive: true });
   writeFileSync(auth, "in the way");
-  expect(await fails(restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors))).toStartWith(`in the way: ${dirname(auth)}. With Household stopped,`);
+  expect(await fails(restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors))).toStartWith(`in the way: key codex (${dirname(auth)}); an entry is restored whole or not at all, so nothing was restored. With Household stopped,`);
   expect(await restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors, { force: true, now: NOW })).toEqual([dirname(auth)]);
   expect(readFileSync(auth, "utf8")).toBe(CODEX_AUTH);
   expect(readdirSync(dirname(dirname(auth))).sort()).toEqual(["codex", `codex${BAK}`]);
