@@ -1039,7 +1039,7 @@ test("a contributor this Household does not have, or whose data is newer, is par
   expect(readFileSync(join(parked.dir, "future-store", "codex", "auth.json"), "utf8")).toBe(CODEX_AUTH);
   expect(statSync(join(parked.dir, "future-store", "codex", "auth.json")).mode & 0o777).toBe(0o600);
   expect(statSync(join(parked.dir, "parked.json")).mode & 0o777).toBe(0o600);
-  expect(dest.lines).toContain(`parked: Codex subscription (future-store v1), 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(parked.dir, "future-store")}: this Household has nothing that uses it`);
+  expect(dest.lines).toContain(`parked: Codex subscription (future-store v1), 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(parked.dir, "future-store")}: this Household has nothing that uses it: update Household, or remove it`);
   // This Household's own ChatGPT store is not in that backup: its key signs in again.
   expect(dest.lines).toContain("Codex subscription codex: not in this backup (the Household that made it did not have it): sign in again");
   expect(dest.lines.join("\n")).not.toContain("portable-refresh-secret");
@@ -1143,14 +1143,14 @@ test("parked data is said by `house status` and `house doctor` until the owner d
   await importHousehold(dest.deps, await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "ghost-home")));
   const { dir } = parkedIn(dest.paths.stateDir);
   const line = `parked: bot homes no restored bot has, 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(dir, "volumes")}: nothing in the restored Household names it`;
-  expect(parkedLines(dest.paths.stateDir)).toEqual([line]);
+  expect(parkedLines(dest.paths.stateDir, [])).toEqual([line]);
   expect(dataLines({ dataProblems: ["x"], parked: [line] })).toEqual(["data: x (house doctor)", line]);
   mkdirSync(join(dest.paths.stateDir, "parked", "broken"));
   const broken = `parked data in ${join(dest.paths.stateDir, "parked", "broken")} cannot be read (it has no plain parked.json): an export refuses until it is fixed or moved out of ${join(dest.paths.stateDir, "parked")}`;
-  expect(parkedLines(dest.paths.stateDir)).toEqual([line, broken]);
+  expect(parkedLines(dest.paths.stateDir, [])).toEqual([line, broken]);
   // Doctor fails on the one that cannot be read: an export refuses then.
-  expect(parkedFindings(dest.paths.stateDir)).toEqual([{ text: line }, { text: broken, unreadable: true }]);
-  expect(parkedLines(tempDir())).toEqual([]);
+  expect(parkedFindings(dest.paths.stateDir, [])).toEqual([{ text: line }, { text: broken, unreadable: true }]);
+  expect(parkedLines(tempDir(), [])).toEqual([]);
   // In Household's state, which no volume may be.
   expect(protectedFolderList(dest.paths).some(({ path }) => dir.startsWith(`${path}/`))).toBe(true);
 });
@@ -1204,7 +1204,7 @@ test("an export never writes a backup its own import refuses: a parked folder's 
   const refused = join(tempDir(), "odd.tar.gz");
   expect(await fails(exportHousehold(odd.deps, refused))).toBe(`parked data in ${join(odd.paths.stateDir, "parked", "old backup é")} has a name a backup does not take: rename it to plain letters, digits, dots and dashes, then run the export again`);
   expect(existsSync(refused)).toBe(false);
-  expect(parkedFindings(odd.paths.stateDir).filter((finding) => finding.unreadable).length).toBe(1);
+  expect(parkedFindings(odd.paths.stateDir, []).filter((finding) => finding.unreadable).length).toBe(1);
 
   // The longest name a backup takes, there already with other files: the one carried in is cut short to take its suffix.
   const long = "x".repeat(128);

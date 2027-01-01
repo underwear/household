@@ -10,7 +10,7 @@ import { backupContributors, publishTarget, type DataContributor } from "../../s
 import { knownCredentialSources } from "../../src/app/agents";
 import { exportHousehold } from "../../src/app/export";
 import { householdConfig } from "../../src/app/kinds";
-import { carryParked, listParked, planParked, removeParked, restoreParked, writeParked, type Parking } from "../../src/app/parked";
+import { carryParked, listParked, parkedLines, planParked, removeParked, restoreParked, writeParked, type Parking } from "../../src/app/parked";
 import { homesRoot } from "../../src/app/homes";
 import type { BackupDeps } from "../../src/app/backup";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -213,4 +213,17 @@ test("a taker of a cut-off restore that gives up unfinished leaves its record, f
   const there = readBackupLock(stateDir);
   expect(there && "state" in there ? { phase: there.state.phase, failed: there.state.failed } : undefined).toEqual({ phase: cutOffPhase, failed: true });
   expect(() => refuseStartForBackup(stateDir, T0)).toThrow("a restore stopped midway at t");
+});
+
+// ---- M3: what status and doctor say a parked entry needs is what `house parked` says -------------------------------
+
+test("a parked sign-in this Household reads now is said as one to put back, whatever it was parked for; one it can't, why not", async () => {
+  const setup = await parkedCodex();
+  const where = `in ${join(setup.restoreDir, "codex-chatgpt")}`;
+  // Parked by a Household without its contributor ("unknown"); this one has it.
+  expect(parkedLines(setup.paths.stateDir, contributors())).toEqual([`parked: Codex subscription (codex-chatgpt v1), 1 file(s) from the backup made 2026-12-23T12:00:00.000Z by Household 0.0.0, ${where}: Household reads it now: put it back with \`house parked restore ${setup.id}\``]);
+  expect(listParked(setup.paths.stateDir, contributors()).entries[0]).toMatchObject({ restorable: true });
+  expect(parkedLines(setup.paths.stateDir, [])[0]).toEndWith(`${where}: this Household has nothing that uses it: update Household, or remove it`);
+  const newer = contributors().map((each) => (each.data.kind === "files" ? { ...each, data: { ...each.data, version: 0 } } : each));
+  expect(parkedLines(setup.paths.stateDir, newer)[0]).toEndWith(`${where}: its data is newer than this Household reads: update Household`);
 });

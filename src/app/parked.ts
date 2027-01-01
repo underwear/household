@@ -21,17 +21,26 @@ const REASONS: Record<ParkedReason, string> = {
   unclaimed: "nothing in the restored Household names it",
 };
 
-/** One line for an entry of restore folder `dir`: what it is, where it came from, why it is parked. */
-export function parkedLine(dir: string, index: ParkedIndex, entry: ParkedEntry): string {
+/**
+ * One line for an entry of restore folder `dir`: what it is, where it came from, and what it needs now, by this
+ * Household's `contributors` (as `house parked` and the admin say it): a contributor's data this Household reads now
+ * says how to put it back, whatever it was parked for (Household updated since, say); else why not.
+ */
+export function parkedLine(dir: string, index: ParkedIndex, entry: ParkedEntry, contributors: readonly DataContributor[]): string {
   const whose = entry.data ? ` (${entry.data.id} v${entry.data.version})` : "";
-  return `parked: ${entry.label}${whose}, ${entry.files.length} file(s) from the backup made ${index.archive.created} by Household ${index.archive.household}, in ${join(dir, entry.name)}: ${REASONS[entry.reason]}`;
+  const why = entry.data ? notRestorable(entry, contributors) : REASONS[entry.reason];
+  const needs = why ?? `Household reads it now: put it back with \`house parked restore ${basename(dir)}/${entry.name}\``;
+  return `parked: ${entry.label}${whose}, ${entry.files.length} file(s) from the backup made ${index.archive.created} by Household ${index.archive.household}, in ${join(dir, entry.name)}: ${needs}`;
 }
 
 /** A line of what is parked; `unreadable`: a folder that cannot be read, which an export refuses to leave out. */
 export interface ParkedFinding { text: string; unreadable?: true }
 
-/** What `house status` and `house doctor` say of the parked data in the state dir: one per entry, and each folder that cannot be read. */
-export function parkedFindings(stateDir: string): ParkedFinding[] {
+/**
+ * What `house status` and `house doctor` say of the parked data in the state dir, by this Household's `contributors`: one
+ * per entry, and each folder that cannot be read.
+ */
+export function parkedFindings(stateDir: string, contributors: readonly DataContributor[]): ParkedFinding[] {
   const root = parkedRoot(stateDir);
   const unreadable = (dir: string, why: string): ParkedFinding => ({ text: `parked data in ${dir} cannot be read (${why}): an export refuses until it is fixed or moved out of ${root}`, unreadable: true });
   let restores;
@@ -40,12 +49,12 @@ export function parkedFindings(stateDir: string): ParkedFinding[] {
     const dir = join(root, each.restore);
     if ("problem" in each) return [unreadable(dir, each.problem)];
     if (!restoreName(each.restore)) return [unreadable(dir, "its name is not one a backup takes: rename it to plain letters, digits, dots and dashes")];
-    return each.index.entries.map((entry) => ({ text: parkedLine(dir, each.index, entry) }));
+    return each.index.entries.map((entry) => ({ text: parkedLine(dir, each.index, entry, contributors) }));
   });
 }
 
 /** `parkedFindings`, as lines. */
-export const parkedLines = (stateDir: string): string[] => parkedFindings(stateDir).map((finding) => finding.text);
+export const parkedLines = (stateDir: string, contributors: readonly DataContributor[]): string[] => parkedFindings(stateDir, contributors).map((finding) => finding.text);
 
 /** Whether `name` may name a restore folder: one plain segment (the manifest's `parked` takes no other). */
 const restoreName = (name: string) => validRelative(name) && !name.includes("/");

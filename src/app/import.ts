@@ -631,7 +631,7 @@ async function importHeld(
       if (parkIndex) {
         const dir = writeParked(paths.stateDir, `${backupStamp(parkedAt)}-${randomBytes(2).toString("hex")}`, parkIndex, parking, parkedHold?.refresh);
         restored.push("parked data");
-        for (const each of parkIndex.entries) log(parkedLine(dir, parkIndex, each));
+        for (const each of parkIndex.entries) log(parkedLine(dir, parkIndex, each, contributors));
       }
       for (const { restore, dir, already } of carried) {
         const placed = carryIn(paths.stateDir, restore, dir, already, parkedHold?.refresh);
