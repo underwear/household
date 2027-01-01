@@ -315,6 +315,21 @@ test("a key whose files don't match it (withheld: mismatch) is ended at once and
   expect(r.script.booted).toBe(0);
 });
 
+test("r3 M1: a key kept beside a copy saved outside Household (withheld: diverged) is ended at once in its own words, never a crash's, and never renewed", async () => {
+  const r = rig(30 * 60_000);
+  r.store.withheldAs = "diverged";
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(HOUR);
+  expect(log.ended).toEqual(["sub"]);
+  expect(log.published).toEqual([]);
+  expect(r.script.booted).toBe(0);
+  expect(r.lines.filter((line) => line.includes("another copy of it was saved outside Household"))).toHaveLength(1);
+  expect(r.lines.join("\n")).not.toContain("a crash");
+});
+
 test("a key whose life is gone (removed, signed in again) stays quiet: nothing published, nothing said, nothing scheduled", async () => {
   const r = rig(30 * 60_000);
   const log = outLog();

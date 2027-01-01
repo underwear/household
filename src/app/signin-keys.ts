@@ -79,6 +79,8 @@ export interface SigninKeysDeps {
   seam?(point: string, key: string): void | Promise<void>;
   /** A test's folder sync (its answer, or a throw: the file system's error): never given in production. */
   sync?(folder: string): void | Promise<void>;
+  /** The clock (ms since the epoch) a freshness comparison reads (r3 M1); the system's when not given. */
+  now?(): number;
 }
 
 const at = (source: string, key: string) => `${source}\n${key}`;
@@ -160,6 +162,9 @@ export class SigninKeys {
 
   /** A test's point (a crash, an error) before a step of key `key`'s; nothing in production. */
   async seam(point: string, key: string): Promise<void> { await this.deps.seam?.(point, key); }
+
+  /** The clock a freshness comparison reads (ms since the epoch). */
+  now(): number { return this.deps.now ? this.deps.now() : Date.now(); }
 
   // ---- the slot -----------------------------------------------------------------------------------------------------
 
@@ -466,22 +471,31 @@ export class SigninKeys {
       // another access token, whose freshness against the rotation nothing here can tell) keeps the rotation beside it for
       // repair, neither chosen, neither lost.
       let conflict = base === undefined;
+      let diverged = false;
       if (base !== undefined && holder.input !== undefined && base.digest !== holder.input) {
         const same = baseCredential !== undefined && baseCredential === holder.inputCredential;
         if (!same) {
           if (def.facts.credential === undefined) return "changed";
           if (baseCredential !== undefined && (await this.completeSignin(def, folder, base.text, account))) return "changed";
           conflict = true;
-        } else if (baseSignin === undefined || baseSignin !== holder.inputSignin) conflict = true;
+        } else if (baseSignin === undefined) conflict = true;
+        else if (baseSignin !== holder.inputSignin) {
+          // The same credential beside another access token: the outside copy kept, the rotation set aside, when the
+          // rotation holds nothing it lacks (its refresh token the same, its access token no fresher); otherwise both kept,
+          // the owner told which case it is (`diverged`).
+          if (await this.completeSignin(def, folder, base.text, account) && supersedes(def.facts, base.text, text, this.now())) return "changed";
+          conflict = true;
+          diverged = true;
+        }
       }
       if ((await folder.kind([CANDIDATE])) !== "absent") throw new HouseholdError(`key '${key}': a candidate waits already`);
       const candidate = sha256Hex(text);
-      this.deps.lives.bump(source, key, conflict ? "incomplete" : "pending");
+      this.deps.lives.bump(source, key, conflict ? (diverged ? "diverged" : "incomplete") : "pending");
       if (!conflict) this.notePending(source, key, candidate);
-      const expected = { v: 1, base: baseDigest, candidate, account, ...(baseCredential === undefined ? {} : { baseCredential }), ...(baseSignin === undefined ? {} : { baseSignin }), ...(conflict ? { conflict: true as const } : {}) };
+      const expected = { v: 1, base: baseDigest, candidate, account, ...(baseCredential === undefined ? {} : { baseCredential }), ...(baseSignin === undefined ? {} : { baseSignin }), ...(conflict ? { conflict: true as const } : {}), ...(diverged ? { diverged: true as const } : {}) };
       const descriptor = JSON.stringify(expected);
       // The descriptor read back is this one, every field of it.
-      const isOurs = (there: CandidateDescriptor | undefined) => there !== undefined && there.base === expected.base && there.candidate === candidate && there.account === account && there.baseCredential === expected.baseCredential && there.baseSignin === expected.baseSignin && (there.conflict === true) === conflict;
+      const isOurs = (there: CandidateDescriptor | undefined) => there !== undefined && there.base === expected.base && there.candidate === candidate && there.account === account && there.baseCredential === expected.baseCredential && there.baseSignin === expected.baseSignin && (there.conflict === true) === conflict && (there.diverged === true) === diverged;
       // A write renamed into place whose folder's sync failed is written (m3): taken as done, never retried as missing.
       const landed = async (write: () => Promise<unknown>) => { try { await write(); } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; } };
       try {
@@ -729,6 +743,20 @@ export function signinDigest(facts: Pick<SigninFacts, "published" | "credential"
   let published: string | undefined, credential: string | undefined;
   try { published = facts.published?.(text); credential = facts.credential?.(text); } catch { return undefined; }
   return typeof published === "string" && published.length > 0 && typeof credential === "string" && credential.length > 0 ? sha256Hex(JSON.stringify([published, credential])) : undefined;
+}
+
+/**
+ * Whether canonical file `live` makes a candidate `candidate` redundant (r3 M1): both carry the same credential (the
+ * candidate holds no refresh token the live file lacks) and the live access token is the fresher, expiring later than
+ * the candidate's or the candidate's run out already at `now`. False whenever either's times or credential can't be read.
+ */
+export function supersedes(facts: Pick<SigninFacts, "credential" | "times">, live: string, candidate: string, now: number): boolean {
+  const credential = credentialDigest(facts, live);
+  if (credential === undefined || credential !== credentialDigest(facts, candidate)) return false;
+  let liveExpires: unknown, candidateExpires: unknown;
+  try { liveExpires = facts.times?.(live)?.expiresAt; candidateExpires = facts.times?.(candidate)?.expiresAt; } catch { return false; }
+  if (typeof liveExpires !== "number" || typeof candidateExpires !== "number" || !Number.isFinite(liveExpires) || !Number.isFinite(candidateExpires) || liveExpires <= 0 || candidateExpires <= 0) return false;
+  return liveExpires > candidateExpires || candidateExpires <= now;
 }
 
 /** The digest of the credential canonical file `text` carries (`SigninFacts.credential`), or undefined. */

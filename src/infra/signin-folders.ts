@@ -32,10 +32,12 @@ export interface CommitManifest { v: 1; op: string; key: string; marker: string;
  * A rotation's quarantine descriptor: the canonical file it was based on, the candidate, the marker's account; the
  * digest of the base's credential (`baseCredential`: what tells a real replacement from the base reformatted, P6.9 H-A);
  * the digest of the base's sign-in as its source parses it (`baseSignin`: what it serves and its credential, P6.9 r3
- * M1: only a base whose sign-in is unchanged is the base reformatted); and `conflict` when the live file was no sign-in
- * of the key as the rotation came back (kept for repair, never promoted, never superseded on its own).
+ * M1: only a base whose sign-in is unchanged is the base reformatted); `conflict` when the live file was no sign-in
+ * of the key as the rotation came back (kept for repair, never promoted, never superseded on its own); and `diverged`
+ * when the live file kept the base's credential beside another access token and which of it and the candidate is newer
+ * can't be told (both kept, the owner told so).
  */
-export interface CandidateDescriptor { v: 1; base: string; candidate: string; account: string; baseCredential?: string; baseSignin?: string; conflict?: true }
+export interface CandidateDescriptor { v: 1; base: string; candidate: string; account: string; baseCredential?: string; baseSignin?: string; conflict?: true; diverged?: true }
 /** A check's verdict on exactly one candidate. */
 export interface CandidateVerdict { v: 1; candidate: string; verdict: "foreign" }
 
@@ -63,11 +65,13 @@ export function parseDescriptor(text: string): CandidateDescriptor | undefined {
   if (value.baseCredential !== undefined && (typeof value.baseCredential !== "string" || !SHA.test(value.baseCredential))) return undefined;
   if (value.baseSignin !== undefined && (typeof value.baseSignin !== "string" || !SHA.test(value.baseSignin))) return undefined;
   if (value.conflict !== undefined && value.conflict !== true) return undefined;
+  if (value.diverged !== undefined && value.diverged !== true) return undefined;
   return {
     v: 1, base: value.base, candidate: value.candidate, account: value.account,
     ...(value.baseCredential === undefined ? {} : { baseCredential: value.baseCredential }),
     ...(value.baseSignin === undefined ? {} : { baseSignin: value.baseSignin }),
     ...(value.conflict ? { conflict: true as const } : {}),
+    ...(value.diverged ? { diverged: true as const } : {}),
   };
 }
 

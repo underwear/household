@@ -145,7 +145,7 @@ export class FakeStore implements PluginSigninStore {
   text?: string;
   candidateText?: string;
   verdict = false;
-  withheldAs?: "mismatch" | "incomplete";
+  withheldAs?: "mismatch" | "incomplete" | "diverged";
   life = true;
   holder?: { kind: "exchange" | "verify"; lease: Lease & { ended: boolean } };
   /** Leases refused this many times more (a sign-in's reservation, say). */

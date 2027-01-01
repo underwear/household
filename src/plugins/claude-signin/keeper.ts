@@ -253,6 +253,7 @@ export class ClaudeKeeper {
       if (withheld === "pending") { await this.pending(gen, ref, store, first); return; }
       if (withheld === "foreign") { this.ended(gen, ref, `Claude sign-in '${name}' was renewed for another account: it is kept aside and never used; sign in again ${again}`); return; }
       if (withheld === "incomplete") { this.ended(gen, ref, `Claude sign-in '${name}': a crash left its sign-in data unfinished; its bots get no answers from Claude until it is signed in again ${again}`); return; }
+      if (withheld === "diverged") { this.ended(gen, ref, `Claude sign-in '${name}': another copy of it was saved outside Household and which of it and Household's renewal is newer can't be told: both are kept, and its bots get no answers from Claude until it is signed in again ${again}`); return; }
       if (withheld !== undefined) { this.ended(gen, ref, `Claude sign-in '${name}': its sign-in data doesn't match the key; its bots get no answers from Claude until it is signed in again ${again}`); return; }
       const read = await store.read("credentials.json");
       let credentials = read ? parseCredentials(read.text) : undefined;

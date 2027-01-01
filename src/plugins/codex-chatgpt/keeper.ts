@@ -409,6 +409,7 @@ export class ChatgptKeeper {
       }
       if (withheld === "foreign") { this.ended(gen, ref, `ChatGPT sign-in '${name}' was renewed for another account: it is kept aside and never used; sign in again (${again})`); return; }
       if (withheld === "incomplete") { this.ended(gen, ref, `ChatGPT sign-in '${name}': a crash or an older release left its sign-in data unfinished; its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`); return; }
+      if (withheld === "diverged") { this.ended(gen, ref, `ChatGPT sign-in '${name}': another copy of it was saved outside Household and which of it and Household's renewal is newer can't be told: both are kept, and its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`); return; }
       if (withheld !== undefined) { this.ended(gen, ref, `ChatGPT sign-in '${name}': its sign-in data doesn't match the key; its bots get no answers from ChatGPT until it is signed in again (${again})`); return; }
       const read = await store.read("auth.json");
       if (gen.stopped) return;

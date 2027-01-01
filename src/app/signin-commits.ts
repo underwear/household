@@ -6,7 +6,7 @@ import type { EditOptions } from "../infra/config-store";
 import { listPlainFolder, plainEntryKind, RenamedNotSynced, sha256Hex } from "../infra/plain-folder";
 import { CANDIDATE, DESCRIPTOR, DISPOSAL_PREFIX, listDisposals, MANIFEST, parseManifest, removeDisposal, STAGE, VERDICT, type CommitManifest, type KeyFolder } from "../infra/signin-folders";
 import type { Fence, FencePermit, SigninFences } from "./signin-fences";
-import { credentialDigest, signinDigest, type SigninKeys, type SigninStoreDef } from "./signin-keys";
+import { credentialDigest, signinDigest, supersedes, type SigninKeys, type SigninStoreDef } from "./signin-keys";
 import type { StoreKey, Withheld } from "./signin-lives";
 import type { SaveOp } from "./signin-saves";
 
@@ -31,6 +31,7 @@ export const NOT_SAVED_WORDS = (key: string) => `the sign-in of key '${key}' was
 export const LEFT_DATA_WORDS = (key: string) => `key '${key}' still has sign-in data from before: house key rm ${key}`;
 export const heldSaveWords = (key: string) => `key ${key}: a sign-in's save left evidence that can't be checked; the key stays unavailable until it is removed (house key rm ${key}) or signed in again`;
 export const heldCandidateWords = (key: string) => `key ${key}: its sign-in's renewal can't be checked now (its file can't be read); it is kept and the key stays unavailable until a restart reads it`;
+export const supersededCandidateWords = (key: string) => `key ${key}: a renewal left from before Household stopped was older than the copy of its sign-in saved outside Household meanwhile: the newer one is kept and used`;
 export const RESET_REFUSED_WORDS = (key: string) => `key '${key}' changed while it was being signed in again: nothing was changed; sign in again`;
 
 /** household.yaml as a commit edits and checks it. */
@@ -349,18 +350,29 @@ export class SigninCommits {
     //   account than the candidate was for: a real replacement; the candidate and any verdict go;
     // - the candidate's own base reformatted (the same sign-in: its credential and what it serves, r3 M1): the candidate
     //   still renews it, its base moved there;
-    // - anything else (half a file, no conclusive read, an older descriptor without its base's credential or sign-in, the
-    //   same credential beside another access token: a file saved from outside whose freshness against the candidate
-    //   nothing here can tell): both kept, the key withheld for repair (`withheld`: incomplete), neither installed, the
-    //   newer of the two never lost.
+    // - the same credential beside another access token (a copy saved from outside): the candidate goes when it holds
+    //   nothing the live file lacks (its refresh token the same, its access token no fresher: `supersedes`), said once;
+    //   otherwise both kept, the key withheld and the owner told which case it is (`diverged`), the newer never lost;
+    // - anything else (half a file, no conclusive read, an older descriptor without its base's credential): both kept,
+    //   the key withheld for repair (`withheld`: incomplete), neither installed.
     const current = await this.currentAccount(def, key);
     if (current === undefined || !(await this.keys.completeSignin(def, folder, live.text, current))) return "done";
     const liveCredential = credentialDigest(def.facts, live.text);
     if (def.facts.credential !== undefined && current === descriptor.account) {
       if (descriptor.baseCredential === undefined || liveCredential === undefined) return "done";
       if (liveCredential === descriptor.baseCredential) {
-        if (descriptor.baseSignin === undefined || signinDigest(def.facts, live.text) !== descriptor.baseSignin) return "done";
-        if (!foreign) await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, base: live.digest }));
+        const liveSignin = signinDigest(def.facts, live.text);
+        if (descriptor.baseSignin !== undefined && liveSignin === descriptor.baseSignin) {
+          if (!foreign) await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, base: live.digest }));
+          return "done";
+        }
+        if (foreign) return "done";
+        if (supersedes(def.facts, live.text, candidate.text, this.keys.now())) {
+          await removeAll();
+          this.deps.log.info(supersededCandidateWords(key));
+          return "done";
+        }
+        if (descriptor.baseSignin !== undefined && liveSignin !== undefined && !descriptor.diverged) await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, diverged: true }));
         return "done";
       }
     }
@@ -379,7 +391,8 @@ export class SigninCommits {
   /**
    * What key `key`'s store says of a life about to be minted for `marker` (§3.6, A4, M1, M2): a stage left (`incomplete`);
    * a candidate whose descriptor names another account than the marker (`mismatch`, its verdict untouched); one with its
-   * verdict (`foreign`, before `pending`); one waiting (`pending`); evidence that can't be decided (`incomplete`); a pair
+   * verdict (`foreign`, before `pending`); one waiting (`pending`); one kept beside a copy saved outside Household with the
+   * same credential, which is newer unknown (`diverged`); evidence that can't be decided (`incomplete`); a pair
    * one of whose files is missing or whose metadata names another account (`mismatch`); none for a matching pair or no
    * store at all.
    */
@@ -393,13 +406,21 @@ export class SigninCommits {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";
       // A rotation kept beside a sign-in that changed under it (H-A): for repair, never decided by a check.
-      if (found.descriptor.conflict) return "incomplete";
+      // Either kept beside a copy saved outside Household with the same credential (r3 M1): said as that, not a crash.
+      const canonicalSpec = facts.files.find((file) => file.name === facts.canonical)!;
+      const divergedNow = async () => {
+        if (found.descriptor?.diverged !== true || found.descriptor.baseCredential === undefined) return false;
+        try {
+          const there = await folder.read([facts.canonical], canonicalSpec.maxBytes);
+          return there !== undefined && credentialDigest(facts, there.text) === found.descriptor.baseCredential;
+        } catch { return false; }
+      };
+      if (found.descriptor.conflict) return (await divergedNow()) ? "diverged" : "incomplete";
       if (found.descriptor.account !== account) return "mismatch";
       // The live file neither the candidate's base nor the candidate (an older release's write left beside it): kept as
       // it is, for repair (H4), never decided by a check.
-      const canonicalSpec = facts.files.find((file) => file.name === facts.canonical)!;
       const liveNow = await folder.read([facts.canonical], canonicalSpec.maxBytes);
-      if (!liveNow || (liveNow.digest !== found.descriptor.base && liveNow.digest !== found.descriptor.candidate)) return "incomplete";
+      if (!liveNow || (liveNow.digest !== found.descriptor.base && liveNow.digest !== found.descriptor.candidate)) return liveNow && (await divergedNow()) ? "diverged" : "incomplete";
       if (found.verdict?.candidate === found.descriptor.candidate) return "foreign";
       // The live metadata too (round 3 #3): missing, or naming another account, is a mismatch (no verification issued).
       const metaSpec = facts.files.find((file) => file.name === facts.meta.file)!;

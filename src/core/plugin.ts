@@ -914,10 +914,11 @@ export interface PluginSigninStore {
   current(): boolean;
   /**
    * Why its value is served to no one now, if it is: a renewal's candidate waits to be checked (`pending`: only a
-   * verification runs), a check found it another account's (`foreign`), its files don't match the key (`mismatch`), or a
-   * crash left evidence (`incomplete`). Undefined: it is served as its store has it.
+   * verification runs), a check found it another account's (`foreign`), its files don't match the key (`mismatch`), a
+   * crash left evidence (`incomplete`), or another copy saved outside Household beside a renewal's can't be told apart
+   * by freshness (`diverged`: both kept). Undefined: it is served as its store has it.
    */
-  withheld(): "pending" | "foreign" | "mismatch" | "incomplete" | undefined;
+  withheld(): "pending" | "foreign" | "mismatch" | "incomplete" | "diverged" | undefined;
   /** One of its files and the revision it was read under (publish with it); undefined when absent. */
   read(file: string): Promise<{ text: string; rev: number } | undefined>;
   /** `read`'s text at once (for a synchronous view); undefined when absent, unusable or the life gone. */

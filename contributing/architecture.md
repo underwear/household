@@ -1893,7 +1893,10 @@ sign-in VM for it). The coordinator is `app/plugin-signins.ts`; its parts:
 - **Commit, reset, recovery** (`app/signin-commits.ts`): add only, into an empty key folder, journaled in
   `.household-next/commit.json`; the reset moves the key's folder to `.household-disposal-<op>/` after a conclusive check
   under the config's lock; the start undoes every stage by whole pair (live files removed only while the canonical one
-  is untouched, the journal last) and decides every quarantine, never promoting. A live install that throws runs the
+  is untouched, the journal last) and decides every quarantine, never promoting. A candidate beside a copy saved outside
+  Household with its base's refresh token and another access token (P6.9 r3 M1) goes when it holds nothing that copy
+  lacks (the same refresh token, an access token no fresher: `supersedes`, said at info); otherwise both stay and the key
+  is withheld `diverged`, said as that. Only a base whose access and refresh tokens are unchanged (`signinDigest`) is rebased. A live install that throws runs the
   same undo before its fence goes; an undo that throws too leaves the name `stuck` until a restart.
 - **Saves** (`app/signin-saves.ts`) are the host's, counted through the stop: past its cutoff one not renamed yet is
   refused, one renamed finishes within the write grace. **Attempts** (`app/signin-attempts.ts`) check the link by its pin,
