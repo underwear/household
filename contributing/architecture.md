@@ -1928,7 +1928,10 @@ that Claude Code itself still asks that profile path). New sign-ins keep the ema
 shown, kept by renewals, never written by C0), so a downgrade's reminders never say it. Core's refusals of a sign-in VM
 pass through the flow's classification by identity (`PluginHost.coreRefusals`). The gateway binds a request on a stored
 key to the life it was first vetted under (`TokenOutlook.life`, asked again with it after a hold and before forwarding:
-`moved` is 503 `SIGNIN_CHANGED`); a revision within the life (a promotion) is what a hold waits for. v0.26.1's source is
+`moved` is 503 `SIGNIN_CHANGED`); a revision within the life (a promotion) is what a hold waits for. The keeper's wait for
+a renewed token to be live is bounded (10 s, so a stop never waits on it longer); past it the renewal's promise resolves
+`"publishing"` (`SourceOut.renewing`): no new request is held for it, and each one held already keeps its own 5 s for the
+token (P6.8b r4 M1). v0.26.1's source is
 frozen in `test/fixtures/v0261/`: the old reader of the release gates (`claude-signin-old-reader.test.ts`) and a
 VM-booting keeper for `SourceValues`' suites.
 

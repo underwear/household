@@ -738,3 +738,55 @@ test("m1 (gate review, GPT's repro): a token that runs out while its renewal's e
   expect(k.lines).toEqual([WITHDRAWN_ERROR]);
   k.values.stop();
 });
+
+test("P6.8b r4 M1: a renewal whose source stopped waiting for its value ('publishing') lets no new request wait, and each one held already keeps its own bound for the token", async () => {
+  const k = await storedKey();
+  k.out().withdraw(k.at());
+  const renewal = Promise.withResolvers<void | "publishing">();
+  k.out().renewing(k.at(), renewal.promise);
+  // A request held just before the source's shared wait runs out, its own hold's bound still ahead.
+  const hold = new AbortController();
+  const held = k.values.outlook(keySecret("claude"), hold.signal) as { renewal?: Promise<void> };
+  expect(held.renewal).toBeDefined();
+  let over = false;
+  void held.renewal!.then(() => { over = true; });
+  renewal.resolve("publishing");
+  await tick();
+  // Still waiting: the token may come; a stop no longer waits for it; a request coming now is not held for it.
+  expect(over).toBe(false);
+  let quiet = false;
+  void k.values.settled().then(() => { quiet = true; });
+  await tick();
+  expect(quiet).toBe(true);
+  expect("renewal" in k.values.outlook(keySecret("claude"), new AbortController().signal)).toBe(false);
+  // The token comes within the request's own bound: it goes on with it.
+  k.state.rev = 2;
+  k.out().publish(k.at(), "sk-ant-oat01-token-2");
+  await tick();
+  expect(over).toBe(true);
+  expect(k.values.hasToken("claude")).toBe(true);
+  // One that never comes: its own bound ends the wait.
+  k.out().withdraw(k.at());
+  const again = Promise.withResolvers<void | "publishing">();
+  k.out().renewing(k.at(), again.promise);
+  const bound = new AbortController();
+  const late = k.values.outlook(keySecret("claude"), bound.signal) as { renewal?: Promise<void> };
+  let lateOver = false;
+  void late.renewal!.then(() => { lateOver = true; });
+  again.resolve("publishing");
+  await tick();
+  expect(lateOver).toBe(false);
+  bound.abort();
+  await tick();
+  expect(lateOver).toBe(true);
+  // A renewal that settles plainly (its outcome, no value to come) lets its requests go at once, as before.
+  const plain = Promise.withResolvers<void | "publishing">();
+  k.out().renewing(k.at(), plain.promise);
+  const request = k.values.outlook(keySecret("claude"), new AbortController().signal) as { renewal?: Promise<void> };
+  let plainOver = false;
+  void request.renewal!.then(() => { plainOver = true; });
+  plain.resolve();
+  await tick();
+  expect(plainOver).toBe(true);
+  k.values.stop();
+});

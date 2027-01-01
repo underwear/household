@@ -349,7 +349,7 @@ test("GPT M1: the gateway's hold on a renewal ends only once the renewed token i
   const r = rig(30 * 60_000);
   const log = outLog();
   const { out, commit } = fakeOut(log);
-  const holds: Promise<void>[] = [];
+  const holds: Promise<void | "publishing">[] = [];
   const renewing = out.renewing;
   out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
   await r.keeper.keep(1, [refOf("sub")], out);
@@ -453,7 +453,7 @@ test("GPT M1: a keeper superseded mid-renewal (a successor in force, a newer one
   r.script.hold = gate.promise;
   const firstLog = outLog();
   const first = fakeOut(firstLog);
-  const holds: Promise<void>[] = [];
+  const holds: Promise<void | "publishing">[] = [];
   const renewing = first.out.renewing;
   first.out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
   await r.keeper.keep(1, [refOf("sub")], first.out);
@@ -573,7 +573,7 @@ async function handover() {
   r.script.hold = gate.promise;
   const firstLog = outLog();
   const first = fakeOut(firstLog);
-  const holds: Promise<void>[] = [];
+  const holds: Promise<void | "publishing">[] = [];
   const renewing = first.out.renewing;
   first.out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
   await r.keeper.keep(1, [refOf("sub")], first.out);
@@ -688,17 +688,48 @@ test("final round: a refused verification slot is said as such ('another check o
   expect(r.store.promoted).toBe(1);
 });
 
+test("P6.8b r4 M1: a hold whose publication reads stall past the keeper's 10 s bound ends saying 'publishing' (the gateway lets each held request wait out its own bound), then the token is published once the reads come back", async () => {
+  const r = rig(30 * 60_000);
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  const holds: Promise<void | "publishing">[] = [];
+  const renewing = out.renewing;
+  out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
+  await r.keeper.keep(1, [refOf("sub")], out);
+  const gate = Promise.withResolvers<void>();
+  const read = r.store.read.bind(r.store);
+  // The canonical file's reads after the promotion stall (a busy disk): the keeper's publication read among them.
+  r.store.read = async (file: string) => { if (r.store.promoted > 0 && file === "credentials.json") await gate.promise; return read(file); };
+  commit();
+  for (let i = 0; i < 50 && holds.length === 0; i++) await r.clock.advance(200);
+  expect(holds).toHaveLength(1);
+  let said: unknown = "waiting";
+  void holds[0]!.then((why) => { said = why; });
+  for (let i = 0; i < 50 && r.store.promoted === 0; i++) await r.clock.advance(200);
+  await settle();
+  expect(said).toBe("waiting");
+  await r.clock.advance(9_000);
+  await settle();
+  expect(said).toBe("waiting");
+  await r.clock.advance(1_500);
+  await settle();
+  expect(said).toBe("publishing");
+  gate.resolve();
+  await settle();
+  expect(log.published.at(-1)?.token).toBe(parseCredentials(r.store.files["credentials.json"]!)!.accessToken);
+});
+
 test("final round: a wait that times out leaves no empty entry behind", async () => {
   const r = rig(5 * HOUR);
   const { out, commit } = fakeOut(outLog());
   await r.keeper.keep(1, [refOf("sub")], out);
   commit();
   await settle(); // its commit's handover done (what it published is live): the wait below hears no publication
-  const keeper = r.keeper as unknown as { waitLive: (ref: unknown) => Promise<void>; liveWaits: Map<string, Set<unknown>> };
-  let over = false;
-  void keeper.waitLive(refOf("sub")).then(() => { over = true; });
+  const keeper = r.keeper as unknown as { waitLive: (ref: unknown) => Promise<void | "publishing">; liveWaits: Map<string, Set<unknown>> };
+  let over: unknown = false;
+  void keeper.waitLive(refOf("sub")).then((why) => { over = why; });
   expect(keeper.liveWaits.size).toBe(1);
   await r.clock.advance(10_500);
-  expect(over).toBe(true);
+  expect(over).toBe("publishing");
   expect(keeper.liveWaits.size).toBe(0);
 });

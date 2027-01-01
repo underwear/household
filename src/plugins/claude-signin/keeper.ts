@@ -89,13 +89,14 @@ export class ClaudeKeeper {
   /**
    * Who waits for a key's life's renewed token to be live at the gateway (a hold on its requests): let go by a
    * publication of it through the keeper in force (whichever that is by then), once no keeper holds the life, at the
-   * activation's end, or at a bound. Never by a retired keeper's read (M1).
+   * activation's end, or at a bound. Never by a retired keeper's read (M1). Let go at the bound, it says `publishing`: the
+   * token may still come, and the requests already held keep their own bound for it (r4 M1).
    */
   private readonly liveWaits = new Map<string, Set<() => void>>();
   /** The keepers (by generation) whose publication read of a waited-for key life failed since its wait began. */
   private readonly failedReads = new Map<string, Set<number>>();
   /** Each key's life's wait for its renewed token to be live, set before its job wakes any keeper. */
-  private readonly liveAfter = new Map<string, Promise<void>>();
+  private readonly liveAfter = new Map<string, Promise<void | "publishing">>();
   /** The generations not stopped yet, newest last. */
   private readonly generations: Generation[] = [];
   private count = 0;
@@ -205,27 +206,32 @@ export class ClaudeKeeper {
     if (holders.every((each) => failed.has(each.id))) this.release(id);
   }
 
-  /** Waits for key life `id`'s renewed token to be live (see `liveWaits`); at once when no keeper holds it. */
-  private waitLive(ref: KeyRef): Promise<void> {
+  /**
+   * Waits for key life `id`'s renewed token to be live (see `liveWaits`); at once when no keeper holds it. Resolves
+   * `publishing` at its bound: the gateway then holds no new request for it, and lets each one it holds already wait out
+   * its own 5 s (one that came just before the bound keeps the rest of it: r4 M1).
+   */
+  private waitLive(ref: KeyRef): Promise<void | "publishing"> {
     const id = jobOf(ref);
     if (this.deps.ctx.signal.aborted || !this.generations.some((each) => each.refs.get(ref.key)?.life === ref.life)) return Promise.resolve();
-    const { promise, resolve } = Promise.withResolvers<void>();
+    const { promise, resolve } = Promise.withResolvers<void | "publishing">();
     let cancel: Cancel | undefined;
-    const quit = () => { this.deps.ctx.signal.removeEventListener("abort", done); cancel?.(); };
-    const done = () => {
+    const aborted = () => done();
+    const quit = () => { this.deps.ctx.signal.removeEventListener("abort", aborted); cancel?.(); };
+    const done = (why?: "publishing") => {
       quit();
       const left = this.liveWaits.get(id);
       left?.delete(done);
       if (left?.size === 0) { this.liveWaits.delete(id); this.failedReads.delete(id); }
-      resolve();
+      resolve(why);
     };
     if (!this.failedReads.has(id)) this.failedReads.set(id, new Set());
     const waits = this.liveWaits.get(id) ?? new Set();
     waits.add(done);
     this.liveWaits.set(id, waits);
-    this.deps.ctx.signal.addEventListener("abort", done, { once: true });
-    // Bounded: the gateway's own hold is 5 s; a wait outliving it holds nothing.
-    try { cancel = this.deps.ctx.timers.timeout(done, 10_000); } catch { done(); }
+    this.deps.ctx.signal.addEventListener("abort", aborted, { once: true });
+    // Bounded (a stop waits for it): past it, the token's publication is no longer waited for here.
+    try { cancel = this.deps.ctx.timers.timeout(() => done("publishing"), 10_000); } catch { done(); }
     return promise;
   }
 
@@ -436,13 +442,13 @@ export class ClaudeKeeper {
    * `settle` is called: once its keeper has published what it left, or it definitely failed (M1).
    */
   private async renewal(gen: Generation, ref: KeyRef, store: PluginSigninStore): Promise<{ outcome: Outcome; settle: () => void }> {
-    const held = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void | "publishing">();
     const promise = this.job(gen, ref, (signal) => this.renew(ref, store, signal));
     try { gen.out.renewing(ref, held.promise); } catch { /* ignored */ }
     const outcome = await promise;
     // Renewed: the hold ends when the token is live (whichever keeper publishes it); anything else ends it at `settle`.
     const live = outcome === "renewed" || outcome === "not-due" ? this.liveAfter.get(jobOf(ref)) : undefined;
-    if (live) void live.then(() => held.resolve());
+    if (live) void live.then((why) => held.resolve(why));
     return { outcome, settle: () => { if (!live) held.resolve(); } };
   }
 

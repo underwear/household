@@ -792,8 +792,13 @@ export interface SourceOut {
   publish(ref: SourceRef, value: string, expiresAt?: number): void;
   /** `ref` has no value now: requests that carry its placeholder are refused until one comes. */
   withdraw(ref: SourceRef): void;
-  /** A new value for `ref` is under way until `underway` settles (none: no longer): a request needing it waits a moment for it. */
-  renewing(ref: SourceRef, underway: Promise<void> | undefined): void;
+  /**
+   * A new value for `ref` is under way until `underway` settles (none: no longer): a request needing it waits a moment for
+   * it. A key's `underway` that resolves to `"publishing"` says the source stopped waiting for the renewal's value (its
+   * own bound) while that value may still come: no new request waits for it, and one already waiting keeps its own bound
+   * (the gateway's hold) for it (P6.8b r4 M1).
+   */
+  renewing(ref: SourceRef, underway: Promise<void | "publishing"> | undefined): void;
   /**
    * Key `ref` has no value, and none comes until it is signed in again (its sign-in ended): a request on it is refused
    * at once (403), not told to try again. Lifted by its next renewal or value. A key's only: ignored for a secret.
