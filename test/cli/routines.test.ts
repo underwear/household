@@ -63,18 +63,22 @@ test("the CLI and the web make, edit, start and delete routines through the same
   expect(f.routines.get("work", "bus-tickets")).toMatchObject({ title: "Buses", revision: 2, secrets: [], bots: [{ name: "assistant" }] });
   await runRoutines(paths, "routine", ["start", "work", "bus-tickets"], { param: ["date=2027-01-05", "when=morning"] });
   expect(said).toContain("task         Find buses for 2027-01-05 (Tuesday), morning.");
-  expect(f.started.at(-1)).toMatchObject({ routine: { name: "bus-tickets", revision: 2 }, input: { task: "Find buses for 2027-01-05 (Tuesday), morning." } });
+  expect(said).toContain("works in     your private chat with it (Messenger), beside Assistant (privately)");
+  expect(said.at(-1)).toBe("  secret alsa: filled in nowhere (none of its hosts is in its network: tickets.example.com:443)");
+  expect(f.started.at(-1)).toMatchObject({ routine: { name: "bus-tickets", revision: 2 }, privately: true, input: { task: "Find buses for 2027-01-05 (Tuesday), morning.", pet: "assistant" } });
+  await expect(runRoutines(paths, "routine", ["start", "work", "bus-tickets"], { param: ["date=2027-01-05", "when=morning"], place: "pet:assistant@c1" })).rejects.toThrow("--place and --placement are not taken");
   await runRoutines(paths, "routine", ["rename", "work", "bus-tickets", "buses"], {});
   // The web: the same routine read, edited, started, deleted, through the same routes.
   const [listed] = await routineApi.list("work");
   expect(listed).toMatchObject({ name: "buses", revision: 3, runs: 1 });
-  await routineApi.update("work", "buses", { ...form, name: "buses" } as never, listed!.revision);
-  const shown = await routineApi.render("work", "buses", { date: "2027-01-06", when: "evening" });
-  await routineApi.start("work", "buses", { params: { date: "2027-01-06", when: "evening" }, revision: shown.routine.revision });
+  await routineApi.update("work", "buses", { ...form, name: "buses" } as never, listed!.id, listed!.revision);
+  const shown = await routineApi.render("work", "buses", { params: { date: "2027-01-06", when: "evening" }, pet: "assistant" });
+  const where = shown.destination as { bot: string; publicOrigin: string };
+  await routineApi.start("work", "buses", { id: listed!.id, params: { date: "2027-01-06", when: "evening" }, revision: shown.routine.revision, destination: where.publicOrigin, pet: where.bot });
   expect(f.started.at(-1)).toMatchObject({ routine: { name: "buses", revision: 4 }, input: { task: "Find buses for 2027-01-06 (Wednesday), evening." } });
   await runRoutines(paths, "routine", ["list", "work"], {});
   expect(said.at(-1)).toContain("buses");
-  await routineApi.remove("work", "buses", 4);
+  await routineApi.remove("work", "buses", listed!.id, 4);
   await runRoutines(paths, "routine", ["list", "work"], {});
   expect(said.at(-1)).toBe("no routines: house routine add, or Save as routine on a run");
   for (const call of calls) expect([call.method, call.path, routed(call.method, call.path)]).toEqual([call.method, call.path, true]);
@@ -105,4 +109,35 @@ test("M4: with Household stopped, every routine command says to start it, and no
   for (const args of [["list", "work"], ["add", "work"], ["edit", "work", "bus"], ["rm", "work", "x"], ["save", "work", "rd-0000000000"]]) {
     await expect(runRoutines(paths, "routine", args, { file })).rejects.toThrow("daemon not running; start it with `house start`");
   }
+});
+
+test("GPT 6 / D4: the CLI reads the data first and prints the task as the run will have it: the data masked, never printed", async () => {
+  const { f, paths, said, dir } = await both();
+  const file = join(dir, "find.yaml"), data = join(dir, "data.txt");
+  writeFileSync(file, "name: find\ntitle: Find\npurpose: Find a thing.\ntask: Find {note}.\nparams:\n  note: { type: text, maxLength: 40 }\nnetwork: open\nbots: [assistant]\n");
+  writeFileSync(data, "demo123\n");
+  await runRoutines(paths, "routine", ["add", "work"], { file });
+  await runRoutines(paths, "routine", ["start", "work", "find"], { param: ["note=demo123"], "value-file": [`data=${data}`] });
+  expect(said).toContain("task         Find [masked].");
+  expect(said.join("\n")).not.toContain("demo123");
+  expect(f.started.at(-1)!.input).toMatchObject({ values: { data: "demo123" } });
+});
+
+test("GPT 13 / Opus minor 6: add --from-run with a file says what the run could not give; show leaves a replaced bot out of the form", async () => {
+  const { f, paths, said, dir } = await both();
+  const errors: string[] = [];
+  const error = spyOn(console, "error").mockImplementation((text: string) => void errors.push(text));
+  stops.push(async () => error.mockRestore());
+  f.runs.push({ id: "scout-old", house: "work", scout: "scout", parent: "assistant", task: "Old errand", report: "owner", status: "done", outcome: "success", createdAt: 1, steps: 0, actions: [], secretRequests: [], files: [], capabilities: [], secretNames: Array.from({ length: 9 }, (_, i) => `s${i}`), definition: { name: "scout", description: "", instructions: "", capabilities: [], agent: "a", key: "k", resources: { cpus: 2, memoryMiB: 2048 } } } as never);
+  const file = join(dir, "from.yaml");
+  writeFileSync(file, "name: old-errand\ntitle: Old\npurpose: Again.\nnetwork: open\n");
+  await runRoutines(paths, "routine", ["add", "work"], { file, "from-run": "scout-old" });
+  expect(errors.join("\n")).toMatch(/note: It has no network recorded[\s\S]*note: It used 9 secrets/);
+  expect(f.routines.get("work", "old-errand")!.secrets).toEqual([]);
+  // A bot replaced since is left out of the form show prints: saving it back never lists the new one.
+  f.incarnations.set("work/assistant", "i-a-2");
+  await runRoutines(paths, "routine", ["show", "work", "old-errand"], {});
+  expect(said.join("\n")).toContain("# bot assistant was replaced since it was listed: it is left out below");
+  expect(said.at(-1)).toMatch(/bots:\n\s+- helper|bots: \[\]|bots:\n  - helper/);
+  expect(said.at(-1)).not.toMatch(/- assistant/);
 });

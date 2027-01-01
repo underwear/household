@@ -20,15 +20,22 @@ export async function routesFixture() {
   const incarnations = new Map([["work/assistant", "i-a-1"], ["work/helper", "i-h-1"]]);
   const routines = new Routines({ store, workspace: () => "rev-1", incarnation: (house, pet) => incarnations.get(`${house}/${pet}`), configured: () => config.load(), log: () => {} });
   const runs: ScoutRun[] = [];
-  const started: { house: string; input: Record<string, unknown>; routine?: RoutineRef }[] = [];
+  const started: { house: string; input: Record<string, unknown>; routine?: RoutineRef; privately?: boolean }[] = [];
+  /** Where each bot's private runs work, as `Chat.privatePlace` would say (the test may move it). */
+  const privatePlaces = new Map<string, string>([["assistant", "pet:assistant@c2"], ["helper", "pet:helper@c2"]]);
   const allowed = new Set<string>();
   const router = routineRoutes({ config, routines, eligible: (_h, name, secret) => (secret && allowed.has(name) ? { ok: true } : { ok: false, reason: `scouts may not use ${name}` }),
     scouts: { list: (house) => runs.filter((run) => run.house === house), today: () => "2027-01-01",
-      ownerSpawn: async (house, input, routine) => { started.push({ house, input: input as Record<string, unknown>, ...(routine ? { routine } : {}) }); const id = `scout-${started.length}`; runs.push({ id, house, createdAt: 1000 * started.length, fromRoutine: routine } as ScoutRun); return { id, status: "waiting_approval" as const }; } } });
+      routineDestination: async (_house, pet) => { const bot = pet ?? "assistant"; return { bot, title: bot === "assistant" ? "Assistant" : bot, place: "your private chat with it (Messenger)", publicOrigin: privatePlaces.get(bot)! }; },
+      ownerSpawn: async (house, input, routine, privately) => {
+        started.push({ house, input: input as Record<string, unknown>, ...(routine ? { routine } : {}), ...(privately ? { privately } : {}) });
+        const id = `scout-${started.length}`; runs.push({ id, house, createdAt: 1000 * started.length, fromRoutine: routine } as ScoutRun);
+        return { id, status: "waiting_approval" as const, secrets: [{ name: "alsa", hosts: [], unusable: ["tickets.example.com:443"] }] };
+      } } });
   const call = async (method: string, route: string, body?: unknown) => {
     const response = await router(new Request(`http://local${route}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) }));
     return { status: response!.status, body: await response!.json() };
   };
-  return { router, routines, store, runs, started, allowed, incarnations, call };
+  return { router, routines, store, runs, started, allowed, incarnations, privatePlaces, call };
 }
 

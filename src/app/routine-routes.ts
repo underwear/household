@@ -4,8 +4,8 @@ import type { Secret } from "../core/secrets";
 import { parseParams, renderTask, ROUTINE_SECRETS_MAX, ROUTINE_TASK_LINES, ROUTINE_TASK_MAX, type Routine, type RoutineRef } from "../core/routines";
 import type { ScoutRun } from "../core/scouts";
 import { ConfigStore, NotFoundError } from "../infra/config-store";
-import type { Routines } from "./routines";
-import type { Scouts } from "./scouts";
+import type { Expected, Routines } from "./routines";
+import { previewTask, type Scouts } from "./scouts";
 import type { ScoutEligibility } from "./scout-secret-access";
 import { tabled, type RouteEntry, type Router } from "./route-table";
 
@@ -18,7 +18,7 @@ import { tabled, type RouteEntry, type Router } from "./route-table";
 export interface RoutineRoutesDeps {
   config: ConfigStore;
   routines: Routines;
-  scouts: Pick<Scouts, "list" | "today"> & Partial<Pick<Scouts, "ownerSpawn">>;
+  scouts: Pick<Scouts, "list" | "today"> & Partial<Pick<Scouts, "ownerSpawn" | "routineDestination">>;
   /** Whether scouts may use a workspace secret now (the owner's words): what a render flags. */
   eligible(house: string, name: string, secret: Secret | undefined): ScoutEligibility;
 }
@@ -31,15 +31,28 @@ async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
 /** Raw JSON (the routine's own parser is strict, and names what is wrong). */
 async function raw(request: Request): Promise<unknown> { try { return await request.json(); } catch { throw new HouseholdError("The body must be JSON"); } }
 
-const expected = z.strictObject({ revision: z.number().int().min(1).optional() });
-const renameBody = z.strictObject({ name: z.string(), revision: z.number().int().min(1).optional() });
-const renderBody = z.strictObject({ params: z.record(z.string(), z.unknown()).optional() });
-/** The owner's start of a routine: its slot values, and what the owner's own start takes besides; `secrets` replaces the routine's. */
+const revisionOf = z.number().int().min(1);
+const renameBody = z.strictObject({ name: z.string(), id: z.string().optional(), revision: revisionOf.optional() });
+/** A preview of the owner's start: slot values, the data it would pass (masked in what comes back, never echoed), the bot. */
+const renderBody = z.strictObject({ params: z.record(z.string(), z.unknown()).optional(), values: z.record(z.string(), z.string()).optional(), pet: z.string().optional() });
+/**
+ * The owner's start of a routine, bound to what they looked at: its id and revision (a routine made again under the
+ * name is another one) and the private place it would work in; its slot values and data, the bot it opens beside.
+ * `secrets`, `cpus`, `memoryMiB` change what the routine would ask: such a start is the owner's own manual run, not
+ * the routine's (still in the private place). No place of its own: a routine's scout works privately.
+ */
 const startBody = z.strictObject({
-  params: z.record(z.string(), z.unknown()).optional(), revision: z.number().int().min(1).optional(),
+  id: z.string(), revision: revisionOf, destination: z.string().optional(), params: z.record(z.string(), z.unknown()).optional(),
   values: z.record(z.string(), z.string()).optional(), secrets: z.array(z.string()).max(16).optional(),
-  pet: z.string().optional(), place: z.string().optional(), placement: z.enum(["same", "thread"]).optional(), cpus: z.number().optional(), memoryMiB: z.number().optional(),
+  pet: z.string().optional(), cpus: z.number().optional(), memoryMiB: z.number().optional(),
 });
+/** `?id=…&revision=…` of a guarded delete, in words when wrong. */
+function guardOf(url: URL): Expected | undefined {
+  const id = url.searchParams.get("id") ?? undefined, revision = url.searchParams.get("revision") ?? undefined;
+  if (revision !== undefined && !/^[1-9][0-9]*$/.test(revision)) throw new HouseholdError("revision: the revision you looked at, a whole number");
+  if (id === undefined && revision === undefined) return undefined;
+  return { ...(id !== undefined ? { id } : {}), ...(revision !== undefined ? { revision: Number(revision) } : {}) };
+}
 
 const under = (path: string) => new RegExp(`^/api/houses/[^/]+/${path}$`);
 const ONE = "[^/]+";
@@ -56,11 +69,12 @@ export const ROUTINE_ROUTES: readonly RouteEntry[] = ([
  * what the owner reads before Start. `botProblem`: the rendered task is longer than a bot's run takes (its human's own
  * start takes it, a bot's `routine_run` would be refused).
  */
-function rendered(house: string, routine: Routine, params: unknown, today: string, secretsOf: (name: string) => ScoutEligibility) {
-  const task = renderTask(routine.task, parseParams(routine.params, params, today));
+function rendered(house: string, routine: Routine, params: unknown, values: Record<string, string>, today: string, secretsOf: (name: string) => ScoutEligibility) {
+  // The one rendering: hidden characters out, the data masked anywhere in it, as the run itself makes it (`maskedTask`).
+  const { task, taskMasked, hidden } = previewTask(renderTask(routine.task, parseParams(routine.params, params, today)), values);
   const problems = routine.secrets.flatMap((name) => { const verdict = secretsOf(name); return verdict.ok ? [] : [verdict.reason]; });
   const tooLong = task.length > ROUTINE_TASK_MAX || task.split("\n").length > ROUTINE_TASK_LINES;
-  return { house, routine: { id: routine.id, name: routine.name, revision: routine.revision } satisfies RoutineRef, task, network: routine.network, secrets: routine.secrets, placement: routine.placement, ...(routine.size ? { size: routine.size } : {}),
+  return { house, routine: { id: routine.id, name: routine.name, revision: routine.revision } satisfies RoutineRef, task, ...(taskMasked ? { masked: true } : {}), ...(hidden ? { hidden } : {}), network: routine.network, secrets: routine.secrets, placement: routine.placement, ...(routine.size ? { size: routine.size } : {}),
     ...(problems.length ? { secretProblems: problems } : {}), ...(tooLong ? { botProblem: `rendered, the task is longer than a bot's run takes (${ROUTINE_TASK_LINES} lines, ${ROUTINE_TASK_MAX} characters): your own start takes it, a bot's would be refused` } : {}) };
 }
 
@@ -125,30 +139,41 @@ export function routineRoutes(deps: RoutineRoutesDeps): Router & { routes: reado
       if (!tail && request.method === "GET") return json(view(found(name)));
       if (!tail && request.method === "PUT") {
         const given = await raw(request);
-        const { revision, ...form } = (given && typeof given === "object" && !Array.isArray(given) ? given : {}) as Record<string, unknown>;
+        const { revision, id, ...form } = (given && typeof given === "object" && !Array.isArray(given) ? given : {}) as Record<string, unknown>;
         if (revision !== undefined && (typeof revision !== "number" || !Number.isInteger(revision))) throw new HouseholdError("revision: the revision you edited");
-        return json(view(await routines.update(houseName, name, form, revision === undefined ? undefined : { revision: revision as number })));
+        if (id !== undefined && typeof id !== "string") throw new HouseholdError("id: the routine you edited");
+        return json(view(await routines.update(houseName, name, form, revision === undefined && id === undefined ? undefined : { ...(id !== undefined ? { id: id as string } : {}), ...(revision !== undefined ? { revision: revision as number } : {}) })));
       }
       if (!tail && request.method === "DELETE") {
-        const revision = url.searchParams.get("revision");
-        routines.remove(houseName, name, revision ? expected.parse({ revision: Number(revision) }) : undefined);
+        routines.remove(houseName, name, guardOf(url));
         return json({ ok: true });
       }
-      if (tail === "rename") { const given = await body(request, renameBody); return json(view(await routines.rename(houseName, name, given.name, given.revision === undefined ? undefined : { revision: given.revision }))); }
-      if (tail === "render") { const given = await body(request, renderBody); return json(rendered(houseName, found(name), given.params ?? {}, deps.scouts.today(), eligible)); }
+      if (tail === "rename") { const given = await body(request, renameBody); return json(view(await routines.rename(houseName, name, given.name, given.revision === undefined && given.id === undefined ? undefined : { ...(given.id !== undefined ? { id: given.id } : {}), ...(given.revision !== undefined ? { revision: given.revision } : {}) }))); }
+      if (tail === "render") {
+        // What the owner reads before Start: the request as the server makes it, where it would work (the bot's private
+        // place), what it is bound to. Data goes in masked, never back.
+        const given = await body(request, renderBody);
+        const destination = await deps.scouts.routineDestination?.(houseName, given.pet).catch((error: unknown) => ({ problem: error instanceof Error ? error.message : "no private place" }));
+        return json({ ...rendered(houseName, found(name), given.params ?? {}, given.values ?? {}, deps.scouts.today(), eligible), ...(destination ? { destination } : {}) });
+      }
       if (tail === "start") {
-        // Resolved here, at submission: the routine as it is now (at the revision the owner looked at, if given), its
-        // slot values parsed and the task rendered by the server; the run records which routine and revision.
-        if (!deps.scouts.ownerSpawn) return json({ error: "Scouts are unavailable" }, 503);
+        // Resolved here, at submission: the routine by the id and revision the owner looked at (never another one under
+        // its name), its slot values parsed and the task rendered by the server, in the private place they were shown.
+        if (!deps.scouts.ownerSpawn || !deps.scouts.routineDestination) return json({ error: "Scouts are unavailable" }, 503);
         const given = await body(request, startBody);
         const routine = found(name);
-        if (given.revision !== undefined && given.revision !== routine.revision) throw new HouseholdError(`routine ${routine.name} changed since (revision ${routine.revision} now, not ${given.revision}): look at it again before you start it`);
+        if (routine.id !== given.id) throw new HouseholdError(`routine ${routine.name} is not the one you looked at (it was deleted and made again since): look at it again before you start it`);
+        if (given.revision !== routine.revision) throw new HouseholdError(`routine ${routine.name} changed since (revision ${routine.revision} now, not ${given.revision}): look at it again before you start it`);
+        const destination = await deps.scouts.routineDestination(houseName, given.pet);
+        if (given.destination !== undefined && given.destination !== destination.publicOrigin) throw new HouseholdError(`where it would work changed since you looked (now ${destination.place}): look at it again before you start it`);
         const task = renderTask(routine.task, parseParams(routine.params, given.params ?? {}, deps.scouts.today()));
-        const started = await deps.scouts.ownerSpawn(houseName, {
-          task, network: structuredClone(routine.network), secrets: given.secrets ?? [...routine.secrets], values: given.values, pet: given.pet, place: given.place,
-          placement: given.placement ?? routine.placement, cpus: given.cpus ?? routine.size?.cpus, memoryMiB: given.memoryMiB ?? routine.size?.memoryMiB,
-        }, { id: routine.id, name: routine.name, revision: routine.revision });
-        return json({ ...started, routine: { id: routine.id, name: routine.name, revision: routine.revision } }, 201);
+        const secrets = given.secrets ?? [...routine.secrets];
+        const cpus = given.cpus ?? routine.size?.cpus, memoryMiB = given.memoryMiB ?? routine.size?.memoryMiB;
+        // Its secrets or size changed: the owner's own manual run of that task, not the routine's (no provenance).
+        const manual = JSON.stringify([...secrets].sort()) !== JSON.stringify([...routine.secrets].sort()) || cpus !== routine.size?.cpus || memoryMiB !== routine.size?.memoryMiB;
+        const ref = { id: routine.id, name: routine.name, revision: routine.revision };
+        const started = await deps.scouts.ownerSpawn(houseName, { task, network: structuredClone(routine.network), secrets, values: given.values, pet: destination.bot, placement: routine.placement, cpus, memoryMiB }, manual ? undefined : ref, true);
+        return json({ ...started, destination, ...(manual ? { manual: true } : { routine: ref }) }, 201);
       }
       return json({ error: "Not found" }, 404);
     } catch (error) {

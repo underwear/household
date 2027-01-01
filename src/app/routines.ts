@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { House, Household } from "../core/household";
-import { cardText, html } from "../core/card";
+import { cardText, html, showsWithReference, TOO_LONG_TO_REVIEW } from "../core/card";
 import { HouseholdError } from "../core/errors";
-import { NAME_PATTERN } from "../core/names";
-import { fieldsOf, parseRoutineForm, routineNetworkWords, routineSchema, ROUTINES_MAX, slotWords, type Routine, type RoutineFields, type RoutineForm, type RoutineMember } from "../core/routines";
+import { NAME_PATTERN, PET_NAME_PATTERN } from "../core/names";
+import { fieldsOf, parseRoutineForm, routineNetworkWords, routineSchema, ROUTINES_MAX, slotWords, type Routine, type RoutineFields, type RoutineMember } from "../core/routines";
 import type { PetIdentity } from "../infra/agent-api";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { McpTool } from "../infra/mcp-server";
@@ -30,7 +30,7 @@ export const DRAFTS_PENDING_MAX = 10;
 export const DRAFTS_PER_BOT = 6;
 export const DRAFT_WINDOW_MS = 10 * 60_000;
 
-const member = z.strictObject({ name: z.string().regex(NAME_PATTERN), incarnation: z.string().min(1).max(64) });
+const member = z.strictObject({ name: z.string().regex(PET_NAME_PATTERN), incarnation: z.string().min(1).max(64) });
 const routinesRecord = z.strictObject({ workspace: z.string().min(1).max(128), routines: z.array(routineSchema).max(ROUTINES_MAX) });
 const draftSchema = z.strictObject({
   id: z.string().regex(/^rd-[0-9a-f]{10}$/),
@@ -47,8 +47,8 @@ const draftsRecord = z.strictObject({ workspace: z.string().min(1).max(128), dra
 export type RoutineDraft = z.infer<typeof draftSchema>;
 type Drafts = z.infer<typeof draftsRecord>;
 
-/** A write that expects the routine at a revision (`expected`), or none (a routine made anew). */
-export interface Expected { revision?: number }
+/** A write that expects the very routine the owner looked at: its id (never another under its name) and revision. */
+export interface Expected { id?: string; revision?: number }
 
 export interface RoutinesDeps {
   store: KeyValueStore & { transaction<T>(work: () => T): T; keysWithPrefix(prefix: string): string[] };
@@ -81,7 +81,7 @@ const newId = (prefix: string) => `${prefix}-${randomBytes(5).toString("hex")}`;
 export class Routines {
   private readonly now: () => number;
   /** Each pending draft's Save card, while it is up: closed when the draft is saved, declined, replaced or voided. */
-  private readonly cards = new Map<string, AbortController>();
+  private readonly cards = new Map<string, { house: string; control: AbortController }>();
   constructor(private readonly deps: RoutinesDeps) { this.now = deps.now ?? Date.now; }
 
   // ---- The records ----
@@ -183,6 +183,7 @@ export class Routines {
   }
   /** `expected.revision` given: the routine must be at it still (someone else's save meanwhile refuses this one). */
   private static expect(routine: Routine, expected: Expected | undefined): void {
+    if (expected?.id !== undefined && routine.id !== expected.id) throw new HouseholdError(`routine ${routine.name} is not the one you looked at (it was deleted and made again since): nothing was saved; look again`);
     if (expected?.revision !== undefined && routine.revision !== expected.revision) throw new HouseholdError(`routine ${routine.name} changed since (revision ${routine.revision} now, not ${expected.revision}): nothing was saved; look again`);
   }
 
@@ -252,29 +253,32 @@ export class Routines {
    * draft based on it is stale), and every draft it made or that would list it goes, its card closed. Idempotent; a bot
    * made again under its name inherits nothing (it has another incarnation anyway).
    */
-  forgetBot(house: string, pet: string): void {
-    const gone = this.deps.store.transaction((): RoutineDraft[] => {
+  forgetBot(house: string, pet: string, incarnation?: string): void {
+    // The deleted one only, when it is known: a bot the owner listed since under the name (another life of it) stays.
+    const gone = (m: RoutineMember) => m.name === pet && (incarnation === undefined || m.incarnation === incarnation);
+    const dropped = this.deps.store.transaction((): RoutineDraft[] => {
       const routines = this.read(house);
-      if (routines?.some((each) => each.bots.some((m) => m.name === pet))) {
+      if (routines?.some((each) => each.bots.some(gone))) {
         const now = this.now();
-        this.write(house, routines.map((each) => (each.bots.some((m) => m.name === pet) ? { ...each, bots: each.bots.filter((m) => m.name !== pet), revision: each.revision + 1, updatedAt: now } : each)));
+        this.write(house, routines.map((each) => (each.bots.some(gone) ? { ...each, bots: each.bots.filter((m) => !gone(m)), revision: each.revision + 1, updatedAt: now } : each)));
       }
       const drafts = this.readDrafts(house);
-      if (drafts && (drafts.drafts.some((draft) => draft.bot.name === pet || draft.bots.some((m) => m.name === pet)) || drafts.ledger.some((each) => each.bot === pet))) {
-        const dropped = drafts.drafts.filter((draft) => draft.bot.name === pet || draft.bots.some((m) => m.name === pet));
-        this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((draft) => !dropped.includes(draft)), ledger: drafts.ledger.filter((each) => each.bot !== pet) });
-        return dropped;
+      const ledgered = (each: { bot: string; incarnation: string }) => gone({ name: each.bot, incarnation: each.incarnation });
+      if (drafts && (drafts.drafts.some((draft) => gone(draft.bot) || draft.bots.some(gone)) || drafts.ledger.some(ledgered))) {
+        const out = drafts.drafts.filter((draft) => gone(draft.bot) || draft.bots.some(gone));
+        this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((draft) => !out.includes(draft)), ledger: drafts.ledger.filter((each) => !ledgered(each)) });
+        return out;
       }
       return [];
     });
-    for (const draft of gone) this.closeCard(draft.id);
+    for (const draft of dropped) this.closeCard(draft.id);
     // A draft of another bot's based on a routine whose revision moved just now is stale: it goes too.
     this.voidStale(house);
   }
 
   /** A workspace removed: both its records go (one made again under its name starts with none). */
   forget(house: string): void {
-    for (const draft of this.readDrafts(house)?.drafts ?? []) this.closeCard(draft.id);
+    this.closeCards(house);
     this.deps.store.delete(routinesKey(house));
     this.deps.store.delete(routineDraftsKey(house));
   }
@@ -291,7 +295,7 @@ export class Routines {
         if (!houses.some((house) => house.name === name)) { this.forget(name); continue; }
         try {
           const kept = JSON.parse(this.deps.store.get(key) ?? "null") as { workspace?: unknown } | null;
-          if (kept && typeof kept.workspace === "string" && kept.workspace !== this.deps.workspace(name)) this.deps.store.delete(key);
+          if (kept && typeof kept.workspace === "string" && kept.workspace !== this.deps.workspace(name)) { this.closeCards(name); this.deps.store.delete(key); }
         } catch { /* unreadable: left as it is, offering nothing */ }
       }
     }
@@ -303,34 +307,65 @@ export class Routines {
   drafts(house: string): RoutineDraft[] { return this.readDrafts(house)?.drafts ?? []; }
   draft(house: string, id: string): RoutineDraft | undefined { return this.drafts(house).find((each) => each.id === id); }
 
-  /** What a draft proposes, as the owner's views and its card show it, with the routine it would change, if any. */
-  draftView(house: string, draft: RoutineDraft) {
-    const target = "id" in draft.target ? this.entries(house).find((each) => each.id === (draft.target as { id: string }).id) : undefined;
-    return { id: draft.id, bot: draft.bot.name, at: new Date(draft.at).toISOString(), ...draft.form, bots: draft.bots.map((each) => each.name), ...(draft.from ? { from: draft.from } : {}), ...(draft.copied?.length ? { copied: draft.copied } : {}),
-      target: "id" in draft.target ? { name: target?.name ?? null, revision: draft.target.revision, stale: !target || target.revision !== draft.target.revision } : { new: draft.target.absent, stale: this.entries(house).some((each) => each.name === (draft.target as { absent: string }).absent) } };
+  /** The routine a bot may use, by its id (`forCaller`'s rules). */
+  private forCallerById(c: PetIdentity, id: string): Routine | undefined {
+    const live = this.deps.incarnation(c.house, c.pet);
+    if (live === undefined || (c.incarnation !== undefined && c.incarnation !== live)) return undefined;
+    return this.entries(c.house).find((each) => each.id === id && each.bots.some((m) => m.name === c.pet && m.incarnation === live));
   }
 
   /**
-   * A bot proposes a routine (`routine_draft`): `edit` names one it is listed on (checked before anything of it is read),
-   * else a new one under the form's name. Each proposal gets a new id and its own Save card, in the bot's private place
-   * only. A newer draft of the same bot for the same routine replaces its older one (that card closed). Returns its id.
+   * Who a draft would list, as the owner reads it, against the routine it changes (`base`), by incarnation: each one
+   * kept as listed, added, a new bot under a name listed before (`returning`), or one listed before and replaced since,
+   * kept off (`off`); and those it takes off.
    */
-  propose(c: PetIdentity, input: { form: RoutineForm; edit?: string; from?: string; copied?: string[] }): { draft: string } {
+  private membership(house: string, bots: readonly RoutineMember[], base?: Routine): { members: { name: string; state: "kept" | "added" | "returning" | "off" }[]; removed: string[] } {
+    const members = bots.map((m) => {
+      const before = base?.bots.find((each) => each.name === m.name);
+      const state = before?.incarnation === m.incarnation ? (this.current(house, m) ? "kept" as const : "off" as const) : before ? "returning" as const : base ? "added" as const : (this.current(house, m) ? "kept" as const : "off" as const);
+      return { name: m.name, state };
+    });
+    const removed = (base?.bots ?? []).filter((m) => !bots.some((each) => each.name === m.name)).map((m) => m.name);
+    return { members, removed };
+  }
+
+  /** What a draft proposes, as the owner's views show it: every field, the routine it would change as it is now, and who it would list. */
+  draftView(house: string, draft: RoutineDraft) {
+    const base = "id" in draft.target ? this.entries(house).find((each) => each.id === (draft.target as { id: string }).id) : undefined;
+    const { members, removed } = this.membership(house, draft.bots, base);
+    return { id: draft.id, bot: draft.bot.name, at: new Date(draft.at).toISOString(), ...draft.form, bots: draft.bots.map((each) => each.name), members, removed, ...(draft.from ? { from: draft.from } : {}), ...(draft.copied?.length ? { copied: draft.copied } : {}),
+      ...(base ? { current: this.view(house, base) } : {}),
+      target: "id" in draft.target ? { id: draft.target.id, name: base?.name ?? null, revision: draft.target.revision, stale: !base || base.revision !== draft.target.revision } : { new: draft.target.absent, stale: this.entries(house).some((each) => each.name === (draft.target as { absent: string }).absent) } };
+  }
+
+  /**
+   * A bot proposes a routine (`routine_draft`): `edit` names one it is listed on by the id and revision it read (checked
+   * again here, before anything of it is read: a routine changed or made again meanwhile refuses the draft), else a new
+   * one under the form's name. Its bots: those it names, each bound now; none named, the routine's as they are kept
+   * (their incarnations, a replaced one staying off), or the proposing bot for a new one. Each proposal gets a new id and
+   * its own Save card, in the bot's private place only. A newer draft of the same bot for the same routine replaces its
+   * older one (that card closed). Returns its id.
+   */
+  propose(c: PetIdentity, input: { form: RoutineFields; edit?: { id: string; revision: number }; bots?: readonly string[]; from?: string; copied?: string[] }): { draft: string } {
     const live = this.deps.incarnation(c.house, c.pet);
     if (live === undefined || (c.incarnation !== undefined && c.incarnation !== live)) throw new HouseholdError("Only an enabled bot may propose a routine");
     const me: RoutineMember = { name: c.pet, incarnation: live };
     let target: RoutineDraft["target"];
     let base: Routine | undefined;
     if (input.edit !== undefined) {
-      base = this.forCaller(c, input.edit);
-      if (!base) throw new HouseholdError(`no routine named ${String(input.edit)} that you may use`);
+      base = this.forCallerById(c, input.edit.id);
+      if (!base) throw new HouseholdError("no routine by that name that you may use");
+      if (base.revision !== input.edit.revision) throw new HouseholdError(`routine ${base.name} changed while you proposed this (revision ${base.revision} now): read it again (scouts) and propose again`);
       target = { id: base.id, revision: base.revision };
     } else {
-      if (this.entries(c.house).some((each) => each.name === input.form.name)) throw new HouseholdError(`the name ${input.form.name} is taken: choose another (or propose an edit of a routine you are listed on with routine)`);
+      // Only a routine this bot may use is named back to it; whether any other exists is none of its business (a draft
+      // for a name taken already is shown to the owner as such, and saving it is refused).
+      const mine = this.forCaller(c, input.form.name);
+      if (mine) throw new HouseholdError(`you may use a routine named ${input.form.name} already: propose a change to it with routine: "${input.form.name}"`);
       target = { absent: input.form.name };
     }
-    // Its bots: those it names, each bound now; by default, the bot proposing it.
-    const bots = (input.form.bots ?? [c.pet]).map((name) => { const incarnation = this.deps.incarnation(c.house, name); if (incarnation === undefined) throw new HouseholdError(`bots: ${name} is no enabled bot of this workspace`); return { name, incarnation }; });
+    const named = input.bots?.map((name) => { const incarnation = this.deps.incarnation(c.house, name); if (incarnation === undefined) throw new HouseholdError(`bots: ${name} is no enabled bot of this workspace`); return { name, incarnation }; });
+    const bots = named ?? (base ? base.bots.map((m) => ({ ...m })) : [me]);
     const form = fieldsOf(input.form);
     const draft: RoutineDraft = { id: newId("rd"), bot: me, at: this.now(), target, form, bots, ...(input.from ? { from: input.from } : {}), ...(input.copied?.length ? { copied: [...input.copied] } : {}) };
     // The card is made now, whole: one too long to show in full refuses the draft, before anything is kept.
@@ -356,7 +391,7 @@ export class Routines {
   private ask(house: string, draft: RoutineDraft, text: string): void {
     if (!this.deps.card) return;
     const control = new AbortController();
-    this.cards.set(draft.id, control);
+    this.cards.set(draft.id, { house, control });
     const card: OwnerCard<DraftState> = {
       text, format: "html", start: { kind: "pending" },
       view: (state) => state.kind === "pending" ? { choices: [["Save"], ["Decline"]] }
@@ -365,7 +400,7 @@ export class Routines {
       act: async (state, index) => {
         if (state.kind !== "pending") return state;
         // This card's own press: what it does (save, decline) never closes it as withdrawn; its outcome is shown instead.
-        if (this.cards.get(draft.id) === control) this.cards.delete(draft.id);
+        if (this.cards.get(draft.id)?.control === control) this.cards.delete(draft.id);
         if (index !== 0) { try { this.decline(house, draft.id); } catch (error) { return { kind: "refused", why: error instanceof Error ? error.message : "it could not be declined" }; } return { kind: "declined" }; }
         try { const saved = this.save(house, draft.id); return { kind: "saved", name: saved.name, revision: saved.revision }; }
         catch (error) { return { kind: "refused", why: error instanceof HouseholdError ? error.message : "it could not be saved" }; }
@@ -374,15 +409,26 @@ export class Routines {
     };
     void this.deps.card(house, draft.bot.name, card, control.signal)
       .catch(() => this.deps.log(`routines ${house}: the Save card of draft ${draft.id} could not be shown`))
-      .finally(() => { if (this.cards.get(draft.id) === control) this.cards.delete(draft.id); });
+      .finally(() => { if (this.cards.get(draft.id)?.control === control) this.cards.delete(draft.id); });
   }
-  private closeCard(id: string): void { const control = this.cards.get(id); if (control) { this.cards.delete(id); control.abort(); } }
+  private closeCard(id: string): void { const card = this.cards.get(id); if (card) { this.cards.delete(id); card.control.abort(); } }
+  /** Every Save card of workspace `house` still up closes (the workspace went, or was made again): never read through its records. */
+  private closeCards(house: string): void { for (const [id, card] of [...this.cards]) if (card.house === house) this.closeCard(id); }
+
+  /**
+   * What a bot is told of its draft's end. A draft for a new name says nothing of why (a routine it may not use may hold
+   * that name: an unlisted bot learns nothing of it); one for a routine it is listed on says why.
+   */
+  private tellBot(house: string, draft: RoutineDraft, what: "not saved" | "withdrawn", why: string): void {
+    const reason = "id" in draft.target ? `: ${why}` : "";
+    this.deps.tell?.(house, draft.bot, `Household: your routine proposal for ${draft.form.name} was ${what}${reason}. This is an internal notice, not a message from your human.`);
+  }
 
   /**
    * The owner saves draft `id` (its card's Save, the API, the CLI): bound to that pending draft, its target routine by
-   * id at the revision it was based on (or the name still free), and its bots still the incarnations it listed;
-   * compared and consumed in one transaction with the routine's write. A draft that no longer holds is dropped, its bot
-   * told, and nothing is saved.
+   * id at the revision it was based on (or the name still free), and its bots (each as the routine keeps it, or still the
+   * incarnation it named); compared and consumed in one transaction with the routine's write. A draft that no longer
+   * holds is dropped, its bot told, and nothing is saved.
    */
   save(house: string, id: string): Routine {
     const outcome = this.deps.store.transaction((): { routine: Routine; draft: RoutineDraft } | { refused: string; draft?: RoutineDraft } => {
@@ -390,14 +436,17 @@ export class Routines {
       const draft = drafts.drafts.find((each) => each.id === id);
       if (!draft) return { refused: "this proposal is no longer pending (saved, declined, replaced or withdrawn)" };
       const drop = (why: string) => { this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((each) => each !== draft) }); return { refused: why, draft }; };
-      if (draft.bots.some((m) => !this.current(house, m)) || !this.current(house, draft.bot)) return drop("a bot it lists (or the bot that proposed it) was deleted or replaced since");
       const routines = this.editable(house);
+      const base = "id" in draft.target ? routines.find((each) => each.id === (draft.target as { id: string }).id) : undefined;
+      // A bot it names is still the one it named; one it keeps from the routine is as the routine keeps it (a replaced
+      // one stays listed as it was, off, until the owner lists it again).
+      const kept = (m: RoutineMember) => !!base?.bots.some((each) => each.name === m.name && each.incarnation === m.incarnation);
+      if (!this.current(house, draft.bot) || draft.bots.some((m) => !kept(m) && !this.current(house, m))) return drop("a bot it lists (or the bot that proposed it) was deleted or replaced since");
       const now = this.now();
       let next: Routine[];
       let routine: Routine;
       if ("id" in draft.target) {
         const at = draft.target;
-        const base = routines.find((each) => each.id === at.id);
         if (!base) return drop("the routine it would change was deleted since");
         if (base.revision !== at.revision) return drop(`routine ${base.name} changed since it was proposed (revision ${base.revision} now): ask for a new proposal`);
         if (draft.form.name !== base.name && routines.some((each) => each.name === draft.form.name)) return drop(`a routine named ${draft.form.name} exists already`);
@@ -415,7 +464,7 @@ export class Routines {
     });
     if (outcome.draft) this.closeCard(id);
     if ("refused" in outcome) {
-      if (outcome.draft) this.deps.tell?.(house, outcome.draft.bot, `Household: your routine proposal for ${outcome.draft.form.name} was not saved: ${outcome.refused}. This is an internal notice, not a message from your human.`);
+      if (outcome.draft) this.tellBot(house, outcome.draft, "not saved", outcome.refused);
       throw new HouseholdError(`Not saved: ${outcome.refused}`);
     }
     this.deps.tell?.(house, outcome.draft.bot, `Household: your human saved routine ${outcome.routine.name} (revision ${outcome.routine.revision}). Use it with routine_run. This is an internal notice, not a message from your human.`);
@@ -437,16 +486,13 @@ export class Routines {
     this.deps.tell?.(house, draft.bot, `Household: your human declined your routine proposal for ${draft.form.name}. Nothing was saved. This is an internal notice, not a message from your human.`);
   }
 
-  /** Drafts `matches` picks go, their cards closed and their bots told why. */
+  /** Drafts `matches` picks go, their cards closed and their bots told (`tellBot`). */
   private voidDrafts(house: string, matches: (draft: RoutineDraft) => boolean, why: string): void {
     const drafts = this.readDrafts(house);
     const gone = drafts?.drafts.filter(matches) ?? [];
     if (!drafts || !gone.length) return;
     this.writeDrafts(house, { ...drafts, drafts: drafts.drafts.filter((each) => !gone.includes(each)) });
-    for (const draft of gone) {
-      this.closeCard(draft.id);
-      this.deps.tell?.(house, draft.bot, `Household: your routine proposal for ${draft.form.name} was withdrawn: ${why}. This is an internal notice, not a message from your human.`);
-    }
+    for (const draft of gone) { this.closeCard(draft.id); this.tellBot(house, draft, "withdrawn", why); }
   }
   /** Drafts whose target changed since (its revision moved, it went, or the name they would take is taken): they go. */
   private voidStale(house: string): void {
@@ -458,8 +504,10 @@ export class Routines {
   }
 
   /**
-   * A Save card's text (HTML): the exact target, every proposed field (escaped), which of them were copied from a run
-   * and, for an edit, what each changed field is now. Made whole or refused (D-50).
+   * A Save card's text (HTML): the exact target, every proposed field (escaped), which of them were copied from a run,
+   * who it would list against who is listed now (by incarnation: kept, added, a new bot under a listed name, replaced
+   * and kept off, taken off) and, for an edit, what each changed field is now. Made whole, with room for a channel's
+   * reference, or refused (D-50).
    */
   private cardText(house: string, draft: RoutineDraft, base?: Routine): string {
     const title = (pet: string) => html(this.deps.title?.(house, pet) ?? pet);
@@ -467,33 +515,40 @@ export class Routines {
     const copied = new Set(draft.copied ?? []);
     const mark = (field: string) => (copied.has(field) ? " (copied from the run)" : "");
     const was = base ? fieldsOf(base) : undefined;
-    const changed = (field: keyof RoutineFields) => !!was && JSON.stringify(was[field]) !== JSON.stringify(f[field]);
+    const changed = (field: keyof RoutineFields) => !!was && JSON.stringify(was[field] ?? null) !== JSON.stringify(f[field] ?? null);
     const now = (field: keyof RoutineFields, words: string) => (changed(field) ? ` · <i>changed; now:</i> ${words}` : "");
     const slots = (params: RoutineFields["params"]) => Object.entries(params).map(([name, slot]) => `${html(name)}: ${html(slotWords(slot))}`).join(" · ") || "none";
     const size = (s: RoutineFields["size"]) => (s && (s.cpus || s.memoryMiB) ? [s.cpus && `${s.cpus} vCPU`, s.memoryMiB && `${s.memoryMiB} MiB`].filter(Boolean).join(" · ") : "the workspace's default");
-    const reports = (r: RoutineFields) => `to you, ${r.placement === "same" ? "in the conversation it is started from" : "in its own thread"}${r.report === "pet" ? "; the bot may get what you pass" : ""}`;
+    const where = (r: RoutineFields) => (r.placement === "same" ? "in your private chat with the bot that starts it" : "in its own thread there");
+    const result = (r: RoutineFields) => (r.report === "pet" ? "to you; the bot gets what you pass" : "to you only");
+    const { members, removed } = this.membership(house, draft.bots, base);
+    const stateWords = { kept: "", added: " (added)", returning: " (a new bot under a name listed before)", off: " (replaced since: stays off until you list it again)" } as const;
+    const taken = !base && this.entries(house).some((each) => each.name === f.name);
     const facts = [
-      `Name: <code>${html(f.name)}</code>${was && changed("name") ? ` · <i>changed; now:</i> <code>${html(was.name)}</code>` : ""}`,
-      `Title: ${html(`${f.emoji ? `${f.emoji} ` : ""}${f.title}`)}${now("title", html(was?.title ?? ""))}`,
+      `Name: <code>${html(f.name)}</code>${was && changed("name") ? ` · <i>changed; now:</i> <code>${html(was.name)}</code>` : ""}${taken ? " · ⚠️ a routine with this name exists: saving this is refused" : ""}`,
+      `Title: ${html(`${f.emoji ? `${f.emoji} ` : ""}${f.title}`)}${changed("title") || changed("emoji") ? ` · <i>changed; now:</i> ${html(`${was?.emoji ? `${was.emoji} ` : ""}${was?.title ?? ""}`)}` : ""}`,
       `Purpose: ${html(f.purpose)}${now("purpose", html(was?.purpose ?? ""))}`,
       `Slots: ${slots(f.params)}${now("params", was ? slots(was.params) : "")}`,
       `🌐 Network: ${html(routineNetworkWords(f.network))}${mark("network")}${now("network", was ? html(routineNetworkWords(was.network)) : "")}`,
       `🔑 Secrets: ${f.secrets.length ? f.secrets.map((name) => `<code>${html(name)}</code>`).join(", ") : "none"}${mark("secrets")}${now("secrets", was ? was.secrets.map(html).join(", ") || "none" : "")}`,
-      `Reports: ${reports(f)}${mark("report")}${changed("report") || changed("placement") ? ` · <i>changed; now:</i> ${was ? reports(was) : ""}` : ""}`,
+      `Works: privately, ${where(f)}${mark("placement")}${now("placement", was ? where(was) : "")}`,
+      `Reports: ${result(f)}${mark("report")}${now("report", was ? result(was) : "")}`,
       `Size: ${size(f.size)}${mark("size")}${now("size", size(was?.size))}`,
-      `Who may use it: ${draft.bots.map((m) => title(m.name)).join(", ") || "no bot"}${base && JSON.stringify(base.bots.map((m) => m.name)) !== JSON.stringify(draft.bots.map((m) => m.name)) ? ` · <i>changed; now:</i> ${base.bots.map((m) => title(m.name)).join(", ") || "no bot"}` : ""}`,
+      `Who may use it: ${members.map((m) => `${title(m.name)}${stateWords[m.state]}`).join(", ") || "no bot"}${removed.length ? ` · <i>taken off:</i> ${removed.map(title).join(", ")}` : ""}`,
     ];
     const heading = base ? `${title(draft.bot.name)} wants to change routine <code>${html(base.name)}</code> (revision ${base.revision})` : `${title(draft.bot.name)} wants to save a new routine`;
     const note = [
       ...(was && changed("task") ? [`The task now:\n<blockquote>${html(was.task)}</blockquote>`] : []),
-      `${draft.from ? `Based on scout run ${html(draft.from)}. ` : ""}Every run of it still shows you its full Run card.`,
+      `${draft.from ? `Based on scout run ${html(draft.from)}. ` : ""}Every run a bot starts from it still shows you its full Run card, privately.`,
     ].join("\n\n");
-    return cardText({ title: heading, quote: { label: base && changed("task") ? "Task (proposed)" : "Task", text: f.task }, cut: false, facts, note });
+    const text = cardText({ title: heading, quote: { label: base && changed("task") ? "Task (proposed)" : "Task", text: f.task }, cut: false, facts, note });
+    if (!showsWithReference(text)) throw new HouseholdError(TOO_LONG_TO_REVIEW);
+    return text;
   }
 }
 
-/** What `routine_draft` takes besides its target (`routine`) and source (`from`): a routine's fields, its bots by name. */
-const DRAFT_FIELDS = ["name", "title", "emoji", "purpose", "task", "params", "network", "secrets", "report", "placement", "cpus", "memoryMiB", "bots"];
+/** What `routine_draft` takes besides its target (`routine`), source (`from`) and bots: a routine's fields. */
+const DRAFT_FIELDS = ["name", "title", "emoji", "purpose", "task", "params", "network", "secrets", "report", "placement", "cpus", "memoryMiB"];
 
 /**
  * A bot's tools for routines (the workspace's scouts feature switches them on, as the scout tools): start one on its
@@ -504,13 +559,14 @@ export function routineTools(scouts: Pick<Scouts, "routineRun" | "draftSource">,
   const make = (name: string, description: string, properties: Record<string, unknown>, required: string[], call: (c: PetIdentity, a: Record<string, unknown>) => unknown): McpTool<PetIdentity> =>
     ({ name, description, inputSchema: { type: "object", additionalProperties: false, properties, required }, call: async (c, a) => JSON.stringify(await call(c, a)) });
   return [
-    make("routine_run", "Start one of your human's saved routines (the scouts tool lists those you may use, with their slots). Household fills your params into its task and asks exactly as scout_spawn would: your human sees the full Run card, with the routine named on top, privately, and presses Run. params: a value for each slot ({date: \"2027-01-05\"}). values, report, place, placement as scout_spawn takes them.",
-      { routine: str, params: { type: "object" }, values: { type: "object", additionalProperties: { type: "string" } }, report: { type: "string", enum: ["pet", "owner"] }, place: str, placement: { type: "string", enum: ["same", "thread"] } },
+    make("routine_run", "Start one of your human's saved routines (the scouts tool lists those you may use, with their slots). Household fills your params into its task and asks exactly as scout_spawn would: your human sees the full Run card, with the routine named on top, privately. A routine's scout works and reports only in your private chat with your human (or the web chat), never in a group. params: a value for each slot ({date: \"2027-01-05\"}). values, report and placement as scout_spawn takes them.",
+      { routine: str, params: { type: "object" }, values: { type: "object", additionalProperties: { type: "string" } }, report: { type: "string", enum: ["pet", "owner"] }, placement: { type: "string", enum: ["same", "thread"] } },
       ["routine"], (c, a) => scouts.routineRun(c, a)),
-    make("routine_draft", "Propose a routine (a saved scout brief) for your human to save, or a change to one you may use (routine: its name). Your human gets a Save card, privately; nothing is saved until they press Save. from: a run of yours that is done with success, whose network, secrets, report, placement and size are the defaults. task: the brief with {slot} where each run's value goes (at most 10 lines, 1000 characters besides slots); params: each slot's type and domain: {type: \"choice\", values: [...]}, {type: \"number\", min, max, decimals}, {type: \"date\", from, to} (days from today), {type: \"yesno\"}, {type: \"text\", maxLength}. Returns the draft's id.",
+    make("routine_draft", "Propose a routine (a saved scout brief) for your human to save, or a change to one you may use (routine: its name). Your human gets a Save card, privately; nothing is saved until they press Save. from: a run of yours that is done with success, whose network, secrets, report, placement and size are the defaults. task: the brief with {slot} where each run's value goes (at most 10 lines, 1000 characters besides slots); params: each slot's type and domain: {type: \"choice\", values: [...]}, {type: \"number\", min, max, decimals}, {type: \"date\", from, to} (days from today), {type: \"yesno\"}, {type: \"text\", maxLength}. bots: who may use it (left out: as the routine lists them now, or you for a new one). Returns the draft's id.",
       { routine: str, from: str, name: str, title: str, emoji: str, purpose: str, task: str, params: { type: "object" }, network: { anyOf: [{ type: "string", enum: ["open"] }, { type: "array", items: str, maxItems: 32 }] }, secrets: { type: "array", items: str }, report: { type: "string", enum: ["pet", "owner"] }, placement: { type: "string", enum: ["same", "thread"] }, cpus: { type: "integer", minimum: 1 }, memoryMiB: { type: "integer", minimum: 512, multipleOf: 128 }, bots: { type: "array", items: str } },
       [], async (c, a) => {
         // The routine it would change, first: only one the caller is listed on, checked before anything of it is read.
+        // Its id and revision go with the draft: one changed while the run below is looked up refuses it.
         const base = a.routine === undefined ? undefined : routines.forCaller(c, a.routine);
         if (a.routine !== undefined && !base) throw new HouseholdError(`no routine named ${typeof a.routine === "string" ? a.routine : "that"} that you may use`);
         const source = a.from === undefined ? undefined : await scouts.draftSource(c, a.from);
@@ -524,8 +580,9 @@ export function routineTools(scouts: Pick<Scouts, "routineRun" | "draftSource">,
         }
         const size = given.cpus !== undefined || given.memoryMiB !== undefined ? { size: { ...(given.cpus !== undefined ? { cpus: given.cpus } : {}), ...(given.memoryMiB !== undefined ? { memoryMiB: given.memoryMiB } : {}) } } : {};
         const { cpus: _cpus, memoryMiB: _memory, ...rest } = given;
-        const form = parseRoutineForm({ ...(base ? fieldsOf(base) : {}), ...fromRun, ...rest, ...size, ...(base && rest.bots === undefined ? { bots: base.bots.map((m) => m.name) } : {}) });
-        const { draft } = routines.propose(c, { form, ...(base ? { edit: base.name } : {}), ...(typeof a.from === "string" ? { from: a.from } : {}), copied });
+        const form = parseRoutineForm({ ...(base ? fieldsOf(base) : {}), ...fromRun, ...rest, ...size, ...(a.bots !== undefined ? { bots: a.bots } : {}) });
+        const { bots, ...fields } = form;
+        const { draft } = routines.propose(c, { form: fields, ...(base ? { edit: { id: base.id, revision: base.revision } } : {}), ...(bots ? { bots } : {}), ...(typeof a.from === "string" ? { from: a.from } : {}), copied });
         return { draft, status: "waiting_owner", said: "Your human has a Save card for it; you are told when they save or decline it.", ...(source?.left ? { note: `${source.left} secret${source.left === 1 ? "" : "s"} of that run ${source.left === 1 ? "is" : "are"} not available to scouts now and ${source.left === 1 ? "was" : "were"} left out` } : {}) };
       }),
   ];

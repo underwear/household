@@ -2937,7 +2937,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     { scope: "scout drafts", forgetBot: (house, pet) => oldScouts.forgetBot(SCOUT_DRAFTS, house, pet) },
     { scope: "capability drafts", forgetBot: (house, pet) => oldScouts.forgetBot(CAPABILITY_DRAFTS, house, pet) },
     // Taken off every routine (each moving its revision) and every routine draft it made or is listed on gone.
-    { scope: "routines", forgetBot: (house, pet) => routines.forgetBot(house, pet) },
+    { scope: "routines", forgetBot: (house, pet, incarnation) => routines.forgetBot(house, pet, incarnation) },
     { scope: "inbox audiences", forgetBot: (house, pet) => houseInboxes.forgetBot(house, pet, records.keysWithPrefix(`house.inboxes.v1.${house}/`).map((key) => key.slice(`house.inboxes.v1.${house}/`.length))) },
     { scope: "sideworker names", forgetBot: (house, pet) => sideworkers.forgetBot(house, pet) },
     // Every connector's connections: a deleted bot bound to none (its sends and work under way cancelled).

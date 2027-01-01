@@ -22,7 +22,7 @@ test("routines over the API: made (every enabled bot by default), read, edited a
   expect((await f.call("PUT", "/api/houses/work/routines/bus-tickets", { ...form, revision: 1 })).body.error).toContain("changed since");
   // A start, then a rename: its runs are counted by its id, whatever its name now.
   f.allowed.add("alsa");
-  expect((await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { params: { date: "2027-01-02", when: "evening" } })).status).toBe(201);
+  expect((await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { id: made.body.id, revision: 2, params: { date: "2027-01-02", when: "evening" } })).status).toBe(201);
   const renamed = await f.call("POST", "/api/houses/work/routines/bus-tickets/rename", { name: "buses" });
   expect(renamed.body).toMatchObject({ id: made.body.id, name: "buses", revision: 3, runs: 1 });
   expect((await f.call("GET", "/api/houses/work/routines/buses")).body).toMatchObject({ runs: 1, lastRun: expect.any(String) });
@@ -42,14 +42,17 @@ test("M3: the owner's start is resolved at submission: the server renders it, re
   expect((await f.call("POST", "/api/houses/work/routines/bus-tickets/render", { params: { date: "2027-03-05", when: "morning" } })).body.error).toContain("params.date");
   // Edited between its render and its start: refused, nothing started.
   await f.call("PUT", "/api/houses/work/routines/bus-tickets", { ...form, task: "Something else for {date}, {when}." });
-  expect((await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { params: { date: "2027-01-05", when: "morning" }, revision: 1 })).body.error).toContain("changed since (revision 2 now, not 1)");
+  expect((await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { id: shown.body.routine.id, params: { date: "2027-01-05", when: "morning" }, revision: 1 })).body.error).toContain("changed since (revision 2 now, not 1)");
   expect(f.started).toEqual([]);
-  const started = await f.call("POST", "/api/houses/work/routines/twin/start", { params: { date: "2027-01-05", when: "morning" }, revision: 1, secrets: [] });
-  expect(started.status).toBe(201);
   const twin = f.routines.get("work", "twin")!;
-  expect(f.started).toEqual([{ house: "work", input: expect.objectContaining({ task: "Find buses for 2027-01-05 (Tuesday), morning.", network: "open", secrets: [], placement: "thread" }), routine: { id: twin.id, name: "twin", revision: 1 } }]);
+  const started = await f.call("POST", "/api/houses/work/routines/twin/start", { id: twin.id, params: { date: "2027-01-05", when: "morning" }, revision: 1, destination: "pet:assistant@c2" });
+  expect(started.status).toBe(201);
+  expect(started.body).toMatchObject({ routine: { id: twin.id, name: "twin", revision: 1 }, destination: { bot: "assistant", place: "your private chat with it (Messenger)" }, secrets: [{ name: "alsa", unusable: ["tickets.example.com:443"] }] });
+  expect(f.started).toEqual([{ house: "work", input: expect.objectContaining({ task: "Find buses for 2027-01-05 (Tuesday), morning.", network: "open", secrets: ["alsa"], placement: "thread", pet: "assistant" }), routine: { id: twin.id, name: "twin", revision: 1 }, privately: true }]);
+  expect(f.started[0]!.input).not.toHaveProperty("place");
   // A freely edited request is a manual run: the start takes no task of its own.
-  expect((await f.call("POST", "/api/houses/work/routines/twin/start", { params: { date: "2027-01-05", when: "morning" }, task: "anything" })).status).toBe(400);
+  expect((await f.call("POST", "/api/houses/work/routines/twin/start", { id: twin.id, revision: 1, params: { date: "2027-01-05", when: "morning" }, task: "anything" })).status).toBe(400);
+  expect((await f.call("POST", "/api/houses/work/routines/twin/start", { id: twin.id, revision: 1, params: { date: "2027-01-05", when: "morning" }, place: "pet:assistant@c1" })).status).toBe(400); // no place of its own
   // A rendered task longer than a bot's is flagged (the owner's start still takes it).
   await f.call("POST", "/api/houses/work/routines", { ...form, name: "long", task: `${"Read it all. ".repeat(70)}{date} {when} {note}`, params: { ...form.params, note: { type: "text", maxLength: 200 } } });
   expect((await f.call("POST", "/api/houses/work/routines/long/render", { params: { date: "2027-01-05", when: "morning", note: "n".repeat(150) } })).body.botProblem).toContain("longer than a bot's run takes");
@@ -97,4 +100,51 @@ test("M4: an unreadable record is said, nothing written over it", async () => {
   expect((await f.call("GET", "/api/houses/work/routines")).body.error).toContain("can't be read");
   expect((await f.call("POST", "/api/houses/work/routines", form)).status).toBe(400);
   expect(f.store.get("scouts.routines.v1.work")).toBe("{broken");
+});
+
+test("GPT 4 / D5: a routine deleted and made again under its name is another one: a start, an edit or a deletion bound to the first is refused", async () => {
+  const f = await routesFixture();
+  const first = (await f.call("POST", "/api/houses/work/routines", { ...form, network: ["tickets.example.com"] })).body;
+  const shown = (await f.call("POST", "/api/houses/work/routines/bus-tickets/render", { params: { date: "2027-01-05", when: "morning" } })).body;
+  expect(shown.routine).toEqual({ id: first.id, name: "bus-tickets", revision: 1 });
+  await f.call("DELETE", `/api/houses/work/routines/bus-tickets?id=${first.id}&revision=1`);
+  const second = (await f.call("POST", "/api/houses/work/routines", { ...form, task: "Something else for {date}, {when}." })).body;
+  expect(second.revision).toBe(1);
+  const start = await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { id: first.id, revision: 1, params: { date: "2027-01-05", when: "morning" } });
+  expect(start.body.error).toContain("is not the one you looked at (it was deleted and made again since)");
+  expect(f.started).toEqual([]);
+  expect((await f.call("PUT", "/api/houses/work/routines/bus-tickets", { ...form, id: first.id, revision: 1 })).body.error).toContain("is not the one you looked at");
+  expect((await f.call("DELETE", `/api/houses/work/routines/bus-tickets?id=${first.id}&revision=1`)).body.error).toContain("is not the one you looked at");
+  expect(f.routines.get("work", "bus-tickets")!.id).toBe(second.id);
+});
+
+test("Opus R4: a guarded delete with a revision that is no number is a 400 in words, nothing deleted", async () => {
+  const f = await routesFixture();
+  await f.call("POST", "/api/houses/work/routines", form);
+  const answer = await f.call("DELETE", "/api/houses/work/routines/bus-tickets?revision=abc");
+  expect(answer).toEqual({ status: 400, body: { error: "revision: the revision you looked at, a whole number" } });
+  expect(f.routines.get("work", "bus-tickets")).toBeDefined();
+});
+
+test("GPT 6 / D4: the preview masks the data it is given, as the run will, and never sends it back", async () => {
+  const f = await routesFixture();
+  await f.call("POST", "/api/houses/work/routines", { ...form, task: "Find {note}.", params: { note: { type: "text", maxLength: 40 } } });
+  const shown = await f.call("POST", "/api/houses/work/routines/bus-tickets/render", { params: { note: "demo123" }, values: { data: "demo123" } });
+  expect(shown.body).toMatchObject({ task: "Find [masked].", masked: true, destination: { bot: "assistant", publicOrigin: "pet:assistant@c2" } });
+  expect(JSON.stringify(shown.body)).not.toContain("demo123");
+});
+
+test("Opus minor 5 / D5: a start that changes the routine's secrets or size is the owner's own manual run, still private; where it would work moving since refuses it", async () => {
+  const f = await routesFixture();
+  const made = (await f.call("POST", "/api/houses/work/routines", form)).body;
+  const params = { date: "2027-01-05", when: "morning" };
+  const manual = await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { id: made.id, revision: 1, params, secrets: [] });
+  expect(manual.body).toMatchObject({ manual: true });
+  expect(manual.body).not.toHaveProperty("routine");
+  expect(f.started[0]).toMatchObject({ input: { secrets: [] }, privately: true });
+  expect(f.started[0]).not.toHaveProperty("routine");
+  const sized = await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { id: made.id, revision: 1, params, cpus: 4 });
+  expect(sized.body.manual).toBe(true);
+  f.privatePlaces.set("assistant", "pet:assistant@web"); // its private chat closed: the web chat now
+  expect((await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { id: made.id, revision: 1, params, destination: "pet:assistant@c2" })).body.error).toContain("where it would work changed since you looked");
 });
