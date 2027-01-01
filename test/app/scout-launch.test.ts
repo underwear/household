@@ -18,7 +18,7 @@ async function ownerRun(f: HouseholdFixture, task = "Read the meter"): Promise<s
   expect(answer!.status).toBe(201);
   return (answer!.body as { id: string }).id;
 }
-const runOf = async (f: HouseholdFixture, id: string) => (await f.api("GET", `/api/houses/${FIXTURE.house}/scout-runs/${id}`))!.body as { status: string; image?: { digest?: string; built?: string } };
+const runOf = async (f: HouseholdFixture, id: string) => (await f.api("GET", `/api/houses/${FIXTURE.house}/scout-runs/${id}`))!.body as { status: string; image?: { digest?: string; manifest?: string; built?: string } };
 const prepares = (f: HouseholdFixture) => f.runtime.calls.filter((call) => call === `prepare ${SCOUT_IMAGE}`).length;
 /** `check` (asynchronous) holds within `timeoutMs`. */
 async function until(check: () => Promise<boolean>, timeoutMs = 5000): Promise<void> {
@@ -47,12 +47,15 @@ test("the card, the decision and the VM use one image identity: the release's pi
     const card = () => channel.calls.find((call) => call.includes("wants to run a scout"));
     await waitFor(() => card() !== undefined, 5000);
     expect(card()).toContain(`🧰 Image: standard scout image of ${FAKE_HARNESS} (v`);
-    expect(card()).toContain(`<code>sha256:${"4".repeat(12)}</code>`);
+    // Shown by its manifest digest, as `house images`, doctor and msb show it (QA M1), never its config digest: that
+    // stays what the run is frozen to and checked by.
+    expect(card()).toContain(`<code>sha256:${"1".repeat(12)}</code>`);
+    expect(card()).not.toContain(`sha256:${"4".repeat(12)}`);
     await channel.press(`post-${channel.calls.findIndex((call) => call.includes("wants to run a scout")) + 1}`, 0, "Run");
     await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);
     const spec = f.runtime.specs.find((each) => each.name === `household.${FIXTURE.house}.${scout}`)!;
     expect(spec.image).toBe(PIN.ref);
-    expect((await runOf(f, scout)).image).toMatchObject({ digest: PIN.config });
+    expect((await runOf(f, scout)).image).toMatchObject({ digest: PIN.config, manifest: PIN.manifest });
     // Its bot's VM still boots the harness's image.
     expect(f.runtime.specs.find((each) => each.name === `household.${FIXTURE.house}.${FIXTURE.bot}`)!.image).toBe(`household-agent-${FAKE_HARNESS}`);
   } finally {

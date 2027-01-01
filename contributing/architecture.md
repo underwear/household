@@ -2141,7 +2141,9 @@ VM-booting keeper for `SourceValues`' suites.
   (`SCOUT_SKILLS`, `src/scout-skills/household-scout-run`; `pet-plane.ts` refuses to make one without it), never the
   workspace's skills. It boots its harness's standard scout image (`household-scout-<harness>`), never the harness's:
   the card's image is the runtime's own resolution (`ScoutDeps.image` → `PetPlane.scoutImage` →
-  `ContainerRuntime.scoutImageSource`, once per image and process: a release's scout-lock config digest, whole, or
+  `ContainerRuntime.scoutImageSource`, once per image and process: a release's scout-lock config digest, whole, its
+  identity, with the same pin's manifest digest beside it for the owner to read (`ScoutImage.manifest`: cards and `house
+  scout status` show it, as `house images`, doctor and msb do; never what anything is checked by), or
   `built: "checkout"` with no digest claimed; `app/scout-image.ts` `scoutImageOf` reads the embedded scout lock for a
   runtime that can't say). After Run and before anything is placed, `ScoutDeps.imageReady` makes that image ready off
   the reload queue (`app/scout-images.ts` `ScoutImageReadiness`, keyed by `scoutImageKey`: the image, release and digest

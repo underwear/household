@@ -105,6 +105,15 @@ test("scout run: the owner's start says where it may go (one of --open, --all-po
   expect(said).toContain("  its state: house scout status work scout-9    its thread opens in the chat once it is ready");
 }, 10_000);
 
+test("scout run refused by the daemon (a secret scouts may not use) fails the command: nothing said of a start, its words passed on (QA290vm m4)", async () => {
+  const refusal = "secrets: scouts may not use noscout-key: allow it in Secrets → Scouts may use (house secret scouts work noscout-key on)";
+  const { paths, said } = await daemon({ "POST /api/houses/work/scout-runs": { status: 400, body: { error: refusal } } });
+  // Rejected: the entry point prints it and exits 1 (src/cli/main.ts), as for every failed command.
+  await expect(runScouts(paths, "scout", ["run", "work"], { task: "Look", host: "api.example.com", secret: "scout-key,noscout-key" })).rejects.toThrow(refusal);
+  await expect(runScouts(paths, "scout", ["run", "work"], { task: "Look", host: "api.example.com", secret: "noscout-key", json: true })).rejects.toBeInstanceOf(HouseholdError);
+  expect(said.some((line) => line.includes("scout started"))).toBe(false);
+});
+
 test("scout run says each secret's hosts as approved, and scout places lists where its thread may open (titles made safe)", async () => {
   const { paths, calls, said } = await daemon({
     "POST /api/houses/work/scout-runs": { body: { id: "scout-9", status: "running", secrets: [{ name: "github", hosts: ["api.github.com:443"], unusable: ["uploads.github.com:443"] }, { name: "stripe", hosts: [], unusable: ["api.stripe.com:443"] }] } },
@@ -237,7 +246,7 @@ test("features: the switches said, human and --json, are those the daemon saved:
   expect(JSON.parse(said.join("\n"))).toEqual(after.features);
 });
 
-test("an approved run getting ready reads as preparing in every listing (an owner's own run too), never as waiting for approval; one not approved yet as it is", async () => {
+test("an approved run getting ready reads as getting ready in every listing (an owner's own run too), as the Scouts page and the docs say; never as waiting for approval; one not approved yet as it is", async () => {
   const preparing = { id: "scout-1", title: "🧭 Scout #1", status: "waiting_approval", stage: "preparing", byOwner: true, parent: "sibling", task: "Find tickets", secrets: [], values: [], steps: 0 };
   const asked = { id: "scout-2", title: "🧭 Scout #2", status: "waiting_approval", parent: "sibling", task: "Find more", secrets: [], values: [], steps: 0 };
   const { paths, said } = await daemon({
@@ -248,13 +257,13 @@ test("an approved run getting ready reads as preparing in every listing (an owne
     "GET /api/houses/work/scout-runs/scout-1": { body: { ...preparing, createdAt: new Date().toISOString(), files: [], secretRequests: [], networkRequests: [], tools: {} } },
   });
   await runScouts(paths, "scout", ["ls", "work"], {});
-  expect(said.find((line) => line.startsWith("running"))).toBe("running      scout-1 (🧭 Scout #1, preparing), scout-2 (🧭 Scout #2, waiting_approval)");
+  expect(said.find((line) => line.startsWith("running"))).toBe("running      scout-1 (🧭 Scout #1, getting ready), scout-2 (🧭 Scout #2, waiting_approval)");
   said.length = 0;
   await runScouts(paths, "scout", ["runs", "work"], {});
-  expect(said.find((line) => line.startsWith("scout-1"))).toContain("preparing");
+  expect(said.find((line) => line.startsWith("scout-1"))).toContain("getting ready  "); // QA290vm m6: the docs' words, in its column
   said.length = 0;
   await runScouts(paths, "scout", ["status", "work", "scout-1"], {});
-  expect(said.find((line) => line.startsWith("status"))).toBe("status       preparing");
+  expect(said.find((line) => line.startsWith("status"))).toBe("status       getting ready");
   // QA m6: its times with their date and their zone named, never bare UTC.
   expect(said.find((line) => line.startsWith("times"))).toMatch(/^times {8}created \d{1,2} [A-Z][a-z]{2,3} \d{4}, \d{2}:\d{2} \S+  started - {2}ended -$/);
 });

@@ -203,13 +203,18 @@ test("the Run card (amendment 2): network entries with port and reach, the provi
   expect(card).toContain(`<code>${shortDigest(placed.scout!.image!.digest!)}</code>`);
 });
 
-test("the image a run is frozen to: its harness's standard scout image, by the release's pinned config digest, whole (cards show it short); a checkout claims none and says it built it", () => {
+test("the image a run is frozen to: its harness's standard scout image, by the release's pinned config digest, whole; cards show its manifest digest short (as `house images` does); a checkout claims none and says it built it", () => {
   const digest = (n: string) => `sha256:${n.repeat(64)}`;
   const at = "2026-12-28T10:00:00Z";
   const platforms = { amd64: { manifest: digest("1"), config: digest("2"), parentManifest: digest("6"), builtAt: at }, arm64: { manifest: digest("3"), config: digest("4"), parentManifest: digest("7"), builtAt: at } };
   const lock = { scoutLock: 1 as const, version: "0.29.0", registry: "ghcr.io/example/household", revision: "a".repeat(40), images: { "household-scout-claude-code-tmux": { parent: "household-agent-claude-code-tmux", index: digest("5"), platforms } } };
-  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("4") });
-  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "x64" })).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("2") });
+  const arm = scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "arm64" });
+  expect(arm).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("4"), manifest: digest("3") });
+  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "x64" })).toEqual({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("2"), manifest: digest("1") });
+  // QA M1: what the owner reads is the manifest digest, the one `house images`, doctor and msb show; a run recorded
+  // before the manifest was kept shows its config digest, as it did.
+  expect(imageWords(arm)).toBe(`standard scout image of Claude Code (v0.29.0 · sha256:${"3".repeat(12)})`);
+  expect(imageWords({ label: "standard scout image of Claude Code", release: "0.29.0", digest: digest("4") })).toBe(`standard scout image of Claude Code (v0.29.0 · sha256:${"4".repeat(12)})`);
   // A harness the scout lock has no image for (its harness image alone is not enough): built here, never the harness's.
   expect(scoutImageOf("codex", "Codex", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "standard scout image of Codex", release: "0.29.0", built: "checkout" });
   const checkout = scoutImageOf("claude-code-tmux", "Claude Code", { lock: { scoutLock: 1, images: {} }, release: "test", arch: "arm64" });

@@ -1000,14 +1000,15 @@ export class PetPlane {
    */
   /**
    * The image a scout of harness `name` (`label`: what people call it) boots, as the runtime resolves it for its VM
-   * (`imageSource`, once per process): its release's pinned config digest, or built from this checkout. Undefined
+   * (`imageSource`, once per process): its release's pinned config digest (and, shown, its manifest digest), or built
+   * from this checkout. Undefined
    * when the runtime can't say before it makes one.
    */
   async scoutImage(name: string, context: string | undefined, label: string, release: string): Promise<ScoutImage | { problem: string } | undefined> {
     if (!this.runtime.scoutImageSource) return undefined;
     const source = await this.runtime.scoutImageSource(scoutImageName(name), context);
     if (source.kind === "unavailable") return { problem: source.reason };
-    return { label: scoutImageLabel(label), release, ...(source.kind === "pinned" ? { digest: source.pin.config } : { built: "checkout" as const }) };
+    return { label: scoutImageLabel(label), release, ...(source.kind === "pinned" ? { digest: source.pin.config, manifest: source.pin.manifest } : { built: "checkout" as const }) };
   }
 
   /**

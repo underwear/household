@@ -1227,7 +1227,7 @@ test("a scout's card and its VM use one image, its harness's standard scout imag
   let source: ImageSource = { kind: "pinned", pin };
   const asked: string[] = [];
   Object.assign(runtime, { scoutImageSource: async (image: string) => { asked.push(image); return source; } });
-  expect(await plane.scoutImage("fake-agent", undefined, "Fake", "1.0.0")).toEqual({ label: "standard scout image of Fake", release: "1.0.0", digest });
+  expect(await plane.scoutImage("fake-agent", undefined, "Fake", "1.0.0")).toEqual({ label: "standard scout image of Fake", release: "1.0.0", digest, manifest: pin.manifest });
   source = { kind: "build" };
   expect(await plane.scoutImage("fake-agent", undefined, "Fake", "1.0.0")).toEqual({ label: "standard scout image of Fake", release: "1.0.0", built: "checkout" });
   source = { kind: "unavailable", reason: "no pinned image" };
