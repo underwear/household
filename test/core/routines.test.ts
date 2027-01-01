@@ -79,6 +79,9 @@ test("the form: strict, its defaults filled; a choice with braces, a line break 
   expect(() => parseRoutineForm({ ...base, network: ["192.168.1.10"] })).toThrow("is an address");
   expect(() => parseRoutineForm({ ...base, network: ["localhost"] })).toThrow("this machine or the local network");
   expect(() => parseRoutineForm({ ...base, network: ["*"] })).toThrow("the whole internet");
+  // A host is one line, refused before it is trimmed (a bot's scout_spawn alike).
+  expect(() => parseRoutineForm({ ...base, network: ["example.com\n"] })).toThrow("network: each host is on one line");
+  expect(() => parseRoutineForm({ ...base, network: ["example.com\u2028"] })).toThrow("network: each host is on one line");
   expect(() => parseRoutineForm({ ...base, secrets: ["a", "a"] })).toThrow("a name is listed twice");
   expect(() => parseRoutineForm({ ...base, secrets: Array.from({ length: 9 }, (_, i) => `s${i}`) })).toThrow("at most 8");
   expect(() => parseRoutineForm({ ...base, params: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`s${i}`, { type: "yesno" }])) })).toThrow();

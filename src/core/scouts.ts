@@ -64,6 +64,8 @@ export function scoutNetworkOf(input: unknown, byOwner = false): ScoutNetwork {
   const entries = new Map<string, AllowEntry>();
   for (const item of input) {
     if (typeof item !== "string") throw new HouseholdError("network: each host is text (host, host:port or *.domain)");
+    // One line each, refused before it is trimmed: a host is never kept with a line break in it.
+    if (/[\r\n\v\f\u0085\u2028\u2029]/.test(item)) throw new HouseholdError("network: each host is on one line");
     const text = item.trim();
     const entry = parseAllowEntry(text);
     if (!entry) throw new HouseholdError(`network: ${allowEntryError(text)}`);

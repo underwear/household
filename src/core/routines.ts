@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { HouseholdError } from "./errors";
 import { hiddenCharacter } from "./hidden-text";
-import { NAME_PATTERN } from "./names";
+import { NAME_PATTERN, PET_NAME_PATTERN } from "./names";
 import { scoutNetworkOf, SCOUT_VALUE_NAME } from "./scouts";
 import { html } from "./card";
 
@@ -102,14 +102,14 @@ export const routineFormSchema = z.strictObject({
   secrets: fieldsShape.secrets.default([]),
   report: fieldsShape.report.default("owner"),
   placement: fieldsShape.placement.default("thread"),
-  bots: z.array(z.string().regex(NAME_PATTERN, "bots: bot names")).max(ROUTINE_BOTS_MAX).optional(),
+  bots: z.array(z.string().regex(PET_NAME_PATTERN, "bots: bot names")).max(ROUTINE_BOTS_MAX).optional(),
 });
 /** A routine as kept (the database's record), strictly. */
 export const routineSchema = z.strictObject({
   ...fieldsShape,
   id: z.string().regex(ROUTINE_ID),
   revision: z.number().int().min(1),
-  bots: z.array(z.strictObject({ name: z.string().regex(NAME_PATTERN), incarnation: z.string().min(1).max(64) })).max(ROUTINE_BOTS_MAX),
+  bots: z.array(z.strictObject({ name: z.string().regex(PET_NAME_PATTERN), incarnation: z.string().min(1).max(64) })).max(ROUTINE_BOTS_MAX),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });

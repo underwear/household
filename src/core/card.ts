@@ -21,6 +21,13 @@ export const TOO_LONG_TO_REVIEW = "Too long to review here; nothing was done.";
 /** Whether a card's text (HTML) shows in full in every client: past `RENDER_CAP` it is never an approval (D-50). */
 export const showsInFull = (text: string): boolean => text.length <= RENDER_CAP;
 
+/**
+ * Room kept for the reference a channel adds to a card it splits over several posts (`Card 12`, app/chat.ts): a card
+ * checked with it (`showsWithReference`) still shows in full once the reference is in, whatever channel posts it.
+ */
+export const CARD_REFERENCE_RESERVE = 64;
+export const showsWithReference = (text: string): boolean => text.length + CARD_REFERENCE_RESERVE <= RENDER_CAP;
+
 /** A line break of any kind: in a fact it never starts a line of its own. */
 const BREAKS = /\s*[\r\n\v\f\u0085\u2028\u2029]+\s*/g;
 
