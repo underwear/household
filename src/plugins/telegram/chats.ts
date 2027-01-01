@@ -164,10 +164,11 @@ export async function watchChats(runtime: TelegramRuntime, token: string, { sign
     }
     return "stopped";
   } finally {
-    // The last read confirmed (the next getUpdates with its offset does that); what it answers is left for later.
-    if (offset > 0) await api.call("getUpdates", { offset, timeout: 0, limit: 1 }, { timeoutMs: CONFIRM_MS }).catch(() => undefined);
-    // It ends now (no one waits on a slow cancellation); Household holds the bot until its reads have been let go by
-    // their transport, or the cap (release.ts, as every reader of a bot hands it on).
-    try { settled?.(settledOrCap(api, runtime, releaseCapMs)); } catch { /* Household's own bound then */ }
+    // The last read confirmed (the next getUpdates with its offset does that; what it answers is left for later), in the
+    // background: it ends now, waiting on no slow request (not the form's close, not a reload, not a stop). Household
+    // holds the bot until that confirmation and every read before it have been let go by their transport, or the cap,
+    // counted from now (release.ts, as every reader of a bot hands it on).
+    const confirming = offset > 0 ? api.call("getUpdates", { offset, timeout: 0, limit: 1 }, { timeoutMs: CONFIRM_MS }).catch(() => undefined) : undefined;
+    try { settled?.(settledOrCap(api, runtime, releaseCapMs, confirming)); } catch { /* Household's own bound then */ }
   }
 }

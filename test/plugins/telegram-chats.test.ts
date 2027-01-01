@@ -80,12 +80,15 @@ test("a watch reads what Telegram kept and what comes, says the groups after eac
   api.push(said({ id: -42, type: "group", title: "Family" }, 100));
   const lists: string[][] = [];
   const abort = new AbortController();
-  const watching = watchChats(api.url)(TOKEN, { signal: abort.signal, timeoutMs: 5000, maxUpdates: 100, seen: (chats) => lists.push(chats.map((chat) => chat.title)) });
+  let settled: Promise<unknown> | undefined;
+  const watching = watchChats(api.url)(TOKEN, { signal: abort.signal, timeoutMs: 5000, maxUpdates: 100, seen: (chats) => lists.push(chats.map((chat) => chat.title)), settled: (given) => { settled = given; } });
   await waitFor(() => lists.some((list) => list.includes("Family")));
   const last = api.push({ my_chat_member: { chat: { id: -1001, type: "supergroup", title: "Work" } as { id: number }, date: 200, new_chat_member: { status: "administrator" } } });
   await waitFor(() => lists.some((list) => list[0] === "Work"));
   abort.abort();
   expect(await watching).toBe("stopped");
+  // Confirmed as it ends, in the background: the bot handed on once that confirmation has been let go.
+  await settled;
   const reads = api.sent("getUpdates");
   expect(reads[0]).toMatchObject({ offset: 0, allowed_updates: ["message", "edited_message", "my_chat_member"] });
   // The last call confirms all it read: a channel made later starts after it.

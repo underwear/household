@@ -1277,7 +1277,9 @@ counts only for the live run it came from. A lock's letting go the plugin calls 
 lives; from its end on the host's release at the finish is the only one. Every reader of a Telegram bot (its channels'
 poller, the setup's wait, a list of its groups) hands the bot on through one helper (`src/plugins/telegram/release.ts`):
 once its requests have been let go by their transport (`BotApi.settled`, the answer's body included) or at the cap
-(`NET_TIMEOUT_MAX_MS`), never earlier, in the background, off the reload and stop paths. A list of chats tells core when
+(`NET_TIMEOUT_MAX_MS`), never earlier, in the background, off the reload and stop paths. A list of its groups confirms
+its last read as it ends in that background wait too (the cap counting from its end), so a confirmation slow to let go
+never holds up the form's close or a stop. A list of chats tells core when
 (`WatchChats` option `settled`), and core hands the lock it held for the list on then (`ChatWatches`, bounded by the
 same cap); should the plugin's run end first, the host's word counts (its finish, then what it dispatched settled). Its skill `household-telegram-widgets` (with its
 `assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
