@@ -1080,3 +1080,25 @@ test("a readiness result that comes after the run was lost and ended never cover
   expect(held.cardsFinal.has(id)).toBe(false);
   await f.scouts.stop();
 });
+
+test("QA o1: what was approved changing while its image is still downloading (a held pull) ends the wait and the run at once, not when the download ends", async () => {
+  const a = heldImage(), card = launchCard();
+  const f = fixture({ extra: { imageReady: a.imageReady, imageRecheckMs: 10, ...card.extra } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(card.shown()).toContain("⏳ Getting its image ready…");
+  f.house.scoutAgent = { ...f.house.scoutAgent!, model: "sonnet" };
+  await new Promise((resolve) => setTimeout(resolve, 60)); await settle();
+  expect(a.waits[0]!.signal.aborted).toBe(true); // its wait ended, the download never resolved
+  expect(f.scouts.run("work", id)!.status).toBe("cancelled");
+  expect(card.shown()).toContain("⏹ Not started: something you approved changed (the scouts' harness)");
+  expect(f.prepared).toEqual([]);
+  // Nothing changed: the wait goes on, checked again and again, until the image is there.
+  const b = heldImage();
+  const g = fixture({ extra: { imageReady: b.imageReady, imageRecheckMs: 10 } });
+  const other = await g.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(b.waits[0]!.signal.aborted).toBe(false);
+  b.waits[0]!.resolve(READY_IMAGE); await settle();
+  expect(g.scouts.run("work", other.id)!.status).toBe("running");
+  await f.scouts.stop(); await g.scouts.stop();
+});

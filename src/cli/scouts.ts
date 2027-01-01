@@ -1,4 +1,5 @@
 import { HouseholdError } from "../core/errors";
+import { richText } from "../core/rich-text";
 import { momentWords } from "../core/when";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
@@ -328,7 +329,7 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const ended = await waitFor(paths, run(started.id), values.json ? undefined : say);
     process.exitCode = (ended.outcome ? ended.outcome === "success" : ended.status === "done") ? 0 : 1;
     return out(values, ended, () => {
-      if (ended.report) say(`its last message:\n${ended.report}`);
+      if (ended.report) say(`its last message:\n${richText(ended.report)}`);
     });
   }
   if (!name) throw noSuchForm("scout", args, SCOUT_USAGE);
@@ -355,7 +356,8 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       if (r.networkRequests.length) say(`network asks ${r.networkRequests.map((q) => `${q.domain} ${q.status}`).join(", ")}`);
       say(`task         ${r.task}`);
       if (r.setupFailure) say(`# setup failed\n${r.setupFailure}`);
-      if (r.report) say(`# its last message\n${r.report}`);
+      // The scout's message as the chat showed it: its HTML read as text (entities decoded, tags gone).
+      if (r.report) say(`# its last message\n${richText(r.report)}`);
     });
   }
   if (verb === "logs" && rest.length === 0) {

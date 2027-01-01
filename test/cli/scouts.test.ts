@@ -267,3 +267,12 @@ test("an approved run getting ready reads as getting ready in every listing (an 
   // QA m6: its times with their date and their zone named, never bare UTC.
   expect(said.find((line) => line.startsWith("times"))).toMatch(/^times {8}created \d{1,2} [A-Z][a-z]{2,3} \d{4}, \d{2}:\d{2} \S+  started - {2}ended -$/);
 });
+
+test("QA m6: status shows a scout's last message as the chat showed it: its HTML read as plain text", async () => {
+  const run = { id: "scout-1", title: "🧭 Scout #1", status: "done", outcome: "success", parent: "sibling", task: "Find tickets", secrets: [], values: [], steps: 0, report: "&lt;!doctype html&gt; a &amp; b <b>bold</b>\n<code>x &lt; y</code>" };
+  const { paths, said } = await daemon({
+    "GET /api/houses/work/scout-runs/scout-1": { body: { ...run, createdAt: new Date().toISOString(), files: [], secretRequests: [], networkRequests: [], tools: {} } },
+  });
+  await runScouts(paths, "scout", ["status", "work", "scout-1"], {});
+  expect(said.at(-1)).toBe("# its last message\n<!doctype html> a & b bold\nx < y");
+});

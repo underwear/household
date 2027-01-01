@@ -229,6 +229,19 @@ export function scoutsBlock(house: { features?: Partial<HouseFeatures> }, routin
 
 export type ScoutStatus = "waiting_approval" | "running" | "waiting_owner" | "done" | "failed" | "cancelled";
 export type ScoutOutcome = "success" | "failed" | "blocked";
+/**
+ * A run's state in the owner's words, as its cards say it (never its record's code word): `preparing` is an approved
+ * run still getting ready (its record says waiting_approval), as the Scouts page and `house scout status` say.
+ */
+export function runStatusWords(run: { status: ScoutStatus; outcome?: ScoutOutcome }, preparing = false): string {
+  if (run.status === "waiting_approval") return preparing ? "getting ready" : "waiting for your Run";
+  if (run.status === "running") return "working";
+  if (run.status === "waiting_owner") return "waiting for you";
+  if (run.status === "cancelled") return "stopped";
+  if (run.outcome === "blocked") return "ended, blocked";
+  if (run.status === "failed" || run.outcome === "failed") return "failed";
+  return "done";
+}
 export interface ScoutFile { id: string; type: string; size: number; sha256: string }
 /**
  * A run as its record keeps it (the agents' table, role scout). A row from an earlier release is kept exactly as read

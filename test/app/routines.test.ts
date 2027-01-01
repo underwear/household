@@ -815,3 +815,28 @@ test("QA F1: every Save card (a new routine, a change, each of their ends) passe
   expect(JSON.parse(await hangingDraft.call(parent, { ...busForm, name: "slow-one" })).said).toStartWith("Household is still posting your human a Save card for it.");
   await w.scouts.stop(); await refused.scouts.stop(); await hanging.scouts.stop();
 });
+
+test("QA m5, m3: a routine run's thread card keeps its routine's line on top, as its Run card had it; the delete-thread card says its state in plain words", async () => {
+  const statuses: string[] = [];
+  const w = world({ extra: { status: async (_r, text) => { statuses.push(text); return "card"; } } });
+  await w.routines.create("work", busForm);
+  await w.scouts.routineRun(parent, { routine: "bus-tickets", params: busParams }); await settle();
+  expect(statuses.length).toBeGreaterThan(0);
+  for (const text of statuses) expect(text.startsWith(`${routineLine({ name: "bus-tickets", revision: 1 })}\n\n`)).toBe(true);
+  expect(statuses.at(-1)).toContain("🧭 Scout #1 · called by Assistant");
+  // A manual run's card has none.
+  statuses.length = 0;
+  await w.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(statuses.length).toBeGreaterThan(0);
+  expect(statuses.some((text) => text.includes("Household routine"))).toBe(false);
+  await w.scouts.stop();
+  // Its bot asks to delete its thread while the Run card waits: "waiting for your Run", never waiting_approval.
+  const waiting = world({ run: false, extra: { removeThread: async () => 1 } });
+  await waiting.routines.create("work", busForm);
+  const { id } = await waiting.scouts.routineRun(parent, { routine: "bus-tickets", params: busParams }); await settle();
+  void waiting.scouts.deleteThread(parent, id); await settle();
+  const card = waiting.asked.find((each) => each.text.includes("wants to delete the thread"))!.text;
+  expect(card).toContain("Status: waiting for your Run");
+  expect(card).not.toContain("waiting_approval");
+  await waiting.scouts.stop();
+});

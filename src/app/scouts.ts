@@ -5,7 +5,7 @@ import type { House, Household, Pet } from "../core/household";
 import { assertWorkspaceCapacity, requestedResources, type ResourceAllocation } from "../core/resources";
 import { scoutProjection, workspaceAllocations, type AgentIdentity } from "../core/agent-records";
 import type { AgentRecordStore } from "../infra/agent-record-store";
-import { entryWords, imageWords, scoutNetworkOf, STANDARD_SCOUT, SCOUT_VALUE_LENGTH, SCOUT_VALUE_NAME, SCOUT_VALUES_LONG, SCOUT_VALUES_MAX, usableHosts, type ScoutAgent, type ScoutDecision, type ScoutFile, type ScoutImage, type ScoutOutcome, type ScoutRun, type ScoutRunDefinition, type ScoutSecretGrant, type ScoutStatus } from "../core/scouts";
+import { entryWords, imageWords, runStatusWords, scoutNetworkOf, STANDARD_SCOUT, SCOUT_VALUE_LENGTH, SCOUT_VALUE_NAME, SCOUT_VALUES_LONG, SCOUT_VALUES_MAX, usableHosts, type ScoutAgent, type ScoutDecision, type ScoutFile, type ScoutImage, type ScoutOutcome, type ScoutRun, type ScoutRunDefinition, type ScoutSecretGrant, type ScoutStatus } from "../core/scouts";
 import { formatAllowEntry, type AllowEntry } from "../core/network-policy";
 import { houseFeatures } from "../core/house-features";
 import { NAME_PATTERN } from "../core/names";
@@ -83,6 +83,11 @@ export interface ScoutDeps {
    * made ready is not the image approved. None: the runtime makes it as the VM is made (tests).
    */
   imageReady?(run: ScoutRun, decision: ScoutDecision, signal: AbortSignal): Promise<PreparedImage>;
+  /**
+   * How often what was approved is checked again while a run waits for its image (`IMAGE_RECHECK_MS`): a change meanwhile
+   * (its bot's private place moved, a secret withdrawn) ends that wait and the run at once, not when the download ends.
+   */
+  imageRecheckMs?: number;
   /**
    * The run's send gate (app/delivery.ts): `gate` before it can be placed (nothing sent to it is queued meanwhile,
    * bounded), `open` with its task once it is ready (the task first, then what was kept, in order), `drop` once it ends
@@ -177,6 +182,8 @@ export interface ScoutDeps {
 export { SCOUT_TOOLS } from "../core/agent-profile";
 /** How long a scout may idle before its pet is reminded, and again after each reminder. Nothing stops it on its own. */
 export const SCOUT_IDLE_MS = 30 * 60_000;
+/** How often what a run's owner approved is checked again while it waits for its image (`ScoutDeps.imageRecheckMs`). */
+export const IMAGE_RECHECK_MS = 5_000;
 type Decision = "pending" | "yes" | "no";
 /** A run's identity among the agents' records: its id is its own, never reused. */
 const scoutIdentity = (run: ScoutRun): AgentIdentity => ({ agentId: run.id, house: run.house, name: run.id, role: "scout", parent: run.parent, ...(run.parentIncarnation ? { parentIncarnation: run.parentIncarnation } : {}), created: run.createdAt });
@@ -984,17 +991,26 @@ export class Scouts {
       this.announce(r,"⏳ Getting its image ready…");
       const control=new AbortController(),controls=this.controls.get(r.id)??new Set<AbortController>();
       controls.add(control);this.controls.set(r.id,controls);
+      // Checked again while it waits (a held download may take minutes): a change ends its wait at once (QA o1).
+      let moved:string|undefined,checking=false;
+      const watch=setInterval(()=>{
+        if(checking||control.signal.aborted)return;
+        checking=true;
+        void this.recheck(r).then(found=>{if(found&&!control.signal.aborted&&!terminal(r.status)){moved=found;control.abort();}},()=>{}).finally(()=>{checking=false;});
+      },this.deps.imageRecheckMs??IMAGE_RECHECK_MS);
+      watch.unref?.();
       try{prepared=await this.deps.imageReady(r,this.decisions.get(r.id)!,control.signal);}
       catch(error){
-        // Its wait ended by its end (cancelled, or Household stopping): that end says what became of it.
-        if(control.signal.aborted||terminal(r.status))return;
-        await this.startFailed(r,"image-unavailable",`its image could not be made ready (${error instanceof Error?error.message:"an error"})`);
-        return;
+        // Its wait ended by its end (cancelled, or Household stopping): that end says what became of it. One ended by a
+        // change found meanwhile goes on to say so, below.
+        if(moved===undefined&&(control.signal.aborted||terminal(r.status)))return;
+        if(moved===undefined){await this.startFailed(r,"image-unavailable",`its image could not be made ready (${error instanceof Error?error.message:"an error"})`);return;}
       }
-      finally{controls.delete(control);if(!controls.size&&this.controls.get(r.id)===controls)this.controls.delete(r.id);}
+      finally{clearInterval(watch);controls.delete(control);if(!controls.size&&this.controls.get(r.id)===controls)this.controls.delete(r.id);}
       if(terminal(r.status))return;
-      // After the wait: anything approved that changed meanwhile ends it before anything of it is prepared.
-      why=await this.recheck(r);
+      // After the wait: anything approved that changed meanwhile ends it before anything of it is prepared (the change
+      // that ended the wait, should it read as none by now: nothing of it is prepared without its image).
+      why=await this.recheck(r)??moved;
       if(terminal(r.status))return;
       if(why){await this.changed(r,why);return;}
     }
@@ -1411,7 +1427,8 @@ export class Scouts {
     const line=ticking?`🖥 Booting its VM… ${since(this.now()-card.since)}`:html(card.line);
     const decision=this.decisions.get(r.id);
     const harness=decision&&this.deps.harness(r.house,decision.agent);
-    const text=decision?`${runCard({pet:r.byOwner?"you":this.title(r),...(r.byOwner?{byOwner:true}:{}),decision,here:this.name(r),cut:true,...(harness&&"label" in harness?{harness:harness.label}:{})})}\n\n${line}`:cardText({title:html(this.name(r)),quote:{label:"Task",text:r.task},cut:true,facts:[line]});
+    // A routine's run keeps its routine's line on top, as its Run card had it (QA m5).
+    const text=(r.fromRoutine?`${routineLine(r.fromRoutine)}\n\n`:"")+(decision?`${runCard({pet:r.byOwner?"you":this.title(r),...(r.byOwner?{byOwner:true}:{}),decision,here:this.name(r),cut:true,...(harness&&"label" in harness?{harness:harness.label}:{})})}\n\n${line}`:cardText({title:html(this.name(r)),quote:{label:"Task",text:r.task},cut:true,facts:[line]}));
     // One post at a time: a tick while it is being posted would post a second card.
     const first=card.handle===undefined;if(first)card.posting=true;
     try{card.handle=await this.deps.status(r,text,card.handle).catch(()=>card.handle)??card.handle;}
@@ -1444,7 +1461,7 @@ export class Scouts {
     try{
       const name=this.name(r);
       const yes=await this.choose(r,{house:r.house,pet:r.parent},cardText({title:`${html(this.title(r))} wants to delete the thread of ${html(name)}`,quote:{label:"Its task",text:r.task},cut:false,
-        facts:[`Status: ${r.status}${r.outcome?` (${r.outcome})`:""}`],note:"<b>Delete thread</b> stops this scout if it is still active, then removes the thread with all its messages and files, for good: this cannot be undone.\n<b>Keep</b> leaves it as it is."}),
+        facts:[`Status: ${runStatusWords(r,this.stages.has(r.id))}`],note:"<b>Delete thread</b> stops this scout if it is still active, then removes the thread with all its messages and files, for good: this cannot be undone.\n<b>Keep</b> leaves it as it is."}),
         "Delete thread","Keep",10*60_000,signal,"Deletion approved.","Kept: the thread stays.");
       if(!yes)return {deleted:false,reason:"Your human kept the thread (or did not answer in time)."};
       // Stop/reconcile first so the running helper cannot recreate the topic after deletion.

@@ -2,6 +2,7 @@ import { parse, stringify } from "yaml";
 import { HouseholdError } from "../core/errors";
 import { routineNetworkWords, slotWords, type RoutineFields, type Slot } from "../core/routines";
 import { secretHostsWords } from "../core/scouts";
+import { momentWords } from "../core/when";
 import type { Paths } from "../infra/paths";
 import { api, textFrom } from "./commands";
 import { noSuchForm, UsageError } from "./usage";
@@ -102,7 +103,7 @@ export async function runRoutines(paths: Paths, command: string | undefined, arg
   if (verb === "show" && name && !rest.length) {
     const r = await api<RoutineView>(paths, "GET", one(name));
     return out(r, () => {
-      say(`# routine ${inline(r.name)}, revision ${r.revision} (${r.id}); runs: ${r.runs}${r.lastRun ? `, last ${r.lastRun}` : ""}`);
+      say(`# routine ${inline(r.name)}, revision ${r.revision} (${r.id}); runs: ${r.runs}${r.lastRun ? `, last ${momentWords(r.lastRun)}` : ""}`);
       for (const bot of r.bots.filter((b) => b.state === "disabled")) say(`# bot ${inline(bot.name)} is turned off for now: it stays listed`);
       for (const bot of r.bots.filter((b) => !b.current && b.state !== "disabled")) say(`# bot ${inline(bot.name)} was replaced since it was listed: it is left out below; write it back into bots to list the one there is now`);
       for (const problem of r.secretProblems ?? []) say(`# needs attention: ${inline(problem)}`);
