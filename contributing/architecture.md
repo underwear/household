@@ -537,15 +537,26 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   Household's defaults on Playwright's browser types themselves (their class's launchers, once): Household's proxy for
   both schemes, with its credentials, from `HTTPS_PROXY`/`HTTP_PROXY` (Chromium takes no credentials from the
   environment, and a managed policy can carry none, so a launcher default it is; guest services play no part), and
-  Chromium's own sandbox off; a launch's own options win. Every way into the package (the library, its test runner, its
-  command) launches through those. ESM `import` of `playwright` from the global folder was never served (Node's global
-  folders are CommonJS only). **The Chromium sandbox stays off for v0.29**, as Playwright has it: the microVM is the
-  boundary Household enforces, and a renderer escape lands as the agent's user, which the scout's own agent already is
-  (untrusted by design, with sudo in its VM); what such an escape could reach (the run's values in its tmpfs, the
-  hosts its network allows) the agent reaches anyway, and the proxy and gateway hold for both. This holds for the host
-  boundary, not for isolation between pages and other work inside the guest. Turning it on would need unprivileged
-  user namespaces or a setuid helper in a guest kernel Household doesn't control, and a launch that fails there would
-  fail every scout. Not tested in a live guest yet: QA checks whether it could run enabled. `tools.sh --check` opens a
+  Chromium's own sandbox on (Playwright's default is off); a launch's own options win. Every way into the package (the
+  library, its test runner, its command) launches through those. ESM `import` of `playwright` from the global folder
+  was never served (Node's global folders are CommonJS only). **The Chromium sandbox is on**: QA on v0.29.0 saw
+  Chromium start with it inside the scout guest on both harnesses, so the guest kernel gives it what it needs. It
+  adds isolation between pages and the rest of the agent's work inside the guest; the host boundary is still the
+  microVM alone (a renderer escape lands as the agent's user, which the scout's own agent already is, untrusted by
+  design with sudo in its VM, and the proxy and gateway hold for both). Because Household doesn't control the guest
+  kernel, a launch the shim made with the sandbox on that fails as the sandbox failing is retried once without it,
+  with a note on stderr in fixed words (the error can quote what the launch was given, a storage state say, so it is
+  never repeated), and only a retry that starts turns it off for the process's later launches: a guest that loses the
+  sandbox degrades to the old default instead of failing every scout. The test is narrow: Playwright's own rewrite
+  ("Chromium sandboxing failed!" on a line of its own, which it writes when the browser log says "No usable sandbox!"
+  or names the sandbox's crbug entries), or Chromium's own diagnostic ("No usable sandbox!", "Failed to move to new
+  namespace", a zygote or sandbox FATAL line) on a line of the browser's stderr as Playwright quotes it (`[pid=N][err]`,
+  bare or as a call-log bullet). Never a word elsewhere: the command line in either `<launching>` form (the proxy's
+  host `host.microsandbox.internal` is among its flags), an option's value, a timeout, a listener's error. Anything
+  else is passed on untried, and a server (`launchServer`) is never retried at all: its browser starts before it
+  listens, so a failure can come after one was started, with no handle to close it. A launch that failed in an
+  unfamiliar way needs its own `chromiumSandbox: false`; QA saw sandboxed launches work on both harnesses. A launch
+  that chose `chromiumSandbox` itself is never retried, and only Chromium gets the option. `tools.sh --check` opens a
   page with no `PLAYWRIGHT_BROWSERS_PATH` and an empty home too. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
   `playwright/`, then `browsers.lock` from the new playwright-core's `browsers.json` and download paths, each archive
   hashed) and keep `tools.sh` and `test/scripts/scout-image.test.ts` in step.
@@ -2191,7 +2202,18 @@ VM-booting keeper for `SourceValues`' suites.
   it) boots nothing, touches nothing, and fails it with `ScoutVmGone` (`vm-gone` when it is not there, `vm-lost` when
   its end removes it), so a run never goes on in a blank VM without its values and session; a running or paused one is
   adopted as ever, and one this process stopped and kept itself (`keptStopped`: its bot unavailable, say) starts again
-  with its bot, as `docs/bots.md` promises (its in-memory values do not survive that stop). After every await of its start past its launch, readiness included, a run ended or lost stops
+  with its bot, as `docs/bots.md` promises. Its in-memory values do not survive that stop, so the resume is made
+  honest. The plane reports the hold's stop once it is confirmed (`PetPlane.onStoppedKept` → `Scouts.vmStopped`),
+  which records what it lost: a new boot (a write begun before completes as not there, never given), the names of the
+  data in its memory since the last one, and each secret given or on its way (its delivery uncertain), moved to
+  `lost` (kept in the run's history) as a new instance of the request. A card, an escalation, its timer, its reservation
+  or a failure of the old instance decides nothing of the one asked again; a value written after the stop goes into
+  the VM started again and stays. The plane reports the start the moment it succeeds (`onScoutStartedAgain`), and
+  the daemon tells it after every reload, for every placed scout (`restartTold`, never a reload's failure): the scout
+  and its thread, each until it has taken it and then never again, by name only, masked by the run's values (so is
+  every log line of a run, `logRun`; a name asked for is refused when it holds one, and one that does is not offered
+  to be asked again). `secret_ask` asks for a lost one again; a loss that could not be written is said so, and written
+  first by the next `secret_ask`. After every await of its start past its launch, readiness included, a run ended or lost stops
   there (`gone`), so no late line covers why it ended; an ended run's launch card takes no edit but `markEnded`'s own,
   and `markEnded` clears `lost`, `cardsFinal` and `makeable` for every path that ends a run. A scout whose
   placement failed is not in the reload's adoption pass (`Delivery.adopt`): it has no screen, so no "waiting in the

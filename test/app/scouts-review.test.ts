@@ -356,3 +356,135 @@ test("QA m6 review: a scout's last message keeps what it is written in: its chan
   expect(f.scouts.list("work")[0]!.reportFormat).toBeUndefined();
   expect(runView(f.scouts.list("work")[0]!)).not.toHaveProperty("reportFormat");
 });
+test("review M2: an escalation of a request lost with its VM's restart decides nothing of the request asked again: its timer refuses nothing, it holds up no new escalation, and a value typed for it is not taken", async () => {
+  const f = fixture();
+  const token = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "token")!.status;
+  const requests = new ScoutSecretRequests(f.scouts, async () => {});
+  const timers: (() => void)[] = [], realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, ms?: number) => { if (ms === 600_000) timers.push(callback); return realSetTimeout(() => {}, 0); }) as typeof setTimeout;
+  try { expect(await requests.escalate(caller, self.pet, "token")).toEqual({ status: "waiting_owner" }); }
+  finally { globalThis.setTimeout = realSetTimeout; }
+  // Its bot gives it while the escalation is open; Allow: given. Then the VM is held and starts again: lost; asked again.
+  await f.scouts.giveSecret(caller, self.pet, "token", "synthetic-1"); f.decide("yes"); await settle(); await settle();
+  expect(token()).toBe("given");
+  f.scouts.vmStopped("work", self.pet); f.scouts.vmStartedAgain("work", self.pet);
+  expect(token()).toBe("lost");
+  expect(await f.scouts.askSecret(self, "token")).toEqual({ key: "token", status: "pending" });
+  // A value typed for the old escalation: not taken, nothing delivered, the command still deleted.
+  let removed = false;
+  const notices: string[] = [];
+  expect(await requests.handle({ house: "work", pet: self.pet, text: "/secret synthetic-2", owner: true, remove: async () => { removed = true; }, notice: async (text: string) => { notices.push(text); } } as never)).toBe(true);
+  expect({ removed, notices, delivered: f.delivered }).toEqual({ removed: true, notices: ["No active secret request in this scout topic."], delivered: ["synthetic-1"] });
+  // A new escalation is not held up by the old one, still open.
+  globalThis.setTimeout = ((callback: () => void, ms?: number) => { if (ms === 600_000) timers.push(callback); return realSetTimeout(() => {}, 0); }) as typeof setTimeout;
+  try { expect(await requests.escalate(caller, self.pet, "token")).toEqual({ status: "waiting_owner" }); }
+  finally { globalThis.setTimeout = realSetTimeout; }
+  // The old escalation's expiry (its timer, or its instance's expiry however it comes): nothing.
+  timers[0]!(); await settle();
+  f.scouts.secretUnanswered(self, "token", 0); await settle();
+  expect(token()).toBe("pending");
+  // Its own timer still decides it.
+  timers[1]!(); await settle();
+  expect(token()).toBe("refused");
+  requests.stop();
+});
+/** Every owner card the fixture's runs open, in turn: answered (or failed) one by one. */
+function cardsOf(f: ReturnType<typeof fixture>) {
+  const cards: { resolve: (answer: "yes" | "no" | undefined) => void; reject: (error: Error) => void }[] = [];
+  f.deps.choose = async (_caller, _card, signal) => new Promise((resolve, reject) => { cards.push({ resolve, reject }); signal.addEventListener("abort", () => resolve(undefined)); });
+  return cards;
+}
+const typed = (requests: ScoutSecretRequests, text: string, notices: string[] = []) => requests.handle({ house: "work", pet: self.pet, text, owner: true, remove: async () => {}, notice: async (said: string) => { notices.push(said); } } as never);
+test("review R3: an old escalation's confirmation, finished after a hold lost its request, leaves the new escalation's request in place", async () => {
+  const f = fixture();
+  const cards = cardsOf(f);
+  const token = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "token")!.status;
+  const requests = new ScoutSecretRequests(f.scouts, async () => {});
+  expect(await requests.escalate(caller, self.pet, "token")).toEqual({ status: "waiting_owner" });
+  // The owner types a value: its confirmation stays open. Meanwhile its bot gives it on its own card, Allowed.
+  expect(await typed(requests, "/secret synthetic-1")).toBe(true); await settle();
+  await f.scouts.giveSecret(caller, self.pet, "token", "synthetic-2"); await settle();
+  cards[1]!.resolve("yes"); await settle(); await settle();
+  expect(token()).toBe("given");
+  // Held and started again: lost; asked again; escalated again.
+  f.scouts.vmStopped("work", self.pet); f.scouts.vmStartedAgain("work", self.pet);
+  await f.scouts.askSecret(self, "token");
+  expect(await requests.escalate(caller, self.pet, "token")).toEqual({ status: "waiting_owner" });
+  // The old confirmation ends (Deny): it decides nothing, and the new escalation's request stays.
+  cards[0]!.resolve("no"); await settle(); await settle();
+  expect(token()).toBe("pending");
+  const notices: string[] = [];
+  expect(await typed(requests, "/secret synthetic-3", notices)).toBe(true); await settle();
+  expect(notices).toEqual([]);
+  cards[2]!.resolve("yes"); await settle(); await settle();
+  expect({ token: token(), delivered: f.delivered }).toEqual({ token: "given", delivered: ["synthetic-2", "synthetic-3"] });
+  requests.stop();
+});
+test("review R4: a failure of a request's earlier instance (its card, its write) refuses nothing of the one asked again, and holds up no new card", async () => {
+  // A bot's run: an old card of its bot's, failing after the request was lost and asked again.
+  const f = fixture();
+  const cards = cardsOf(f);
+  const token = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "token")!.status;
+  const requests = new ScoutSecretRequests(f.scouts, async () => {});
+  expect(await requests.escalate(caller, self.pet, "token")).toEqual({ status: "waiting_owner" });
+  await f.scouts.giveSecret(caller, self.pet, "token", "synthetic-1"); await settle();
+  expect(await typed(requests, "/secret synthetic-2")).toBe(true); await settle();
+  cards[1]!.resolve("yes"); await settle(); await settle();
+  expect(token()).toBe("given");
+  f.scouts.vmStopped("work", self.pet); f.scouts.vmStartedAgain("work", self.pet);
+  await f.scouts.askSecret(self, "token");
+  // The old card, still open, holds up no new one.
+  expect(await f.scouts.giveSecret(caller, self.pet, "token", "synthetic-3")).toEqual({ status: "waiting_owner" }); await settle();
+  const sent = f.sent.length;
+  cards[0]!.reject(new Error("chat unavailable")); await settle(); await settle();
+  expect(token()).toBe("pending");
+  expect(f.sent.slice(sent)).toEqual([]);
+  cards[2]!.resolve("yes"); await settle(); await settle();
+  expect({ token: token(), delivered: f.delivered }).toEqual({ token: "given", delivered: ["synthetic-2", "synthetic-3"] });
+  requests.stop();
+
+  // The owner's own run: an old write failing after the request was lost and asked again.
+  const g = fixture();
+  const gCards = cardsOf(g);
+  g.scouts.run("work", self.pet)!.byOwner = true;
+  g.scouts.onOwnerAsk(async () => {});
+  const gToken = () => g.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "token")!.status;
+  let failWrite!: (error: Error) => void, first = true;
+  g.deps.secret = async (_r, _k, value) => { if (first) { first = false; await new Promise<void>((_resolve, reject) => { failWrite = reject; }); } g.delivered.push(value); };
+  const old = g.scouts.ownerSecret(self, "token", "synthetic-1").catch((error: Error) => error.message); await settle();
+  gCards[0]!.resolve("yes"); await settle();
+  expect(gToken()).toBe("delivering");
+  g.scouts.vmStopped("work", self.pet); g.scouts.vmStartedAgain("work", self.pet);
+  expect(gToken()).toBe("lost");
+  expect(await g.scouts.askSecret(self, "token")).toEqual({ key: "token", status: "pending" });
+  const gSent = g.sent.length;
+  failWrite(new Error("exec failed")); expect(await old).toBe("exec failed"); await settle();
+  expect(gToken()).toBe("pending");
+  expect(g.sent.slice(gSent)).toEqual([]);
+  const fresh = g.scouts.ownerSecret(self, "token", "synthetic-2"); await settle();
+  gCards[1]!.resolve("yes");
+  expect(await fresh).toEqual({ status: "given" });
+  expect(g.delivered).toEqual(["synthetic-2"]);
+
+  // An old write failing while the one asked again is being written: that write goes on, as its own (never moved
+  // back to pending under it), and never waits for the old one.
+  const h = fixture();
+  const hCards = cardsOf(h);
+  h.scouts.run("work", self.pet)!.byOwner = true;
+  h.scouts.onOwnerAsk(async () => {});
+  const hToken = () => h.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "token")!.status;
+  const writes: { value: string; resolve: () => void; reject: (error: Error) => void }[] = [];
+  h.deps.secret = async (_r, _k, value) => { await new Promise<void>((resolve, reject) => { writes.push({ value, resolve, reject }); }); h.delivered.push(value); };
+  const older = h.scouts.ownerSecret(self, "token", "synthetic-1").catch((error: Error) => error.message); await settle();
+  hCards[0]!.resolve("yes"); await settle();
+  h.scouts.vmStopped("work", self.pet); h.scouts.vmStartedAgain("work", self.pet);
+  await h.scouts.askSecret(self, "token");
+  const newer = h.scouts.ownerSecret(self, "token", "synthetic-2"); await settle();
+  hCards[1]!.resolve("yes"); await settle(); await settle();
+  expect({ writes: writes.map((each) => each.value), token: hToken() }).toEqual({ writes: ["synthetic-1", "synthetic-2"], token: "delivering" });
+  writes[0]!.reject(new Error("exec failed")); expect(await older).toBe("exec failed"); await settle();
+  expect(hToken()).toBe("delivering");
+  writes[1]!.resolve();
+  expect(await newer).toEqual({ status: "given" });
+  expect({ token: hToken(), delivered: h.delivered }).toEqual({ token: "given", delivered: ["synthetic-2"] });
+});
