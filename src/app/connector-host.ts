@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { liveBots, type BoundPet } from "../core/connector-bindings";
 import { bindingFieldsFailClosed, failClosedEntry, legacyConnectorKey, readConnectorList, type AdoptedBinding, type FailClosedShape } from "../core/connector-lists";
 import type { ConnectorWritePolicy } from "../core/connector-write-policy";
@@ -109,6 +110,18 @@ export class MemoryConnectorBindingStore implements ConnectorBindingStore {
     }
   }
 }
+
+/**
+ * The revision of a connection's bots and access as a page or command was shown them (`ConnectorAccount.accessRevision`):
+ * a save of them gives it back, and is refused once they changed since (a bot taken off it elsewhere never given it
+ * back by an older view). Of the kind, workspace and connection too; what it is of is shown anyway (no secret in it).
+ */
+export function accessRevision(kind: string, house: string, account: { id: string; bots: readonly string[]; access: ConnectorWritePolicy }): string {
+  return createHash("sha256").update(JSON.stringify([kind, house, account.id, [...account.bots].sort(), account.access])).digest("hex").slice(0, 16);
+}
+
+/** The words a save over a connection's bots or access changed since says (`accessRevision`). */
+export const ACCESS_CHANGED = "This connection's bots or access changed since you looked (another change, or a bot removed): nothing was saved. Look at it again, then make your change.";
 
 export class ConnectorBindings {
   /** Whether this start took the older Households' choices in (`adopt`): until then it answers fail-closed. */

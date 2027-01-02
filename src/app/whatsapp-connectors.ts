@@ -3,7 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import type { ConnectorWritePolicy } from "../core/connector-write-policy";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
-import { BindingsUnavailable, type ConnectorBindings } from "./connector-host";
+import { ACCESS_CHANGED, accessRevision, BindingsUnavailable, type ConnectorBindings } from "./connector-host";
+import { ChangedSince } from "../infra/config-store";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import { inboxFileName } from "../core/attachment";
@@ -196,7 +197,8 @@ export class WhatsAppConnectors {
     if (c) { change(c); this.write(items); }
   }
 
-  list(house: string) { this.house(house); return { connections: this.read().filter(c => c.house === house).map(c => this.view(c)) }; }
+  /** Each with the revision of its bots and access as listed (its settings' save gives it back: `setAccess`'s `seen`). */
+  list(house: string) { this.house(house); return { connections: this.read().filter(c => c.house === house).map(c => this.view(c)).map((view) => ({ ...view, accessRevision: accessRevision("whatsapp", house, { id: view.id, bots: view.pets, access: view.writePolicy }) })) }; }
 
   begin(house: string, input: unknown, binding: string): WhatsAppPairingView {
     if (this.stopped) throw new HouseholdError("Household is stopping");
@@ -321,12 +323,14 @@ export class WhatsAppConnectors {
     this.data.authClear(p.link.auth);
   }
 
-  setAccess(house: string, id: string, input: unknown) {
+  /** `seen`: the revision of its bots and access as the settings were opened on them (`list`'s); refused once they changed since. */
+  setAccess(house: string, id: string, input: unknown, seen?: string) {
     const parsed = whatsappAccessSchema.safeParse(input);
     if (!parsed.success) throw new HouseholdError("bots must be a list of this workspace's bot names");
     this.house(house);
     const items = this.read(), c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
+    if (seen !== undefined && accessRevision("whatsapp", house, { id: c.id, bots: this.bots(c), access: this.policy(c) }) !== seen) throw new ChangedSince(ACCESS_CHANGED);
     const pets = this.pets(house, parsed.data.pets, this.bots(c));
     if (parsed.data.name !== undefined) c.name = parsed.data.name;
     this.bindings.choose("whatsapp", house, id, { account: this.accountName(c), accountId: c.jid, names: pets, writePolicy: parsed.data.writePolicy ?? this.policy(c) });

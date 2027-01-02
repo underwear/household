@@ -17,7 +17,7 @@ import { cronKit, World } from "../plugins/cron-kit";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { keyKind, knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
@@ -1608,6 +1608,75 @@ test("an inbox saved from a stale view (a bot unsubscribed since) is refused in 
   expect(restarted.partRevision(configParts.inbox("work", "feed"), await restarted.load())).not.toBe(now);
   expect(store.partRevision(configParts.inbox("work", "feed"), await store.load())).toBe(now!);
   expect((await call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], revision: 7 })).status).toBe(400);
+});
+
+test("an inbox shown as last applied, while a save waits for its reload, carries a revision the config as written can't match: its form is refused, the bot unsubscribed meanwhile stays off (GPT H1, Opus M1)", async () => {
+  const s = setup(); await s.signIn();
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  expect((await s.call("POST", "/api/houses/work/inboxes", body)).status).toBe(201);
+  let release!: () => void;
+  s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
+  try {
+    const first = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+    expect((await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], revision: first.revision })).status).toBe(200);
+    // Another tab opens the form now: the running inboxes still the old ones (the reload held), the bot still shown.
+    const opened = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+    expect(opened.inbox.pets).toEqual(["sibling"]);
+    const stale = await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: opened.inbox.pets, title: "Feed 2", revision: opened.revision });
+    expect(stale.status).toBe(409);
+    expect(findHouse(await s.store.load(), "work")!.inboxes![0]!).toMatchObject({ pets: [], title: "Feed" });
+  } finally { release(); }
+  // Applied: the list shows what the config holds, and its revision saves.
+  const shownNow = async () => ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+  for (let tries = 0; (await shownNow()).inbox.pets.length > 0; tries++) { if (tries > 100) throw new Error("not applied"); await Bun.sleep(20); }
+  expect((await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], title: "Feed 2", revision: (await shownNow()).revision })).status).toBe(200);
+});
+
+test("a bot's Silent switch pressed on a page older than its removal from the inbox is refused: it is never subscribed again (GPT H2)", async () => {
+  const s = setup(); await s.signIn();
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  expect((await s.call("POST", "/api/houses/work/inboxes", body)).status).toBe(201);
+  const page = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+  // The workspace's page takes it off.
+  expect((await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], revision: page.revision })).status).toBe(200);
+  // The bot's page, still showing it subscribed, turns Silent on (its switch sends subscribed too).
+  const stale = await s.call("PUT", "/api/houses/work/inboxes/feed/subscribers/sibling", { subscribed: true, quiet: true, revision: page.revision });
+  expect(stale.status).toBe(409);
+  expect((await stale.json()).error).toBe(changedSince("Inbox 'feed'"));
+  expect(findHouse(await s.store.load(), "work")!.inboxes![0]!).toMatchObject({ pets: [], quiet: [] });
+  const now = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+  expect(now.inbox.pets).toEqual([]); // applied with the save's answer
+  expect((await s.call("PUT", "/api/houses/work/inboxes/feed/subscribers/sibling", { subscribed: true, quiet: true, revision: now.revision })).status).toBe(200);
+});
+
+test("a volume save refused as changed since makes no folder: a new folder is made only once the save is accepted (GPT M1, Opus m3)", async () => {
+  const { call, signIn } = setup(); await signIn();
+  const folder = tempDir();
+  expect((await call("POST", "/api/houses/work/volumes", { name: "photos", path: folder, access: "read", bots: [] })).status).toBe(201);
+  const shown = (await (await call("GET", "/api/houses/work/volumes")).json() as VolumesView).volumes[0]!;
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: folder, access: "read", bots: [], note: "elsewhere", revision: shown.revision })).status).toBe(200);
+  const moved = join(tempDir(), "new", "nested");
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: moved, access: "read", bots: [], revision: shown.revision })).status).toBe(409);
+  expect(existsSync(join(moved, ".."))).toBe(false);
+  // Accepted: made then.
+  const now = (await (await call("GET", "/api/houses/work/volumes")).json() as VolumesView).volumes[0]!;
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: moved, access: "read", bots: [], revision: now.revision })).status).toBe(200);
+  expect(existsSync(moved)).toBe(true);
+  // A new volume refused (its name taken) makes none either.
+  const other = join(tempDir(), "other");
+  expect((await call("POST", "/api/houses/work/volumes", { name: "photos", path: other, access: "read", bots: [] })).status).toBe(400);
+  expect(existsSync(other)).toBe(false);
+});
+
+test("an inbox whose plugin field holds a YAML alias inside itself keeps the list answering, with a revision that guards its edit (GPT M4)", async () => {
+  const config = CONFIG + `    inboxes:\n      - {name: feed, title: Feed, channel: "100200300", pets: [], enabled: false, source: {kind: custom, nested: &a [*a]}}\n`;
+  const s = setup(config); await s.signIn();
+  expect((await s.call("PUT", "/api/timezone", { timezone: "UTC" })).status).toBe(200); // a reload: the inbox as applied
+  const listed = await s.call("GET", "/api/houses/work/inboxes");
+  expect(listed.status).toBe(200);
+  const [view] = (await listed.json()) as InboxView[];
+  expect(view!.revision).toMatch(/^[0-9a-f]{16}$/);
+  expect(view!.revision).toBe(s.store.partRevision(configParts.inbox("work", "feed"), await s.store.load()));
 });
 
 /** The setup's Telegram waits, read from the fake Bot API. */

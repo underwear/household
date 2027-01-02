@@ -136,8 +136,8 @@ export function ScoutsPage({ house, agents, keys, refresh, notify, initial }: Sc
       {settings && view && (
         <ScoutSettingsDialog view={view} agents={agents} keys={keysFor(keys, house.name)} onClose={() => setSettings(false)}
           save={async (limits, agent, seen) => {
-            await scoutApi.setLimits(house.name, limits, seen.limits);
-            if (agent) await scoutApi.setHarness(house.name, agent, seen.agent);
+            // One save: a change made since to either refuses both, nothing saved (the dialog stays open to say so).
+            await scoutApi.saveSettings(house.name, { limits, ...(seen.limits === undefined ? {} : { limitsRevision: seen.limits }), ...(agent ? { agent, ...(seen.agent === undefined ? {} : { agentRevision: seen.agent }) } : {}) });
             await load(); await refresh(); notify("Scout settings saved");
           }} />
       )}

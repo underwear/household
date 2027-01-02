@@ -190,7 +190,8 @@ export function MailSetup({ house, existing, options, waiting = 0, onClose, save
   const save = async (): Promise<void | "stay"> => {
     const wrong = (outgoing ? [0, 1] : [0]).find((part) => firstProblem(part));
     if (wrong !== undefined) { setTried(3); setStep(wrong); return "stay" as const; }
-    await api.saveMail(house, config(), existing?.id);
+    // Over its bots and access as the form opened on them: a change made since (a bot taken off it) is refused.
+    await api.saveMail(house, config(), existing?.id, existing?.accessRevision);
     await saved();
   };
   const next = async () => {

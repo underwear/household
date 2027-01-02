@@ -357,10 +357,11 @@ function SubscriberSwitches({ name, subscribed, quiet, disabled, onChange }: { n
  */
 export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, notify }: { house: WorkspaceView; pet: BotView; inboxes: ReturnType<typeof useWorkspaceInboxes>; notify: (text: string, warning?: boolean) => void }) {
   const [busy, setBusy] = useState<string>();
-  const set = async (inbox: WorkspaceInbox, subscribed: boolean, quiet: boolean) => {
+  // Over the inbox as this page shows it (`revision`): one changed since (this bot taken off it elsewhere) is refused.
+  const set = async (inbox: WorkspaceInbox, subscribed: boolean, quiet: boolean, revision: string | undefined) => {
     setBusy(inbox.name);
     try {
-      const warning = await written(api.subscribeInbox(house.name, inbox.name, pet.name, { subscribed, quiet }));
+      const warning = await written(api.subscribeInbox(house.name, inbox.name, pet.name, { subscribed, quiet }, revision));
       // The last bot off an inbox that posts in its channel: the posts go on, which unsubscribing does not say by itself.
       const stillPosts = !subscribed && inbox.enabled && inbox.delivery !== "silent" && inbox.pets.every(name => name === pet.name);
       const done = !subscribed ? `${pet.title} unsubscribed from ${inbox.title}${stillPosts ? ". It still posts every event in its channel: pause it to stop that" : ""}` : quiet ? `${inbox.title} is silent for ${pet.title}` : `${pet.title} gets ${inbox.title}`;
@@ -426,7 +427,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
               );
             else if (last) note = "The only subscriber of a bots-only inbox.";
             return (
-              <ListRow key={inbox.name} actions={<><button type="button" className="text-btn plain" disabled={busy !== undefined} onClick={() => void pause(inbox)}>{inbox.enabled ? "Pause" : "Resume"}</button><SubscriberSwitches name={pet.title} subscribed={subscribed} quiet={inbox.quiet.includes(pet.name)} disabled={busy !== undefined || (!placed && !subscribed)} onChange={(on, quiet) => (on || !last ? void set(inbox, on, quiet) : notify("Switch the inbox to post in its channel, or subscribe another bot first.", true))} /></>}>
+              <ListRow key={inbox.name} actions={<><button type="button" className="text-btn plain" disabled={busy !== undefined} onClick={() => void pause(inbox)}>{inbox.enabled ? "Pause" : "Resume"}</button><SubscriberSwitches name={pet.title} subscribed={subscribed} quiet={inbox.quiet.includes(pet.name)} disabled={busy !== undefined || (!placed && !subscribed)} onChange={(on, quiet) => (on || !last ? void set(inbox, on, quiet, view.revision) : notify("Switch the inbox to post in its channel, or subscribe another bot first.", true))} /></>}>
                 <Cell>
                   <SourceMark kind={inbox.source.kind} />
                   <span className="cell-lines">

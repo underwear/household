@@ -38,6 +38,7 @@ import { formatAllowEntry, sameEndpoint } from "../core/network-policy";
 import { NOTE_MAX } from "../infra/config-schema";
 import { ChangedSince, NotFoundError, partRevisionSchema, type ConfigStore, type EditOptions } from "../infra/config-store";
 import { configParts, type ConfigPart } from "../core/config-parts";
+import { accessRevision } from "./connector-host";
 import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS, type AgentKey } from "../core/keys";
@@ -1135,8 +1136,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!findHouse(household, house!)) throw new NotFoundError("workspace not found");
       const nested = nestingIn(household.houses, house!, name, folder.path, fields.access);
       if (nested) throw new HouseholdError(nested);
-      await ensureFolder(folder.path);
-      return written(await config.putVolume(house!, name, { ...fields, path: folder.path }, { create: true }), house!, `volume ${name} added`, 201);
+      // Made once the save is accepted (under the config's lock): a refused one leaves no folder behind.
+      return written(await config.putVolume(house!, name, { ...fields, path: folder.path }, { create: true, accepted: () => ensureFolder(folder.path) }), house!, `volume ${name} added`, 201);
     }],
     ["PUT", at("/volumes/([^/]+)"), async ({ request, params: [house, name] }) => {
       const { revision, ...fields } = await bodyOf(request, volumeFieldsSchema.extend({ revision: partRevisionSchema.optional() }));
@@ -1146,13 +1147,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Made only for a new folder: an unplugged disk's mount point is not filled with an empty one.
       const nested = nestingIn((await config.load()).houses, house!, name!, path, fields.access);
       if (nested) throw new HouseholdError(nested);
-      if (path !== current.path) await ensureFolder(path);
-      return written(await config.putVolume(house!, name!, { ...fields, path }, { seen: { part: configParts.volume(house!, name!), revision } }), house!, `volume ${name} changed`);
+      // A new folder made once the save is accepted (under the config's lock): a refused one (changed since) makes none.
+      return written(await config.putVolume(house!, name!, { ...fields, path }, { seen: { part: configParts.volume(house!, name!), revision }, ...(path !== current.path ? { accepted: () => ensureFolder(path) } : {}) }), house!, `volume ${name} changed`);
     }],
     ["DELETE", at("/volumes/([^/]+)"), async ({ params: [house, name] }) => written(await config.removeVolume(house!, name!), house!, `volume ${name} removed (its folder stays)`)],
     ["GET", at("/connectors"), async ({ params: [name] }) => {
       if (!findHouse(await config.load(), name!)) throw new NotFoundError("workspace not found");
-      return json(deps.connectorSummaries?.(name!) ?? []);
+      // Each account with the revision of its bots and access as shown here: a save of them gives it back.
+      return json((deps.connectorSummaries?.(name!) ?? []).map((summary) => ({ ...summary, accounts: summary.accounts.map((account) => ({ ...account, accessRevision: accessRevision(summary.kind, name!, account) })) })));
     }],
     ["GET", at("/resources"), async ({ params: [name] }) => {
       const household = await config.load();
@@ -1726,12 +1728,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const household = await config.load();
       const found = findHouse(household, house!);
       if (!found) throw new NotFoundError("Workspace not found");
-      // Each with where its source is reached, from the config as written (the view's source has its URL cut), and its
-      // revision there (an edit gives it back: `configParts.inbox`).
+      // Each with where its source is reached, from the config as written (the view's source has its URL cut), and the
+      // revision of the inbox it shows (as last applied: a config written since and not applied yet holds another, so an
+      // edit from this view is refused until it shows what the config holds).
+      const shown = deps.houseInboxes.shownInboxes(house!);
       return json(deps.houseInboxes.list(house!).map((view): InboxView => {
         const written = (found.inboxes ?? []).find((each) => each.name === view.inbox.name);
         const destination = written && deps.inboxDestinations?.view(house!, written);
-        const revision = config.partRevision(configParts.inbox(house!, view.inbox.name), household);
+        const revision = config.valueRevision(configParts.inbox(house!, view.inbox.name), shown.find((each) => each.name === view.inbox.name));
         return destination ? { ...view, destination, revision } : { ...view, revision };
       }));
     }],
@@ -1827,9 +1831,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      const subscriber = await bodyOf(request, inboxSubscriberSchema);
+      // With the revision of the inbox as the bot's page showed it: a switch pressed on a page older than a change made
+      // since (the bot taken off the inbox elsewhere) never subscribes it again.
+      const { revision, ...subscriber } = await bodyOf(request, inboxSubscriberSchema.extend({ revision: partRevisionSchema.optional() }));
       return deps.houseInboxes.edit(house!, name!, async () => {
-        const household = await config.setInboxSubscriber(house!, name!, pet!, subscriber);
+        const household = await config.setInboxSubscriber(house!, name!, pet!, subscriber, { seen: { part: configParts.inbox(house!, name!), revision } });
         return written(household, house!, `${subscriber.subscribed ? "subscribed" : "unsubscribed"} ${pet} ${subscriber.subscribed ? "to" : "from"} inbox ${name}`);
       });
     }],

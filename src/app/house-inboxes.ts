@@ -400,7 +400,7 @@ export class HouseInboxes {
    */
   list(house: string): InboxView[] {
     const paused = this.pausedReason(house);
-    const inboxes = paused === undefined ? this.houses.find(h => h.name === house)?.inboxes ?? [] : this.pausedHouses.get(house)!.inboxes;
+    const inboxes = this.shownInboxes(house);
     // Inboxes unavailable (their records not upgraded): each says why, as its error.
     const problem = this.unavailable();
     // The consumer off or not working: nothing is checked, settings and events are kept (said on each, §6.1).
@@ -428,6 +428,14 @@ export class HouseInboxes {
       };
     });
   }
+  /**
+   * The workspace's inboxes as `list` shows them, whole (credentials too): as set to run, or as written in a paused
+   * workspace. What the revision beside each view is of: it matches the config only while the config holds the same.
+   */
+  shownInboxes(house: string): readonly HouseInbox[] {
+    return this.pausedReason(house) === undefined ? this.houses.find(h => h.name === house)?.inboxes ?? [] : this.pausedHouses.get(house)!.inboxes;
+  }
+
   async edit<T>(house: string, name: string, action: () => Promise<T>): Promise<T> {
     const problem = this.unavailable();
     if (problem !== undefined) throw new HouseholdError(problem);

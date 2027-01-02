@@ -93,8 +93,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
         // Checked again against the config as it is under the lock: another volume may have come meanwhile.
         const again = nestingIn((await store.load()).houses, house!, name!, folder.path, fields.access);
         if (again) throw new HouseholdError(again);
-        await ensureFolder(folder.path);
-        await store.putVolume(house!, name!, fields, { create: true });
+        await store.putVolume(house!, name!, fields, { create: true, accepted: () => ensureFolder(folder.path) });
       },
     });
     if (via === "here") await notify();
@@ -118,7 +117,9 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
       daemon: async (send) => {
         // The volume as it was shown and asked about, by its revision in the running Household: one changed meanwhile
         // (here, or there before the save) is never written over with what was decided from the old one.
-        const shown = (await call<VolumesView>(paths, "GET", `/api/houses/${enc(house!)}/volumes`))?.volumes.find((volume) => volume.name === name);
+        const view = await call<VolumesView>(paths, "GET", `/api/houses/${enc(house!)}/volumes`);
+        if (!view) throw new HouseholdError("Household holds its lock but does not answer (it is starting, or stopping): run this again once it is up or stopped (nothing was changed)");
+        const shown = view.volumes.find((volume) => volume.name === name);
         if (!shown || !sameVolume(shown, current)) throw new HouseholdError(`volume '${house}/${name}' changed while you were answering: nothing changed; run it again`);
         await send({ method: "PUT", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, body: { ...fields, revision: shown.revision }, expects: "house", of: house! });
       },
@@ -126,8 +127,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
         // The volume as it was shown and asked about, by its name, under the lock: one changed meanwhile is never written
         // over with what was decided from the old one.
         if (JSON.stringify(volumeOf(await store.load(), house!, name!) ?? null) !== JSON.stringify(current)) throw new HouseholdError(`volume '${house}/${name}' changed while you were answering: nothing changed; run it again`);
-        if (path !== current.path) await ensureFolder(path);
-        await store.putVolume(house!, name!, fields);
+        await store.putVolume(house!, name!, fields, path !== current.path ? { accepted: () => ensureFolder(path) } : {});
       },
     });
     if (via === "here") await notify();

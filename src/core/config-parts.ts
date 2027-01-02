@@ -8,23 +8,38 @@ import { findHouse, type Household } from "./household";
  * given back by an old form).
  */
 export interface ConfigPart {
+  /**
+   * Which part it is: its kind, its workspace and its item's name. Its revision is of this and what it holds together,
+   * so the same value in two parts (an inbox password in two workspaces) never shows as the same revision.
+   */
+  id: readonly string[];
   of(household: Household): unknown;
   /** What it is, in the owner's words, as a sentence goes on after it ("volume 'photos'"). */
   what: string;
 }
 
-const inHouse = (house: string, what: string, pick: (found: NonNullable<ReturnType<typeof findHouse>>) => unknown): ConfigPart => ({
-  of: (household) => { const found = findHouse(household, house); return found && pick(found); },
+const inHouse = (id: readonly string[], what: string, pick: (found: NonNullable<ReturnType<typeof findHouse>>) => unknown): ConfigPart => ({
+  id,
+  of: (household) => { const found = findHouse(household, id[1]!); return found && pick(found); },
   what,
 });
 
 /** The parts of a workspace that a save replaces whole, each as the config holds it (nothing filled in). */
 export const configParts = {
-  volume: (house: string, name: string) => inHouse(house, `volume '${name}'`, (found) => found.volumes?.find((volume) => volume.name === name)),
-  resources: (house: string) => inHouse(house, `the budget of workspace '${house}'`, (found) => found.resources),
-  sideworkerProfiles: (house: string) => inHouse(house, `the sideworker profiles of workspace '${house}'`, (found) => found.sideworkerProfiles),
-  features: (house: string) => inHouse(house, `the features of workspace '${house}'`, (found) => ({ features: found.features, preview: found.preview })),
-  scoutLimits: (house: string) => inHouse(house, `the scout size of workspace '${house}'`, (found) => found.scoutLimits),
-  scoutAgent: (house: string) => inHouse(house, `the scout harness of workspace '${house}'`, (found) => found.scoutAgent),
-  inbox: (house: string, name: string) => inHouse(house, `inbox '${name}'`, (found) => found.inboxes?.find((inbox) => inbox.name === name)),
+  volume: (house: string, name: string) => inHouse(["volume", house, name], `volume '${name}'`, (found) => found.volumes?.find((volume) => volume.name === name)),
+  resources: (house: string) => inHouse(["resources", house], `the budget of workspace '${house}'`, (found) => found.resources),
+  sideworkerProfiles: (house: string) => inHouse(["sideworkerProfiles", house], `the sideworker profiles of workspace '${house}'`, (found) => found.sideworkerProfiles),
+  features: (house: string) => inHouse(["features", house], `the features of workspace '${house}'`, (found) => ({ features: found.features, preview: found.preview })),
+  scoutLimits: (house: string) => inHouse(["scoutLimits", house], `the scout size of workspace '${house}'`, (found) => found.scoutLimits),
+  scoutAgent: (house: string) => inHouse(["scoutAgent", house], `the scout harness of workspace '${house}'`, (found) => found.scoutAgent),
+  /** A plugin's settings as household.yaml has them (`plugins.<id>.settings`), its switch apart. */
+  pluginSettings: (plugin: string): ConfigPart => ({
+    id: ["pluginSettings", plugin],
+    of: (household) => {
+      const section = household.plugins?.[plugin];
+      return section && typeof section === "object" && !Array.isArray(section) ? (section as { settings?: unknown }).settings : undefined;
+    },
+    what: `the settings of plugin '${plugin}'`,
+  }),
+  inbox: (house: string, name: string) => inHouse(["inbox", house, name], `inbox '${name}'`, (found) => found.inboxes?.find((inbox) => inbox.name === name)),
 } satisfies Record<string, (...names: string[]) => ConfigPart>;

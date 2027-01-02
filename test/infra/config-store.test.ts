@@ -16,6 +16,8 @@ import { unavailableWords } from "../../src/app/channels";
 import { z } from "zod";
 import { issuesText } from "../../src/infra/config-schema";
 import { tempDir } from "../helpers";
+import { configParts } from "../../src/core/config-parts";
+import { findHouse } from "../../src/core/household";
 
 function store(initial?: string) {
   const path = join(tempDir(), "household.yaml");
@@ -1475,4 +1477,55 @@ test("the version stamp keeps a comment on `version:` and its anchor's other use
   expect(after).toContain(`version: ${CONFIG_VERSION} # by hand`);
   expect(after).toContain("cpus: &n 10");
   expect((await other.load()).houses[0]!.resources).toEqual({ cpus: 10, memoryMiB: 8192 });
+});
+
+test("the version is made the document's own before the first migration runs: one naming an anchor a migration removes, or an anchor a migration reads through an alias, migrates as written out (GPT M3)", async () => {
+  const base = "    network: {allow: []}\n    pets: {}\n    channels: []\n";
+  // The version an alias of an anchor that migration 6 (sideworker limits become the budget) removes.
+  const naming = join(tempDir(), "household.yaml");
+  writeFileSync(naming, `houses:\n  work:\n${base}    sideworkerLimits: {cpus: &v 5}\nversion: *v # by hand\n`);
+  const first = new ConfigStore(naming, knownChannelKinds, []);
+  expect(await first.version()).toBe(5);
+  expect((await first.migrate()).length).toBeGreaterThan(0);
+  expect(readFileSync(naming, "utf8")).toContain(`version: ${CONFIG_VERSION} # by hand`);
+  expect(readFileSync(naming, "utf8")).not.toContain("sideworkerLimits");
+  // An anchor on the version that migration 5 reads through an alias: it reads the number, never the alias.
+  const anchored = join(tempDir(), "household.yaml");
+  writeFileSync(anchored, `version: &v 4\nhouses:\n  work:\n${base}    sideworkerLimits: {cpus: *v, memoryMiB: 1024}\n`);
+  const second = new ConfigStore(anchored, knownChannelKinds, []);
+  expect((await second.migrate()).length).toBeGreaterThan(0);
+  const written = readFileSync(anchored, "utf8");
+  expect(written).not.toMatch(/NaN|[&*]v\b/);
+  expect(written.split("\n")[0]).toBe(`version: ${CONFIG_VERSION}`);
+  await second.load();
+});
+
+test("a version key written as a YAML alias is read as `version` (never as none, which would run every migration again); written twice, refused in words", async () => {
+  const base = "    network: {allow: []}\n    pets: {}\n    channels: []\n";
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, `plugins: {demo: {key: &k version}}\n*k : ${CONFIG_VERSION}\nhouses:\n  work:\n${base}`);
+  const config = new ConfigStore(path, knownChannelKinds, []);
+  expect(await config.version()).toBe(CONFIG_VERSION);
+  expect(await config.migrate()).toEqual([]);
+  const twice = join(tempDir(), "household.yaml");
+  writeFileSync(twice, `plugins: {demo: {key: &k version}}\n*k : ${CONFIG_VERSION}\nversion: 3\nhouses:\n  work:\n${base}`);
+  await expect(new ConfigStore(twice, knownChannelKinds, []).version()).rejects.toThrow("household.yaml has `version` more than once");
+});
+
+test("a part's revision is of its identity too: the same inbox, password and all, in two workspaces (or under two names) never shows as the same revision; a store's own key (GPT H4)", async () => {
+  const inbox = "      - {name: feed, title: Feed, channel: room, pets: [], enabled: false, source: {kind: imap, host: mail.example.test, port: 993, username: u, password: same-secret}}\n";
+  const house = (name: string) => `  ${name}:\n    network: {allow: []}\n    pets: {}\n    channels: []\n    inboxes:\n${inbox}`;
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, `houses:\n${house("work")}${house("lab")}`);
+  const config = new ConfigStore(path, knownChannelKinds, []);
+  const household = await config.load();
+  const work = config.partRevision(configParts.inbox("work", "feed"), household);
+  expect(work).toMatch(/^[0-9a-f]{16}$/);
+  expect(config.partRevision(configParts.inbox("lab", "feed"), household)).not.toBe(work);
+  const same = findHouse(household, "work")!.inboxes![0]!;
+  expect(config.valueRevision(configParts.inbox("work", "other"), same)).not.toBe(work);
+  expect(config.valueRevision(configParts.inbox("work", "feed"), same)).toBe(work);
+  // Every part's is of its workspace: the same budget in two workspaces, two revisions.
+  expect(config.valueRevision(configParts.resources("work"), { cpus: 2, memoryMiB: 2048 })).not.toBe(config.valueRevision(configParts.resources("lab"), { cpus: 2, memoryMiB: 2048 }));
+  expect(new ConfigStore(path, knownChannelKinds, []).partRevision(configParts.inbox("work", "feed"), household)).not.toBe(work);
 });

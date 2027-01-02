@@ -28,7 +28,7 @@ import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, 
 import { withFileLock } from "./file-lock";
 import { canonicalConfigPath, countFileOf, nextConfigCount, readConfigCount, readConfigCountAsync } from "./config-count";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
-import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
+import { configVersionOf, ownVersion, setConfigVersion, setIn, unshared } from "./yaml-doc";
 import type { ConfigPart } from "../core/config-parts";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
@@ -83,6 +83,12 @@ export interface EditOptions {
    * written. None given: not checked (an older client's save).
    */
   seen?: { part: ConfigPart; revision: string | undefined };
+  /**
+   * Once the edit passed every check (its `seen` among them) and is to be written, under the file's lock: what must be
+   * there before it is (a new folder a volume shares). Throwing stops it, nothing written; nothing is asked of an edit
+   * refused, so a refused one leaves nothing made.
+   */
+  accepted?(): Promise<void>;
 }
 
 /** A pet's settings as an edit gives them: a field left out stays as it is; null, "" or no aliases removes it. */
@@ -276,14 +282,21 @@ export class ConfigStore {
     return revision;
   }
 
-  /**
-   * The revision of one part of a config (`ConfigPart.of` of a household this store read or wrote): "none" when it has
-   * none, else an HMAC of what it holds, under this store's own key. Keyed, it tells nothing of what the part holds (an
-   * inbox's password); this store's alone, a revision shown before a restart reads as changed after it (looked at again).
-   */
+  /** The revision of one part of a config (`ConfigPart.of` of a household this store read or wrote): `valueRevision`. */
   partRevision(part: ConfigPart, household: Household): string {
-    const value = part.of(household);
-    return value === undefined || value === null ? "none" : createHmac("sha256", this.partKey).update(JSON.stringify(value)).digest("hex").slice(0, 16);
+    return this.valueRevision(part, part.of(household));
+  }
+
+  /**
+   * The revision of `value` as part `part` (what a page shows of it, read from the config or from what was last applied):
+   * "none" for none, else an HMAC under this store's own key of the part's identity and the value together. Keyed, it
+   * tells nothing of what the part holds (an inbox's password), and the same value in two parts never gives the same
+   * one; this store's alone, a revision shown before a restart reads as changed after it (looked at again). A value
+   * with a YAML alias inside what it names (a plugin's opaque field) is read with that loop marked, never refused.
+   */
+  valueRevision(part: ConfigPart, value: unknown): string {
+    if (value === undefined || value === null) return "none";
+    return createHmac("sha256", this.partKey).update(`${JSON.stringify(part.id)}\n${digestInput(value)}`).digest("hex").slice(0, 16);
   }
 
   /** Refuses an edit whose part (`EditOptions.seen`) holds anything else in `household` than what its caller saw. */
@@ -518,7 +531,7 @@ export class ConfigStore {
   }
 
   /** One pet's subscription to an inbox, from its own page: subscribed or not, and quiet (history only) or woken. */
-  async setInboxSubscriber(house: string, name: string, pet: string, { subscribed, quiet }: { subscribed: boolean; quiet: boolean }): Promise<Household> {
+  async setInboxSubscriber(house: string, name: string, pet: string, { subscribed, quiet }: { subscribed: boolean; quiet: boolean }, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const h = knownHouse(household, house);
       const current = h.inboxes ?? [];
@@ -534,7 +547,7 @@ export class ConfigStore {
       const parsed = configInboxSchema.safeParse(next);
       if (!parsed.success) throw new HouseholdError(parsed.error.issues[0]?.message ?? "Invalid inbox");
       setIn(doc, ["houses", house, "inboxes"], doc.createNode(current.map(i => i.name === name ? parsed.data : i)));
-    });
+    }, false, options);
   }
 
   async removeInbox(house: string, name: string, options: EditOptions = {}): Promise<Household> {
@@ -551,7 +564,7 @@ export class ConfigStore {
    * plugin's manifest); given as a function, they are made from the ones written, read under the same lock as the
    * write (a merge loses no change made meanwhile; what it throws is thrown, nothing written).
    */
-  async setPlugin(id: string, { enabled, settings }: { enabled?: boolean; settings?: Record<string, unknown> | ((written: unknown) => Record<string, unknown>) }): Promise<Household> {
+  async setPlugin(id: string, { enabled, settings }: { enabled?: boolean; settings?: Record<string, unknown> | ((written: unknown) => Record<string, unknown>) }, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     if (!/^[a-z][a-z0-9-]{1,38}[a-z0-9]$/.test(id)) throw new HouseholdError(`${JSON.stringify(id.slice(0, 40))} is not a plugin's id`);
     return this.edit((doc) => {
       if (!isMap(doc.getIn(["plugins"], true))) setIn(doc, ["plugins"], doc.createNode({}));
@@ -566,7 +579,7 @@ export class ConfigStore {
         setPluginSettings(doc, path, typeof settings === "function" ? settings(jsAt(doc, path)) : settings);
       }
       return [["plugins", id]];
-    });
+    }, false, options);
   }
 
   async setTimezone(timezone: string): Promise<Household> {
@@ -621,9 +634,10 @@ export class ConfigStore {
   /**
    * Adds a volume (`create`) or replaces one whole; its path is the caller's to have checked on disk (absolute, links
    * resolved). `expected`: the volume as an approval saw it, refused when it changed since; `seen`: its revision as the
-   * owner's page or command saw it (`EditOptions.seen`).
+   * owner's page or command saw it (`EditOptions.seen`); `accepted`: run once the edit will be written (a new folder
+   * made then: `EditOptions.accepted`).
    */
-  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected, verify, seen }: { create?: boolean; expected?: Volume | null; verify?: () => void; seen?: EditOptions["seen"] } = {}): Promise<Household> {
+  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected, verify, seen, accepted }: { create?: boolean; expected?: Volume | null; verify?: () => void; seen?: EditOptions["seen"]; accepted?: EditOptions["accepted"] } = {}): Promise<Household> {
     const parsedName = volumeNameSchema.safeParse(name);
     if (!parsedName.success) throw new HouseholdError(parsedName.error.issues[0]!.message);
     const parsed = volumeFieldsSchema.safeParse(fields);
@@ -644,7 +658,7 @@ export class ConfigStore {
       const unknown = value.bots.filter(bot => !h.pets.some(pet => pet.name === bot));
       if (unknown.length) throw new HouseholdError(`unknown bot${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")} in workspace '${house}'`);
       setIn(doc, ["houses", house, "volumes", name], doc.createNode({ path: value.path, access: value.access, bots: value.bots, ...(value.note ? { note: value.note } : {}) }));
-    }, false, { seen });
+    }, false, { seen, ...(accepted ? { accepted } : {}) });
   }
 
   /** Removes a volume: it is unmounted from its bots' VMs; its folder and files stay as they are. */
@@ -1205,6 +1219,8 @@ export class ConfigStore {
       // config with nothing in it (no keys: a removal's recovery would take a live sign-in for gone). Its first edit
       // writes it at the latest version, as a new one is.
       if (!isMap(doc.contents)) return false;
+      // Its version its own first, as it reads now: no migration moves or removes what it names, nor it what they read.
+      ownVersion(doc);
       const before = doc.toString();
       migration.change(doc);
       const changed = doc.toString() !== before;
@@ -1265,6 +1281,7 @@ export class ConfigStore {
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const written = this.changed(doc, household, change);
         if (dryRun) return written;
+        await options.accepted?.();
         const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
         // Earlier releases' scout sections the edit left alone keep their text byte for byte (going back to v0.28).
         const text = keepLegacyText(previousText, doc.toString());
@@ -1322,6 +1339,7 @@ export class ConfigStore {
     const doc = session.doc.clone();
     const written = this.changed(doc, session.household, change);
     if (dryRun) return written;
+    await options.accepted?.();
     session.doc = doc;
     session.household = this.noted(written, doc.toString(), session.count);
     if (options.beforeWrite) session.before.push(options.beforeWrite);
@@ -1567,6 +1585,21 @@ function knownPet(household: Household, house: string, pet: string): House {
   const found = knownHouse(household, house);
   if (!found.pets.some(({ name }) => name === pet)) throw new NotFoundError(`workspace '${house}' has no bot '${pet}'`);
   return found;
+}
+
+/**
+ * `value` as JSON would write it (the same text for the same content; what it leaves out it leaves out), with a value
+ * inside itself (a YAML alias inside what it names: `&a [*a]`) written as how many levels up it loops, never followed.
+ */
+function digestInput(value: unknown, within: readonly object[] = []): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  const loop = within.indexOf(value);
+  if (loop >= 0) return `{"$loop":${within.length - loop}}`;
+  const inside = [...within, value];
+  if (Array.isArray(value)) return `[${value.map((item) => (item === undefined || typeof item === "function" || typeof item === "symbol" ? "null" : digestInput(item, inside))).join(",")}]`;
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") return JSON.stringify(value) ?? "null";
+  const fields = Object.entries(value).filter(([, item]) => item !== undefined && typeof item !== "function" && typeof item !== "symbol");
+  return `{${fields.map(([key, item]) => `${JSON.stringify(key)}:${digestInput(item, inside)}`).join(",")}}`;
 }
 
 /**

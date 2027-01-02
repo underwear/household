@@ -21,7 +21,9 @@ import { basisPreview, type StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
-import { BindingsUnavailable, type ConnectorBindings } from "./connector-host";
+import { ACCESS_CHANGED, accessRevision, BindingsUnavailable, type ConnectorBindings } from "./connector-host";
+import { ChangedSince } from "../infra/config-store";
+import { z } from "zod";
 import type { CallerGate } from "./revocations";
 import type { ToolProvider } from "./agent-routes";
 import { ProviderHealth, connectorKey, toolsKey } from "./provider-health";
@@ -460,10 +462,16 @@ export function connectorAccessRoutes(connectors: readonly Connector[] | (() => 
     if (!found) return Response.json({ error: `no connector kind ${kind}` }, { status: 404 });
     let body: unknown;
     try { body = await request.json(); } catch { throw new HouseholdError("The request body is not valid JSON"); }
-    const parsed = connectorAccessSchema.safeParse(body);
+    const parsed = connectorAccessSchema.extend({ accessRevision: z.string().max(64).optional() }).safeParse(body);
     if (!parsed.success) throw new HouseholdError("bots must be a list of this workspace's bot names");
-    const { pets, writePolicy } = parsed.data;
+    const { pets, writePolicy, accessRevision: seen } = parsed.data;
     const json = (value: unknown) => Response.json(value, { headers: { "cache-control": "no-store" } });
+    // Over its bots and access as the page or command was shown them (its kind's own summary, now, right before the
+    // change: nothing runs between): a change made since (a bot taken off it) is refused, never given back.
+    if (seen !== undefined) {
+      const shown = found.routes.summary?.(house).accounts.find((account) => account.id === id);
+      if (!shown || accessRevision(kind, house, shown) !== seen) throw new ChangedSince(ACCESS_CHANGED);
+    }
     try {
       return json(found.access ? found.access(house, id, pets, writePolicy) : (() => { throw new ConnectorNotWorking(`${found.label} can't change its bots here`); })());
     } catch (error) {

@@ -470,6 +470,12 @@ test("volume set through a running Household: sent with the revision of the volu
     shown = view(["sibling"]);
     expect((await failsAsync(() => runVolumes(paths, store(DENY_WRITES), edit, async () => {}, ["set", "work", "data"], { note: "mine" }))).message).toContain("volume 'work/data' changed while you were answering");
     expect(sent).toHaveLength(1);
+    // Household not answering the read (starting, stopping): said as that, never as a change made meanwhile.
+    await control.stop();
+    const silent = await failsAsync(() => runVolumes(paths, store(DENY_WRITES), edit, async () => {}, ["set", "work", "data"], { note: "mine" }));
+    expect(silent.message).toContain("does not answer");
+    expect(silent.message).not.toContain("changed while you were answering");
+    expect(sent).toHaveLength(1);
   } finally { await control.stop(); }
 });
 

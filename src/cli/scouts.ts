@@ -262,7 +262,10 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
   const run = (id: string) => `${house(h)}/scout-runs/${enc(id)}`;
 
   if (verb === "ls" && !name) {
-    const [runs, limits, agent, legacy] = await Promise.all([api<RunView[]>(paths, "GET", `${house(h)}/scout-runs`), api<Limits>(paths, "GET", `${house(h)}/scout-limits`), api<ScoutAgent | null>(paths, "GET", `${house(h)}/scout-agent`), api<OldScoutsView>(paths, "GET", "/api/scouts-legacy").catch(() => undefined)]);
+    const [runs, readLimits, readAgent, legacy] = await Promise.all([api<RunView[]>(paths, "GET", `${house(h)}/scout-runs`), api<Revised<Limits>>(paths, "GET", `${house(h)}/scout-limits`), api<Revised<ScoutAgent> | null>(paths, "GET", `${house(h)}/scout-agent`), api<OldScoutsView>(paths, "GET", "/api/scouts-legacy").catch(() => undefined)]);
+    // Shown (--json too) as before revisions: those are for a save, never part of what it lists.
+    const { revision: _limits, ...limits } = readLimits;
+    const agent = readAgent ? (({ revision: _agent, ...rest }) => rest)(readAgent) as ScoutAgent : null;
     const old = legacy?.workspaces.find((each) => each.workspace === h);
     const view = { agent, limits, runs, ...(old ? { legacy: old } : {}) };
     return out(values, view, () => {
@@ -281,18 +284,25 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const changed = { limits: false, agent: false };
     if (values.max !== undefined) throw new Error("--max was removed; configure houses.<name>.resources CPU/RAM budget in household.yaml");
     const resources = resourcesOf(values, limits);
-    if (resources) {
-      const { revision: _saved, ...saved } = await api<Revised<Limits>>(paths, "PUT", `${house(h)}/scout-limits`, { ...resources, ...(limitsRevision === undefined ? {} : { revision: limitsRevision }) });
-      Object.assign(limits, saved);
-      changed.limits = true;
-    }
     const nextAgent = agentOf(values, read ? agent as ScoutAgent : undefined);
     if (nextAgent === null) throw new UsageError("the workspace's scouts need a harness: --harness <a> --key <k>");
     let shownAgent = read ? agent as ScoutAgent : null;
-    if (nextAgent) {
-      const { revision: _saved, ...saved } = await api<Revised<ScoutAgent>>(paths, "PUT", `${house(h)}/scout-agent`, { ...nextAgent, revision: read ? agentRevision : "none" });
-      shownAgent = saved;
-      changed.agent = true;
+    if (limitsRevision !== undefined && (resources || nextAgent)) {
+      // A Household that gives revisions: both in one save, each over what was read, so a change made since to either
+      // refuses both and nothing is saved.
+      const saved = await api<{ limits: Revised<Limits>; agent: Revised<ScoutAgent> | null }>(paths, "PUT", `${house(h)}/scout-settings`, {
+        ...(resources ? { limits: resources, limitsRevision } : {}),
+        ...(nextAgent ? { agent: nextAgent, agentRevision: read ? agentRevision : "none" } : {}),
+      });
+      const { revision: _limits, ...savedLimits } = saved.limits;
+      Object.assign(limits, savedLimits);
+      if (saved.agent) { const { revision: _agent, ...savedAgent } = saved.agent; shownAgent = savedAgent; }
+      changed.limits = !!resources;
+      changed.agent = !!nextAgent;
+    } else {
+      // An older Household (no revisions, no combined save): each as before.
+      if (resources) { Object.assign(limits, await api<Limits>(paths, "PUT", `${house(h)}/scout-limits`, resources)); changed.limits = true; }
+      if (nextAgent) { shownAgent = await api<ScoutAgent>(paths, "PUT", `${house(h)}/scout-agent`, nextAgent); changed.agent = true; }
     }
     return out(values, { limits, agent: shownAgent }, () => {
       say("capacity    shared workspace CPU/RAM budget (no count limit)");

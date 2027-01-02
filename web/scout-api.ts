@@ -81,6 +81,12 @@ export const scoutApi = {
   limits: (h: string) => call<Revised<ScoutLimits>>("GET", `${base(h)}/scout-limits`),
   /** `revision`: of the harness as the page showed it ("none": it showed none); a save over a change made since is refused. */
   setHarness: (h: string, value: ScoutHarness, revision?: string) => call<Revised<ScoutHarness>>("PUT", `${base(h)}/scout-agent`, revision === undefined ? value : { ...value, revision }),
+  /**
+   * Size and harness saved together, each over its revision as the dialog opened on it: one changed since refuses both
+   * (409, in words), nothing saved.
+   */
+  saveSettings: (h: string, value: { limits: ScoutLimits; limitsRevision?: string; agent?: ScoutHarness; agentRevision?: string }) =>
+    call<{ limits: Revised<ScoutLimits>; agent: Revised<ScoutHarness> | null }>("PUT", `${base(h)}/scout-settings`, value),
   setLimits: (h: string, value: ScoutLimits, revision?: string) => call<Revised<ScoutLimits>>("PUT", `${base(h)}/scout-limits`, revision === undefined ? value : { ...value, revision }),
   places: (h: string, pet: string) => call<ScoutPlace[]>("GET", `${base(h)}/scout-places?pet=${encodeURIComponent(pet)}`),
   legacy: () => call<OldScoutsView>("GET", "/api/scouts-legacy"),

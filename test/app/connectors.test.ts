@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { accessRevision } from "../../src/app/connector-host";
+import type { ConnectorWritePolicy } from "../../src/core/connector-write-policy";
 import { buildConnectors, connectionGone, connector, connectorAccessRoutes, LEGACY_CONNECTOR_LISTS, type Connector, connectorToolProviders, everyConnector, listed, type ConnectorKind, type ConnectorOptions, type ConnectorService } from "../../src/app/connectors";
 import { ConnectorWrites, type ConnectorProvider } from "../../src/app/connector-writes";
 import { connectorKey, ProviderHealth } from "../../src/app/provider-health";
@@ -399,4 +401,25 @@ test("the one access route: every kind takes its own edit through it; a narrowin
   expect([base.bindings.bots("mail", "home", "g1"), base.bindings.policy("mail", "home", "g1")]).toEqual([[], "disabled"]);
   expect(base.bindings.fields("mail", "home", "g1")).toEqual({ sendPolicy: "disabled", allowManage: false, revision: "r1" });
   only!.stop();
+});
+
+test("the access route over a stale view: a whole bot list from a page older than a change made since is refused, nothing changed; the summary's revision saves (Opus M2)", async () => {
+  let bots = ["sibling", "helper"];
+  let policy: ConnectorWritePolicy = "approval";
+  const summary = () => ({ kind: "mail", label: "Email", ready: true, connect: "form" as const, accounts: [{ id: "c1", account: "me", bots, access: policy, needsReconnect: false }] });
+  const routes = Object.assign(async () => undefined, { summary });
+  const found = { provider: "mail", label: "Email", routes, access: (_h: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => { bots = pets; policy = writePolicy ?? policy; return { id, bots }; } };
+  const router = connectorAccessRoutes([found as never], {} as never);
+  const patch = (body: unknown) => router(new Request("http://x/api/houses/work/connectors/mail/c1/access", { method: "PATCH", body: JSON.stringify(body) }));
+  const shown = accessRevision("mail", "work", summary().accounts[0]!);
+  // Another page takes helper off.
+  expect((await patch({ pets: ["sibling"], accessRevision: shown }))!.status).toBe(200);
+  // The first page, still showing both, changes the access only: refused, helper gets nothing back.
+  await expect(patch({ pets: ["sibling", "helper"], writePolicy: "disabled", accessRevision: shown })).rejects.toThrow("This connection's bots or access changed since you looked");
+  expect([bots, policy as string]).toEqual([["sibling"], "approval"]);
+  expect((await patch({ pets: ["sibling"], writePolicy: "disabled", accessRevision: accessRevision("mail", "work", summary().accounts[0]!) }))!.status).toBe(200);
+  expect(policy as string).toBe("disabled");
+  // The same bots and access in another workspace or connection: another revision.
+  expect(accessRevision("mail", "other", summary().accounts[0]!)).not.toBe(accessRevision("mail", "work", summary().accounts[0]!));
+  expect((await patch({ pets: [] }))!.status).toBe(200); // an older client, no revision: as before
 });

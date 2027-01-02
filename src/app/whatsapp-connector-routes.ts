@@ -37,7 +37,13 @@ export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
       connectors.cancel(house, parsed.data.id, binding); return json({ ok: true });
     }
     if (action && !["pair", "poll", "cancel"].includes(action)) {
-      if (request.method === "PATCH") return json(connectors.setAccess(house, decodeURIComponent(action), await body(request)));
+      if (request.method === "PATCH") {
+        // Its bots and access as the settings were shown them (`accessRevision`), beside what changes.
+        const given: unknown = await body(request);
+        const { accessRevision: seen, ...input } = given !== null && typeof given === "object" && !Array.isArray(given) ? given as Record<string, unknown> : {};
+        if (seen !== undefined && typeof seen !== "string") throw new HouseholdError("accessRevision: the one listed with the connection");
+        return json(connectors.setAccess(house, decodeURIComponent(action), given !== null && typeof given === "object" && !Array.isArray(given) ? input : given, seen));
+      }
       if (request.method === "DELETE") { await connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
     return new Response(null, { status: 405 });

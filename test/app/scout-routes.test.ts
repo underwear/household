@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { ConfigStore } from "../../src/infra/config-store";
+import { configParts } from "../../src/core/config-parts";
 import { SCOUT_ROUTES, scoutRoutes } from "../../src/app/scout-routes";
 import { OldScouts } from "../../src/app/old-scouts";
 import type { ScoutRun } from "../../src/core/scouts";
@@ -34,7 +35,7 @@ test("the route table: runs, the owner's start, the harness and size, where its 
   const listed = SCOUT_ROUTES.map(({ method, pattern }) => `${method} ${pattern.source.replaceAll("\\/", "/")}`);
   expect(listed).toEqual([
     "GET ^/api/houses/[^/]+/scout-runs$", "POST ^/api/houses/[^/]+/scout-runs$", "GET ^/api/houses/[^/]+/scout-runs/[^/]+$", "DELETE ^/api/houses/[^/]+/scout-runs/[^/]+$", "GET ^/api/houses/[^/]+/scout-runs/[^/]+/logs$", "GET ^/api/houses/[^/]+/scout-runs/[^/]+/screen$",
-    "GET ^/api/houses/[^/]+/scout-limits$", "PUT ^/api/houses/[^/]+/scout-limits$", "GET ^/api/houses/[^/]+/scout-agent$", "PUT ^/api/houses/[^/]+/scout-agent$", "GET ^/api/houses/[^/]+/scout-places$",
+    "GET ^/api/houses/[^/]+/scout-limits$", "PUT ^/api/houses/[^/]+/scout-limits$", "GET ^/api/houses/[^/]+/scout-agent$", "PUT ^/api/houses/[^/]+/scout-agent$", "PUT ^/api/houses/[^/]+/scout-settings$", "GET ^/api/houses/[^/]+/scout-places$",
     "GET ^/api/scouts-legacy$", "POST ^/api/scouts-legacy/dismiss$",
   ]);
 });
@@ -115,7 +116,7 @@ test("harness and default size saved from a stale view: refused (409) in words, 
   // A revision is this store's own: another store (Household restarted) reads it as changed.
   const restarted = new ConfigStore((f.config as unknown as { path: string }).path, knownChannelKinds, []);
   const now = (await f.json("GET", "/api/houses/work/scout-agent")).revision;
-  expect(restarted.partRevision({ of: (h) => h.houses[0]!.scoutAgent, what: "x" }, await restarted.load())).not.toBe(now);
+  expect(restarted.partRevision(configParts.scoutAgent("work"), await restarted.load())).not.toBe(now);
 });
 
 test("the old scouts list: names and counts per workspace, the notice until it is dismissed; nothing when nothing is left", async () => {
@@ -134,4 +135,21 @@ test("the old scouts list: names and counts per workspace, the notice until it i
   expect(after.workspaces).toHaveLength(1); // the list stays
   const none = await fixture();
   expect(await none.json("GET", "/api/scouts-legacy")).toEqual({ workspaces: [], vmKeys: [], hiddenSecrets: [], notice: null });
+});
+
+test("size and harness saved as one: a change made since to either refuses both, nothing saved; the revisions read now save both (GPT M2, Opus m2)", async () => {
+  const f = await fixture();
+  await f.call("PUT", "/api/houses/work/scout-agent", { agent: "claude-code-tmux", key: "claude" });
+  const limits = await f.json("GET", "/api/houses/work/scout-limits"), agent = await f.json("GET", "/api/houses/work/scout-agent");
+  // Another page changes the harness meanwhile.
+  expect((await f.call("PUT", "/api/houses/work/scout-agent", { agent: "claude-code-tmux", key: "claude", model: "opus", revision: agent.revision }))!.status).toBe(200);
+  const stale = await f.call("PUT", "/api/houses/work/scout-settings", { limits: { cpus: 4, memoryMiB: 4096 }, limitsRevision: limits.revision, agent: { agent: "claude-code-tmux", key: "claude", model: "sonnet" }, agentRevision: agent.revision });
+  expect(stale!.status).toBe(409);
+  expect((await stale!.json()).error).toContain("The scout harness of workspace 'work' changed since you looked");
+  const house = (await f.config.load()).houses[0]!;
+  expect([house.scoutLimits, house.scoutAgent]).toEqual([undefined, { agent: "claude-code-tmux", key: "claude", model: "opus" }]); // the size not saved either
+  const now = await f.json("GET", "/api/houses/work/scout-agent");
+  const saved = await f.json("PUT", "/api/houses/work/scout-settings", { limits: { cpus: 4, memoryMiB: 4096 }, limitsRevision: limits.revision, agent: { agent: "claude-code-tmux", key: "claude", model: "sonnet" }, agentRevision: now.revision });
+  expect(saved).toEqual({ limits: { cpus: 4, memoryMiB: 4096, revision: expect.stringMatching(/^[0-9a-f]{16}$/) }, agent: { agent: "claude-code-tmux", key: "claude", model: "sonnet", revision: expect.stringMatching(/^[0-9a-f]{16}$/) } });
+  expect((await f.call("PUT", "/api/houses/work/scout-settings", {}))!.status).toBe(400);
 });

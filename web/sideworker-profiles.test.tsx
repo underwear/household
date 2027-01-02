@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SideworkerProfiles, SideworkerProfileDialog } from "./components/sideworker-profiles";
+import { SideworkerProfiles, SideworkerProfileDialog, draftSaved, profileDraft } from "./components/sideworker-profiles";
 import type { HarnessView, WorkspaceView, KeyView } from "./api";
 
 const agents: HarnessView[] = [
@@ -38,4 +38,16 @@ test("profile editor reuses adapter controls with matching keys and native effor
   expect(html).toContain('value="ask" selected=""');
   expect(html).toContain("Default (native)");
   expect(html).toContain('<option value="low">low</option>');
+});
+
+test("a profile draft keeps the list and revision it was opened on: a workspace refreshed meanwhile (another tab changed the profile) never lends it its newer revision", () => {
+  const review = { name: "review", agent: "beta", key: "beta-key", model: "beta-deep", mode: "auto" };
+  const opened = { ...house, sideworkerProfiles: [review], parts: { features: "f", sideworkerProfiles: "aaaaaaaaaaaaaaaa" } };
+  const draft = profileDraft(opened, review);
+  // The tab refocused: the workspace now shows another model, under a newer revision.
+  const refreshed = { ...opened, sideworkerProfiles: [{ ...review, model: "beta-other" }], parts: { features: "f", sideworkerProfiles: "bbbbbbbbbbbbbbbb" } };
+  void refreshed;
+  const renamed = { ...review, name: "review-2" };
+  expect(draftSaved(draft, renamed)).toEqual({ profiles: [renamed], revision: "aaaaaaaaaaaaaaaa" });
+  expect(draftSaved(profileDraft(opened), renamed)).toEqual({ profiles: [review, renamed], revision: "aaaaaaaaaaaaaaaa" });
 });

@@ -2,7 +2,8 @@ import { z } from "zod";
 import { HouseholdError } from "../core/errors";
 import type { PluginManifest } from "../core/plugin-manifest";
 import { checkSettings, issueWords, settingFields, shownSettings, type SettingField, type SettingIssue } from "../core/plugin-settings";
-import type { ConfigStore } from "../infra/config-store";
+import { ChangedSince, partRevisionSchema, type ConfigStore } from "../infra/config-store";
+import { configParts } from "../core/config-parts";
 import type { PluginRecord, PluginRecords } from "../infra/plugin-store";
 import { PluginFailure, RESTART_WORDS, type PendingView, type PluginHost, type PluginView } from "./plugin-host";
 import { matchSegments, routePlace } from "../core/plugin-route-paths";
@@ -94,6 +95,11 @@ export interface PluginSettingsView {
    */
   dropped?: string[];
   applying?: true;
+  /**
+   * The revision of its settings in household.yaml as read (after a save: as saved). A save may give it back (`revision`),
+   * refused once they changed since; none given (`house plugin set`'s merge of the names it changes), not checked.
+   */
+  revision?: string;
 }
 
 /** A refused change of settings: in the words of the setting it is about (`field`, its name), if it is about one. */
@@ -116,7 +122,7 @@ const addBody = z.union([
   z.strictObject({ nonce: z.string().max(64), confirm: z.string().max(100), restore: z.literal(true).optional() }),
 ]);
 /** Settings given typed (a whole number as a number); null removes one, back to its default. `merge`: the others stay as written. */
-const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.unknown()), merge: z.boolean().optional() });
+const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.unknown()), merge: z.boolean().optional(), revision: partRevisionSchema.optional() });
 /**
  * The owner's confirmed choice: the data of the rows they were shown (`rows`, their ids) deleted without the archive,
  * and no other (one added since they looked stays as it is).
@@ -135,7 +141,7 @@ export interface PluginRoutesDeps {
   /** Runs a job on the reload queue (the daemon's): the owner's choice is recorded there, as deciding on pending rows is (§6.5). */
   queued?<T>(job: () => Promise<T>): Promise<T>;
   now?: () => number;
-  config: Pick<ConfigStore, "setPlugin" | "load" | "withCurrent">;
+  config: Pick<ConfigStore, "setPlugin" | "load" | "withCurrent" | "partRevision">;
   /** The reload that applies a change (on the queue); waited for `applyWaitMs` at most. */
   apply(): Promise<unknown>;
   applyWaitMs?: number;
@@ -264,11 +270,12 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         if (!manifest) return json({ error: `plugin ${deps.host.label(id)} cannot be read: see why in \`house plugin ls\`` }, 409);
         const fields = settingFields(manifest);
         if (request.method === "GET") {
-          const raw = writtenSettings((await deps.config.load()).plugins?.[id]);
+          const household = await deps.config.load();
+          const raw = writtenSettings(household.plugins?.[id]);
           // As JSON can carry them: settings that refer back to themselves through household.yaml's aliases are shown
           // cut there, with what is wrong with them, never a failed answer.
           const shown = shownSettings(fields, raw);
-          return json({ plugin: viewOf(id)!, fields, ...shown, values: jsonSafe(shown.values), written: jsonSafe(plainMap(raw)) } satisfies PluginSettingsView);
+          return json({ plugin: viewOf(id)!, fields, ...shown, values: jsonSafe(shown.values), written: jsonSafe(plainMap(raw)), revision: deps.config.partRevision(configParts.pluginSettings(id), household) } satisfies PluginSettingsView);
         }
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));
         if (!body.success) return json({ error: "give the settings as a map of names to values" }, 400);
@@ -280,8 +287,9 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         let dropped: string[] = [];
         let wanted: Record<string, unknown> = {};
         let values: Record<string, unknown> = {};
+        let saved: Awaited<ReturnType<typeof deps.config.setPlugin>>;
         try {
-          await deps.config.setPlugin(id, {
+          saved = await deps.config.setPlugin(id, {
             settings: (raw) => {
               const written = plainMap(raw);
               // Merging, a name written there that the plugin does not take (any more) is dropped, and said so.
@@ -298,7 +306,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
               values = checked.values;
               return wanted;
             },
-          });
+          }, { seen: { part: configParts.pluginSettings(id), revision: body.data.revision } });
         } catch (error) {
           if (!(error instanceof SettingsRefused)) throw error;
           return json({ error: `plugin ${manifest.label}: ${issueWords(fields, error.issue)}`, ...(error.issue.field === undefined ? {} : { field: error.issue.field }) } satisfies PluginSettingsRefusal, 400);
@@ -308,7 +316,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const names = (list: string[]) => list.map((name) => (declared.has(name) ? name : JSON.stringify(name.slice(0, 40)))).join(", ");
         const named = Object.keys(given).filter((name) => declared.has(name) || given[name] === null);
         deps.log(`plugin ${id}: settings changed (${names(named)})${dropped.length ? `; dropped ones it does not take (${names(dropped)})` : ""}`);
-        return json({ plugin: viewOf(id)!, fields, values, written: wanted, ...(dropped.length ? { dropped: dropped.map((name) => name.slice(0, 40)) } : {}), ...state } satisfies PluginSettingsView);
+        return json({ plugin: viewOf(id)!, fields, values, written: wanted, revision: deps.config.partRevision(configParts.pluginSettings(id), saved), ...(dropped.length ? { dropped: dropped.map((name) => name.slice(0, 40)) } : {}), ...state } satisfies PluginSettingsView);
       }
       if (action === "enable") {
         // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again. Under way (its
@@ -356,6 +364,8 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       return json({ plugin: now, done, ...state } satisfies PluginToggleView);
     } catch (error) {
       if (error instanceof NotFound) return json({ error: error.message }, 404);
+      // Saved from a view older than household.yaml: nothing written, the page looks again.
+      if (error instanceof ChangedSince) return json({ error: error.message }, 409);
       if (error instanceof HouseholdError) return json({ error: withoutPaths(error.message) }, 400);
       throw error;
     }

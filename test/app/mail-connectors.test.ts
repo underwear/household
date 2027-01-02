@@ -507,3 +507,24 @@ test("N1, M6: every write (a new connection, an access edit, its settings saved 
   expect(() => s.service.setHouses([s.house])).toThrow("Household was about to store the bots or access of a mail connection in its list (an entry names bots); nothing was written");
   expect(s.store.get("house.connectors.mail.v1")).toBe(raw);
 });
+
+test("a mail connection saved from a stale form (a bot taken off it since) is refused in words: the bot gets no access back; the list's revision saves (Opus M2, GPT)", async () => {
+  const s = setup(), id = await s.connect("approval", { pets: ["alice", "bob"] });
+  const opened = s.service.list("home").connections[0]!;
+  expect(opened.accessRevision).toMatch(/^[0-9a-f]{16}$/);
+  const keep = { imap: { ...endpoint, password: "" }, smtp: { ...endpoint, port: 1025, password: "" } };
+  // Another tab takes bob off.
+  await s.service.save("home", { ...config(), ...keep, pets: ["alice"] }, id, opened.accessRevision);
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice"]);
+  // The first form, still showing bob, changes the title only.
+  await expect(s.service.save("home", { ...config(), ...keep, title: "Renamed", pets: ["alice", "bob"] }, id, opened.accessRevision)).rejects.toThrow("This connection's bots or access changed since you looked");
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice"]);
+  expect(s.service.list("home").connections[0]!.title).toBe("Mail");
+  await s.service.save("home", { ...config(), ...keep, title: "Renamed", pets: ["alice"] }, id, s.service.list("home").connections[0]!.accessRevision);
+  expect(s.service.list("home").connections[0]!.title).toBe("Renamed");
+  // Through the route: the revision beside the settings, 409 once stale.
+  const routes = mailConnectorRoutes(s.service);
+  const put = (body: unknown) => routes(new Request(`http://x/api/houses/home/connectors/mail/${id}`, { method: "PUT", body: JSON.stringify(body) }));
+  await expect(put({ ...config(), ...keep, pets: ["alice", "bob"], accessRevision: opened.accessRevision })).rejects.toThrow("changed since you looked");
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice"]);
+});

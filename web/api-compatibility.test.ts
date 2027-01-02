@@ -95,6 +95,11 @@ test("saves of what a page shows whole give back the revision it showed; none gi
     await api.updateInbox("work", inbox, r);
     await scoutApi.setLimits("work", { cpus: 2, memoryMiB: 2048 }, r);
     await scoutApi.setHarness("work", { agent: "claude-code-tmux", key: "claude" }, "none");
+    await scoutApi.saveSettings("work", { limits: { cpus: 2, memoryMiB: 2048 }, limitsRevision: r, agent: { agent: "claude-code-tmux", key: "claude" }, agentRevision: "none" });
+    await api.subscribeInbox("work", "feed", "sibling", { subscribed: true, quiet: true }, r);
+    await api.shareConnection("work", "mail", "m1", ["sibling"], "disabled", r);
+    await api.saveMail("work", { title: "Mail" } as never, "m1", r);
+    await api.saveMail("work", { title: "Mail" } as never, undefined, r); // a new one: nothing it replaces
     expect(requests.map(({ body }) => body)).toEqual([
       { ...volume, revision: r },
       volume,
@@ -104,6 +109,11 @@ test("saves of what a page shows whole give back the revision it showed; none gi
       { ...(inbox as object), revision: r },
       { cpus: 2, memoryMiB: 2048, revision: r },
       { agent: "claude-code-tmux", key: "claude", revision: "none" },
+      { limits: { cpus: 2, memoryMiB: 2048 }, limitsRevision: r, agent: { agent: "claude-code-tmux", key: "claude" }, agentRevision: "none" },
+      { subscribed: true, quiet: true, revision: r },
+      { pets: ["sibling"], writePolicy: "disabled", accessRevision: r },
+      { title: "Mail", accessRevision: r },
+      { title: "Mail" },
     ]);
   } finally {
     globalThis.fetch = original;

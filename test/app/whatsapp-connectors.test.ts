@@ -579,3 +579,16 @@ test("N1, M6: every write (a pairing, an access edit, a pairing again, an unlink
   expect(s.store.get("house.connectors.whatsapp.v1")).toBe(raw);
   s.service.stop();
 });
+
+test("WhatsApp settings saved from a stale view (a bot taken off since) are refused: the bot gets no access back; the list's revision saves", async () => {
+  const s = setup();
+  const { id } = await s.connect();
+  s.service.setAccess("home", id, { pets: ["alice", "bob"], writePolicy: "approval" });
+  const opened = s.service.list("home").connections[0]!;
+  expect(opened.accessRevision).toMatch(/^[0-9a-f]{16}$/);
+  s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "approval" }, opened.accessRevision);
+  expect(() => s.service.setAccess("home", id, { pets: ["alice", "bob"], writePolicy: "approval", name: "Renamed" }, opened.accessRevision)).toThrow("This connection's bots or access changed since you looked");
+  expect(s.service.list("home").connections[0]!.pets).toEqual(["alice"]);
+  s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "disabled" }, s.service.list("home").connections[0]!.accessRevision);
+  expect(s.service.list("home").connections[0]!.writePolicy).toBe("disabled");
+});
