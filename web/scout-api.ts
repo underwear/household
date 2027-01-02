@@ -1,6 +1,8 @@
 import { call } from "./api";
 import type { ScoutAgent as ScoutHarness, ScoutImage, ScoutLimits } from "../src/core/scouts";
 export type { ScoutHarness, ScoutLimits };
+/** A setting as its page reads it: with its revision in the config, which a save gives back. */
+export type Revised<T> = T & { revision?: string };
 
 /** A run as the owner's views show it. Never returned through a harness tool. */
 export interface ScoutRunView {
@@ -75,10 +77,17 @@ export const scoutApi = {
   runs: (h: string) => call<ScoutRunView[]>("GET", `${base(h)}/scout-runs`),
   start: (h: string, value: ScoutStart) => call<{ id: string; status: string; place?: string; secrets?: NonNullable<ScoutRunView["secretHosts"]> }>("POST", `${base(h)}/scout-runs`, value),
   stop: (h: string, id: string) => call<void>("DELETE", `${base(h)}/scout-runs/${encodeURIComponent(id)}`),
-  agent: (h: string) => call<ScoutHarness | null>("GET", `${base(h)}/scout-agent`),
-  limits: (h: string) => call<ScoutLimits>("GET", `${base(h)}/scout-limits`),
-  setHarness: (h: string, value: ScoutHarness) => call<ScoutHarness>("PUT", `${base(h)}/scout-agent`, value),
-  setLimits: (h: string, value: ScoutLimits) => call<ScoutLimits>("PUT", `${base(h)}/scout-limits`, value),
+  agent: (h: string) => call<Revised<ScoutHarness> | null>("GET", `${base(h)}/scout-agent`),
+  limits: (h: string) => call<Revised<ScoutLimits>>("GET", `${base(h)}/scout-limits`),
+  /** `revision`: of the harness as the page showed it ("none": it showed none); a save over a change made since is refused. */
+  setHarness: (h: string, value: ScoutHarness, revision?: string) => call<Revised<ScoutHarness>>("PUT", `${base(h)}/scout-agent`, revision === undefined ? value : { ...value, revision }),
+  /**
+   * Size and harness saved together, each over its revision as the dialog opened on it: one changed since refuses both
+   * (409, in words), nothing saved.
+   */
+  saveSettings: (h: string, value: { limits: ScoutLimits; limitsRevision?: string; agent?: ScoutHarness; agentRevision?: string }) =>
+    call<{ limits: Revised<ScoutLimits>; agent: Revised<ScoutHarness> | null }>("PUT", `${base(h)}/scout-settings`, value),
+  setLimits: (h: string, value: ScoutLimits, revision?: string) => call<Revised<ScoutLimits>>("PUT", `${base(h)}/scout-limits`, revision === undefined ? value : { ...value, revision }),
   places: (h: string, pet: string) => call<ScoutPlace[]>("GET", `${base(h)}/scout-places?pet=${encodeURIComponent(pet)}`),
   legacy: () => call<OldScoutsView>("GET", "/api/scouts-legacy"),
   dismissLegacy: () => call<void>("POST", "/api/scouts-legacy/dismiss"),
@@ -89,14 +98,14 @@ export type RoutineSlot = import("../src/core/routines").Slot;
 /** A routine's fields as the owner writes them (`POST`/`PUT …/routines`); `bots` by name, none: every enabled bot. */
 export type RoutineForm = import("../src/core/routines").RoutineForm;
 /** A routine as the owner's views show it: its fields, its bots (each still the one listed), its runs. */
-export interface RoutineView extends Omit<RoutineForm, "bots"> { id: string; revision: number; bots: { name: string; current: boolean; state?: "current" | "disabled" | "replaced" }[]; createdAt: string; updatedAt: string; runs: number; lastRun?: string; secretProblems?: string[] }
+export interface RoutineView extends Omit<RoutineForm, "bots"> { id: string; revision: number; bots: { name: string; current: boolean; state?: "current" | "disabled" | "replaced" }[]; createdAt: string; updatedAt: string; runs: number; lastRun?: string; secretProblems?: string[]; unavailableSecrets?: string[] }
 /** A bot's proposal, waiting for the owner's Save. */
 export interface RoutineDraftView extends Omit<RoutineForm, "bots"> {
   id: string; bot: string; at: string; bots: string[]; from?: string; copied?: string[];
   /** Who it would list, by incarnation against the routine now: kept, added, a new bot under a listed name, replaced and kept off; and who it takes off. */
   members?: { name: string; state: "kept" | "added" | "returning" | "off" | "disabled" }[]; removed?: string[];
   /** The routine it would change, as it is now. */
-  current?: Omit<RoutineView, "runs" | "lastRun" | "secretProblems">;
+  current?: Omit<RoutineView, "runs" | "lastRun" | "secretProblems" | "unavailableSecrets">;
   target: { id?: string; name: string | null; revision: number; stale: boolean } | { new: string; stale: boolean };
 }
 /** A routine rendered for the owner's own start: the request the server would make with these slot values. */

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { roleOf } from "../core/agent-profile";
 import { configInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { legacyKeyUsers, oldScoutSecretWords, oldScoutTies, type ScoutAgent, type ScoutLimits } from "../core/scouts";
@@ -27,7 +28,8 @@ import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, 
 import { withFileLock } from "./file-lock";
 import { canonicalConfigPath, countFileOf, nextConfigCount, readConfigCount, readConfigCountAsync } from "./config-count";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
-import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
+import { configVersionOf, ownVersion, setConfigVersion, setIn, unshared } from "./yaml-doc";
+import type { ConfigPart } from "../core/config-parts";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
 export class NotFoundError extends HouseholdError {}
@@ -42,6 +44,11 @@ export class Indeterminate extends HouseholdError {
  * out of date, and it shows it again (the admin's page, onboarding's choice of channel), never another channel taken.
  */
 export class StaleChannel extends NotFoundError {}
+/** A save of a part of the config made from a view of it older than what the config holds now (`EditOptions.seen`). */
+export class ChangedSince extends HouseholdError {}
+
+/** A part's revision as a save gives it back (`ConfigStore.partRevision`): "none" for a part there was none of. */
+export const partRevisionSchema = z.string().regex(/^(none|[0-9a-f]{16})$/, "revision: the one shown with what you looked at");
 
 /**
  * What an edit writes, as digests (sha256, hex) of the whole config text: `before` it, and `after` (what it writes).
@@ -70,6 +77,18 @@ export interface EditOptions {
    * fence by it (p68-design.md §3.1's private permit).
    */
   permit?: unknown;
+  /**
+   * The part the edit replaces as the caller saw it: its revision then (`ConfigStore.partRevision`). Checked under the
+   * file's lock with the config as it is now: a part that holds anything else refuses the edit (`ChangedSince`), nothing
+   * written. None given: not checked (an older client's save).
+   */
+  seen?: { part: ConfigPart; revision: string | undefined };
+  /**
+   * Once the edit passed every check (its `seen` among them) and is to be written, under the file's lock: what must be
+   * there before it is (a new folder a volume shares). Throwing stops it, nothing written; nothing is asked of an edit
+   * refused, so a refused one leaves nothing made.
+   */
+  accepted?(): Promise<void>;
 }
 
 /** A pet's settings as an edit gives them: a field left out stays as it is; null, "" or no aliases removes it. */
@@ -182,6 +201,8 @@ interface Session {
   /** The config's write count when it began: what each step's household is noted with (its ids good within it). */
   count: number;
   before: ((evidence: ConfigEvidence) => void)[];
+  /** Its steps' `accepted` hooks: run once the whole edit is to be written (none when a later step refused it). */
+  accepted: (() => Promise<void>)[];
   publishing: (() => void)[];
   after: (() => void)[];
   /** What the key guards hold until the whole edit's outcome (`guardKeys`): let go once it is over, however it ended. */
@@ -222,6 +243,8 @@ export class ConfigStore {
   private readonly ownerIds = channelIds(randomBytes(32));
   /** The revision of each household this store read or wrote (`revisionOf`). */
   private readonly revisions = new WeakMap<Household, string>();
+  /** What its parts' revisions are keyed by (`partRevision`). */
+  private readonly partKey = randomBytes(32);
 
   constructor(
     private readonly path: string,
@@ -259,6 +282,30 @@ export class ConfigStore {
     const revision = this.revisions.get(household);
     if (revision === undefined) throw new StaleChannel("the page is out of date (Household restarted, or its config changed since): look again");
     return revision;
+  }
+
+  /** The revision of one part of a config (`ConfigPart.of` of a household this store read or wrote): `valueRevision`. */
+  partRevision(part: ConfigPart, household: Household): string {
+    return this.valueRevision(part, part.of(household));
+  }
+
+  /**
+   * The revision of `value` as part `part` (what a page shows of it, read from the config or from what was last applied):
+   * "none" for none, else an HMAC under this store's own key of the part's identity and the value together. Keyed, it
+   * tells nothing of what the part holds (an inbox's password), and the same value in two parts never gives the same
+   * one; this store's alone, a revision shown before a restart reads as changed after it (looked at again). A value
+   * with a YAML alias inside what it names (a plugin's opaque field) is read with that loop marked, never refused.
+   */
+  valueRevision(part: ConfigPart, value: unknown): string {
+    if (value === undefined || value === null) return "none";
+    return createHmac("sha256", this.partKey).update(`${JSON.stringify(part.id)}\n${digestInput(value)}`).digest("hex").slice(0, 16);
+  }
+
+  /** Refuses an edit whose part (`EditOptions.seen`) holds anything else in `household` than what its caller saw. */
+  private assertSeen(household: Household, seen: EditOptions["seen"]): void {
+    if (!seen || seen.revision === undefined || this.partRevision(seen.part, household) === seen.revision) return;
+    const what = seen.part.what;
+    throw new ChangedSince(`${what.charAt(0).toUpperCase()}${what.slice(1)} changed since you looked (another change, or Household restarted): nothing was saved. Look at it again, then make your change.`);
   }
 
   /** Notes `household` as read from, or written as, `text`, after `count` writes of the file. */
@@ -487,7 +534,7 @@ export class ConfigStore {
   }
 
   /** One pet's subscription to an inbox, from its own page: subscribed or not, and quiet (history only) or woken. */
-  async setInboxSubscriber(house: string, name: string, pet: string, { subscribed, quiet }: { subscribed: boolean; quiet: boolean }): Promise<Household> {
+  async setInboxSubscriber(house: string, name: string, pet: string, { subscribed, quiet }: { subscribed: boolean; quiet: boolean }, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const h = knownHouse(household, house);
       const current = h.inboxes ?? [];
@@ -503,7 +550,7 @@ export class ConfigStore {
       const parsed = configInboxSchema.safeParse(next);
       if (!parsed.success) throw new HouseholdError(parsed.error.issues[0]?.message ?? "Invalid inbox");
       setIn(doc, ["houses", house, "inboxes"], doc.createNode(current.map(i => i.name === name ? parsed.data : i)));
-    });
+    }, false, options);
   }
 
   async removeInbox(house: string, name: string, options: EditOptions = {}): Promise<Household> {
@@ -520,7 +567,7 @@ export class ConfigStore {
    * plugin's manifest); given as a function, they are made from the ones written, read under the same lock as the
    * write (a merge loses no change made meanwhile; what it throws is thrown, nothing written).
    */
-  async setPlugin(id: string, { enabled, settings }: { enabled?: boolean; settings?: Record<string, unknown> | ((written: unknown) => Record<string, unknown>) }): Promise<Household> {
+  async setPlugin(id: string, { enabled, settings }: { enabled?: boolean; settings?: Record<string, unknown> | ((written: unknown) => Record<string, unknown>) }, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     if (!/^[a-z][a-z0-9-]{1,38}[a-z0-9]$/.test(id)) throw new HouseholdError(`${JSON.stringify(id.slice(0, 40))} is not a plugin's id`);
     return this.edit((doc) => {
       if (!isMap(doc.getIn(["plugins"], true))) setIn(doc, ["plugins"], doc.createNode({}));
@@ -535,7 +582,7 @@ export class ConfigStore {
         setPluginSettings(doc, path, typeof settings === "function" ? settings(jsAt(doc, path)) : settings);
       }
       return [["plugins", id]];
-    });
+    }, false, options);
   }
 
   async setTimezone(timezone: string): Promise<Household> {
@@ -548,7 +595,7 @@ export class ConfigStore {
    * build does not have among them, stay as written, comments too. What another workspace shares by YAML alias is
    * copied to it first (`unshared`): a save changes this workspace only.
    */
-  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures & Record<KeptSwitch, boolean>> | FeatureSettings["features"]; preview: PreviewSettings }, names?: readonly string[]): Promise<Household> {
+  async setHouseFeatures(name: string, settings: { features: Partial<HouseFeatures & Record<KeptSwitch, boolean>> | FeatureSettings["features"]; preview: PreviewSettings }, names?: readonly string[], options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value: FeatureSettings = (names ? featureSettingsSchema(names) : houseFeatureSettingsSchema).parse(settings);
     return this.edit((doc, household) => {
       const house = knownHouse(household, name);
@@ -568,30 +615,32 @@ export class ConfigStore {
         const pet = house.pets.find(each => each.enabled !== false && each.key);
         if (pet) setIn(doc, ["houses", name, "scoutAgent"], doc.createNode({ agent: pet.agent ?? DEFAULT_HARNESS, key: pet.key, ...(pet.model ? { model: pet.model } : {}) }));
       }
-    });
+    }, false, options);
   }
 
-  async setWorkspaceResources(name: string, resources: PetResources): Promise<Household> {
+  async setWorkspaceResources(name: string, resources: PetResources, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = workspaceResourcesSchema.parse(resources);
     return this.edit((doc, household) => {
       knownHouse(household, name);
       setIn(doc, ["houses", name, "resources"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
-  async setSideworkerProfiles(name: string, profiles: SideworkerProfile[]): Promise<Household> {
+  async setSideworkerProfiles(name: string, profiles: SideworkerProfile[], options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = sideworkerProfilesSchema.parse(profiles);
     return this.edit((doc, household) => {
       knownHouse(household, name);
       setIn(doc, ["houses", name, "sideworkerProfiles"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
   /**
    * Adds a volume (`create`) or replaces one whole; its path is the caller's to have checked on disk (absolute, links
-   * resolved). `expected`: the volume as an approval saw it, refused when it changed since.
+   * resolved). `expected`: the volume as an approval saw it, refused when it changed since; `seen`: its revision as the
+   * owner's page or command saw it (`EditOptions.seen`); `accepted`: run once the edit will be written (a new folder
+   * made then: `EditOptions.accepted`).
    */
-  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected, verify }: { create?: boolean; expected?: Volume | null; verify?: () => void } = {}): Promise<Household> {
+  async putVolume(house: string, name: string, fields: VolumeFields, { create = false, expected, verify, seen, accepted }: { create?: boolean; expected?: Volume | null; verify?: () => void; seen?: EditOptions["seen"]; accepted?: EditOptions["accepted"] } = {}): Promise<Household> {
     const parsedName = volumeNameSchema.safeParse(name);
     if (!parsedName.success) throw new HouseholdError(parsedName.error.issues[0]!.message);
     const parsed = volumeFieldsSchema.safeParse(fields);
@@ -604,7 +653,7 @@ export class ConfigStore {
       verify?.();
       const h = knownHouse(household, house);
       const current = h.volumes?.find(volume => volume.name === name);
-      if (expected !== undefined && JSON.stringify(current ?? null) !== JSON.stringify(expected)) throw new HouseholdError("The volume changed while awaiting approval");
+      if (expected !== undefined && JSON.stringify(current ?? null) !== JSON.stringify(expected)) throw new HouseholdError(`The volume changed while awaiting approval (or since this command read it): nothing was written`);
       if (create && current) throw new HouseholdError(`volume '${name}' already exists`);
       if (!create && !current) throw new NotFoundError(`unknown volume '${house}/${name}'`);
       const nested = nestingIn(household.houses, house, name, value.path, value.access);
@@ -612,7 +661,7 @@ export class ConfigStore {
       const unknown = value.bots.filter(bot => !h.pets.some(pet => pet.name === bot));
       if (unknown.length) throw new HouseholdError(`unknown bot${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")} in workspace '${house}'`);
       setIn(doc, ["houses", house, "volumes", name], doc.createNode({ path: value.path, access: value.access, bots: value.bots, ...(value.note ? { note: value.note } : {}) }));
-    });
+    }, false, { seen, ...(accepted ? { accepted } : {}) });
   }
 
   /** Removes a volume: it is unmounted from its bots' VMs; its folder and files stay as they are. */
@@ -627,20 +676,20 @@ export class ConfigStore {
   }
 
   /** The agent every scout of the house runs on (a pet's key it may use is checked when the config loads). */
-  async setScoutAgent(house: string, agent: ScoutAgent): Promise<Household> {
+  async setScoutAgent(house: string, agent: ScoutAgent, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = scoutAgentSchema.parse(agent);
     return this.edit((doc, household) => {
       knownHouse(household, house);
       setIn(doc, ["houses", house, "scoutAgent"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
-  async setScoutLimits(house: string, limits: Partial<ScoutLimits>): Promise<Household> {
+  async setScoutLimits(house: string, limits: Partial<ScoutLimits>, options: Pick<EditOptions, "seen"> = {}): Promise<Household> {
     const value = scoutLimitsSchema.parse(limits);
     return this.edit((doc, household) => {
       knownHouse(household, house);
       setIn(doc, ["houses", house, "scoutLimits"], doc.createNode(value));
-    });
+    }, false, options);
   }
 
   /** `options.beforeWrite`: run under the lock once the edit holds, before it is written (a refusal there writes nothing). */
@@ -1173,6 +1222,8 @@ export class ConfigStore {
       // config with nothing in it (no keys: a removal's recovery would take a live sign-in for gone). Its first edit
       // writes it at the latest version, as a new one is.
       if (!isMap(doc.contents)) return false;
+      // Its version its own first, as it reads now: no migration moves or removes what it names, nor it what they read.
+      ownVersion(doc);
       const before = doc.toString();
       migration.change(doc);
       const changed = doc.toString() !== before;
@@ -1229,10 +1280,12 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         const refused = await options.precondition?.(household);
         if (refused) throw new HouseholdError(refused);
+        this.assertSeen(household, options.seen);
         // A new config (or one with no settings yet) is written at the latest: nothing to migrate.
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const written = this.changed(doc, household, change);
         if (dryRun) return written;
+        if (options.accepted) await options.accepted();
         const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
         // Earlier releases' scout sections the edit left alone keep their text byte for byte (going back to v0.28).
         const text = keepLegacyText(previousText, doc.toString());
@@ -1287,12 +1340,14 @@ export class ConfigStore {
   private async step(session: Session, change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun: boolean, options: EditOptions): Promise<Household> {
     const refused = await options.precondition?.(session.household);
     if (refused) throw new HouseholdError(refused);
+    this.assertSeen(session.household, options.seen);
     const doc = session.doc.clone();
     const written = this.changed(doc, session.household, change);
     if (dryRun) return written;
     session.doc = doc;
     session.household = this.noted(written, doc.toString(), session.count);
     if (options.beforeWrite) session.before.push(options.beforeWrite);
+    if (options.accepted) session.accepted.push(options.accepted);
     if (options.publishing) session.publishing.push(options.publishing);
     if (options.afterWrite) session.after.push(options.afterWrite);
     return written;
@@ -1314,7 +1369,7 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const start = doc.toString();
-        const session: Session = { doc, household, count: await this.writeCount(), before: [], publishing: [], after: [], releases: [] };
+        const session: Session = { doc, household, count: await this.writeCount(), before: [], accepted: [], publishing: [], after: [], releases: [] };
         const tx = Object.create(this) as ConfigStore;
         tx.session = session;
         try { return await this.sessionWork(session, tx, work, start, fresh, previousText, ticket); }
@@ -1326,6 +1381,7 @@ export class ConfigStore {
   private async sessionWork<T>(session: Session, tx: ConfigStore, work: (tx: ConfigStore) => Promise<T>, start: string, fresh: boolean, previousText: string, ticket: WriteTicket | undefined): Promise<T> {
     const value = await work(tx);
     if (session.doc.toString() === start && !fresh) return value;
+    for (const accepted of session.accepted) await accepted();
     const text = keepLegacyText(previousText, session.doc.toString());
     for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
     ticket?.publish();
@@ -1565,6 +1621,23 @@ function knownPet(household: Household, house: string, pet: string): House {
   const found = knownHouse(household, house);
   if (!found.pets.some(({ name }) => name === pet)) throw new NotFoundError(`workspace '${house}' has no bot '${pet}'`);
   return found;
+}
+
+/**
+ * `value` as JSON would write it (the same text for the same content; what it leaves out it leaves out), with a value
+ * inside itself (a YAML alias inside what it names: `&a [*a]`) written as how many levels up it loops, never followed,
+ * in a form no JSON text has (between raw NULs), so no literal value is ever read the same as a loop.
+ */
+function digestInput(value: unknown, within: readonly object[] = []): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  const loop = within.indexOf(value);
+  // Outside any JSON text (a raw NUL never appears in JSON, where a string writes it escaped): no literal reads as it.
+  if (loop >= 0) return `\u0000loop ${within.length - loop}\u0000`;
+  const inside = [...within, value];
+  if (Array.isArray(value)) return `[${value.map((item) => (item === undefined || typeof item === "function" || typeof item === "symbol" ? "null" : digestInput(item, inside))).join(",")}]`;
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") return JSON.stringify(value) ?? "null";
+  const fields = Object.entries(value).filter(([, item]) => item !== undefined && typeof item !== "function" && typeof item !== "symbol");
+  return `{${fields.map(([key, item]) => `${JSON.stringify(key)}:${digestInput(item, inside)}`).join(",")}}`;
 }
 
 /**

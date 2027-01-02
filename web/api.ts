@@ -33,12 +33,12 @@ export type { BuiltinSkill, SkillEntry, SkillFile };
 import type { EnvironmentView } from "../src/app/environment";
 import type { EnvironmentSetupResult } from "../src/infra/environment-setup";
 export type { EnvironmentView };
-import type { VolumesView, VolumeView, HomeView } from "../src/app/web-views";
+import type { VolumesView, VolumeView, HomeView, WorkspaceBudgetView } from "../src/app/web-views";
 import type { FilesChoice, KeptVm as KeptVmView } from "../src/app/deletions";
 export type { KeptVmView };
 import type { FolderInfo } from "../src/infra/volume-folders";
 import type { VolumeAccess } from "../src/core/volumes";
-export type { VolumesView, VolumeView, HomeView, FolderInfo, VolumeAccess };
+export type { VolumesView, VolumeView, HomeView, FolderInfo, VolumeAccess, WorkspaceBudgetView };
 /** A volume as a form sends it (its name apart). */
 export interface VolumeFields { path: string; access: VolumeAccess; bots: string[]; note?: string | null }
 // The web UI's only way to the daemon: its JSON API. The types are the server's (type-only: nothing of it is bundled).
@@ -247,10 +247,12 @@ export const api = {
   closePreview: (house: string, pet: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/pets/${encodeURIComponent(pet)}/previews/${encodeURIComponent(id)}`),
   /** The workspace switches there are now: Household's own and those of the plugins on, in the owner's words. */
   features: () => call<FeatureView[]>("GET", "/api/features"),
-  setWorkspaceFeatures: (house: string, settings: { features: WorkspaceFeatures; preview: PreviewSettings }) => call<WriteView>("PUT", `${housePath(house)}/features`, settings),
-  setSideworkerProfiles: (house: string, profiles: SideworkerProfile[]) => call<WriteView>("PUT", `${housePath(house)}/sideworker-profiles`, { profiles }),
-  resources: (house: string) => call<import("../src/core/resources").WorkspaceBudget>("GET", `${housePath(house)}/resources`),
-  setWorkspaceResources: (house: string, value: import("../src/core/resources").PetResources) => call<WriteView>("PUT", `${housePath(house)}/resources`, value),
+  // A save of what a page shows whole gives back the revision it showed (`WorkspaceView.parts`, a list's `revision`):
+  // refused (409, in words) once that changed since; none, not checked.
+  setWorkspaceFeatures: (house: string, settings: { features: WorkspaceFeatures; preview: PreviewSettings }, revision?: string) => call<WriteView>("PUT", `${housePath(house)}/features`, { ...settings, ...(revision === undefined ? {} : { revision }) }),
+  setSideworkerProfiles: (house: string, profiles: SideworkerProfile[], revision?: string) => call<WriteView>("PUT", `${housePath(house)}/sideworker-profiles`, { profiles, ...(revision === undefined ? {} : { revision }) }),
+  resources: (house: string) => call<WorkspaceBudgetView>("GET", `${housePath(house)}/resources`),
+  setWorkspaceResources: (house: string, value: import("../src/core/resources").PetResources, revision?: string) => call<WriteView>("PUT", `${housePath(house)}/resources`, { ...value, ...(revision === undefined ? {} : { revision }) }),
   instructions: (house: string, pet: string) => call<InstructionFile>("GET", `${under(house, "pets", pet)}/instructions`),
   saveInstructions: (house: string, pet: string, content: string, revision: string) => call<InstructionFile>("PUT", `${under(house, "pets", pet)}/instructions`, {content, revision}),
   timezone: () => call<{timezone:string}>("GET", "/api/timezone"),
@@ -341,25 +343,26 @@ export const api = {
   pasteConnectorFlow: (house: string, kind: string, id: string, url: string) => call<FlowView>("POST", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/flows/${encodeURIComponent(id)}/paste`, { url }),
   cancelConnectorFlow: (house: string, kind: string, id: string) => call<{ cancelled: boolean }>("DELETE", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/flows/${encodeURIComponent(id)}`),
   /** Any connection's bots and access (the one access route), and a plugin's kind's connection disconnected. */
-  shareConnection: (house: string, kind: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => call<unknown>("PATCH", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/access`, { pets, writePolicy }),
+  /** `accessRevision`: of its bots and access as the dialog was shown them; a save over a change made since is refused. */
+  shareConnection: (house: string, kind: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy, accessRevision?: string) => call<unknown>("PATCH", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/access`, { pets, writePolicy, ...(accessRevision === undefined ? {} : { accessRevision }) }),
   disconnectConnection: (house: string, kind: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`),
   mailConnections: (house: string) => call<MailConnectorsView>("GET", `${housePath(house)}/connectors/mail`),
   testMail: (house: string, config: MailConnectionInput, id?: string) => call<{ ok: boolean; message: string }>("POST", `${housePath(house)}/connectors/mail/test`, { config, id }),
-  saveMail: (house: string, config: MailConnectionInput, id?: string) => call<MailConnectionView>(id ? "PUT" : "POST", `${housePath(house)}/connectors/mail${id ? `/${encodeURIComponent(id)}` : ""}`, config),
+  saveMail: (house: string, config: MailConnectionInput, id?: string, accessRevision?: string) => call<MailConnectionView>(id ? "PUT" : "POST", `${housePath(house)}/connectors/mail${id ? `/${encodeURIComponent(id)}` : ""}`, id && accessRevision !== undefined ? { ...config, accessRevision } : config),
   disconnectMail: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/mail/${encodeURIComponent(id)}`),
   whatsappConnections: (house: string) => call<WhatsAppConnectorsView>("GET", `${housePath(house)}/connectors/whatsapp`),
   pairWhatsApp: (house: string, input: { name?: string; pets: string[]; writePolicy: ConnectorWritePolicy; phone?: string; connection?: string }) => call<WhatsAppPairingView>("POST", `${housePath(house)}/connectors/whatsapp/pair`, input),
   pollWhatsApp: (house: string, id: string) => call<WhatsAppPollView>("POST", `${housePath(house)}/connectors/whatsapp/poll`, { id }),
   cancelWhatsApp: (house: string, id: string) => call<{ ok: boolean }>("POST", `${housePath(house)}/connectors/whatsapp/cancel`, { id }),
-  saveWhatsApp: (house: string, id: string, input: { name?: string; pets: string[]; writePolicy: ConnectorWritePolicy }) => call<WhatsAppConnectionView>("PATCH", `${housePath(house)}/connectors/whatsapp/${encodeURIComponent(id)}`, input),
+  saveWhatsApp: (house: string, id: string, input: { name?: string; pets: string[]; writePolicy: ConnectorWritePolicy }, accessRevision?: string) => call<WhatsAppConnectionView>("PATCH", `${housePath(house)}/connectors/whatsapp/${encodeURIComponent(id)}`, { ...input, ...(accessRevision === undefined ? {} : { accessRevision }) }),
   disconnectWhatsApp: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/whatsapp/${encodeURIComponent(id)}`),
   inboxes: (house: string) => call<InboxView[]>("GET", `${housePath(house)}/inboxes`),
   testInbox: (house: string, inbox: WorkspaceInbox) => call<{ count: number; message: string }>("POST", `${housePath(house)}/inboxes/test`, inbox),
   addInbox: (house: string, inbox: WorkspaceInbox) => call<WriteView>("POST", `${housePath(house)}/inboxes`, inbox),
-  updateInbox: (house: string, inbox: WorkspaceInbox) => call<WriteView>("PUT", under(house, "inboxes", inbox.name), inbox),
+  updateInbox: (house: string, inbox: WorkspaceInbox, revision?: string) => call<WriteView>("PUT", under(house, "inboxes", inbox.name), { ...inbox, ...(revision === undefined ? {} : { revision }) }),
   /** Pauses or resumes an inbox, nothing else changed (a paused one's address is not checked again). */
   setInboxEnabled: (house: string, name: string, enabled: boolean) => call<WriteView>("PUT", `${under(house, "inboxes", name)}/enabled`, { enabled }),
-  subscribeInbox: (house: string, name: string, pet: string, subscriber: { subscribed: boolean; quiet: boolean }) => call<WriteView>("PUT", `${under(house, "inboxes", name)}/subscribers/${encodeURIComponent(pet)}`, subscriber),
+  subscribeInbox: (house: string, name: string, pet: string, subscriber: { subscribed: boolean; quiet: boolean }, revision?: string) => call<WriteView>("PUT", `${under(house, "inboxes", name)}/subscribers/${encodeURIComponent(pet)}`, { ...subscriber, ...(revision === undefined ? {} : { revision }) }),
   removeInbox: (house: string, name: string) => call<WriteView>("DELETE", under(house, "inboxes", name)),
   pollInbox: (house: string, name: string) => call<InboxView>("POST", `${under(house, "inboxes", name)}/poll`),
   addChannel: (house: string, kind: string, { own, ...common }: ChannelFields) => call<WriteView>("POST", `${housePath(house)}/channels`, { kind, ...own, ...common }),
@@ -392,7 +395,7 @@ export const api = {
   volumes: (house: string) => call<VolumesView>("GET", `${housePath(house)}/volumes`),
   checkVolume: (house: string, path: string) => call<FolderInfo>("POST", `${housePath(house)}/volumes/check`, { path }),
   addVolume: (house: string, name: string, fields: VolumeFields) => call<WriteView>("POST", `${housePath(house)}/volumes`, { name, ...fields }),
-  updateVolume: (house: string, name: string, fields: VolumeFields) => call<WriteView>("PUT", under(house, "volumes", name), fields),
+  updateVolume: (house: string, name: string, fields: VolumeFields, revision?: string) => call<WriteView>("PUT", under(house, "volumes", name), { ...fields, ...(revision === undefined ? {} : { revision }) }),
   removeVolume: (house: string, name: string) => call<WriteView>("DELETE", under(house, "volumes", name)),
   secrets: (house: string) => call<SecretView[]>("GET", `/api/houses/${encodeURIComponent(house)}/secrets`),
   /** The plugins' credential sources, with their accounts in the workspace (a GitHub App's installations). */

@@ -51,6 +51,7 @@ test("write-only credentials: every route of the scout router answers 2xx somewh
   await ok("PUT", "scout-limits", { maxScouts: 4, cpus: 4, memoryMiB: 4096 });
   await ok("PUT", "scout-agent", { agent: "claude-code-tmux", key: "claude", model: "opus" });
   await ok("GET", "scout-agent");
+  await ok("PUT", "scout-settings", { limits: { cpus: 2, memoryMiB: 2048 }, agent: { agent: "claude-code-tmux", key: "claude" } });
   await ok("GET", "scout-places?pet=sibling");
   await ok("POST", "scout-runs", { task: "Check the logs", network: "open", secrets: ["github"], values: { passport: VALUE }, pet: "sibling" });
   // A run: listed, read, its log and screen (what went into it masked), cancelled.

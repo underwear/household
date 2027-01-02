@@ -514,6 +514,18 @@ export class PetPlane {
    */
   private readonly keptStopped = new Set<string>();
   onScoutMakeGate(gate: (house: string, pet: string) => boolean) { this.mayMakeScout = gate; }
+  /**
+   * Told the moment a scout's VM this process stopped and kept itself (held with its bot) has started again, whatever
+   * becomes of the reload after it (app/scouts.ts `Scouts.vmStartedAgain`): its memory is new.
+   */
+  private scoutStartedAgain: (house: string, pet: string) => void = () => {};
+  onScoutStartedAgain(told: (house: string, pet: string) => void) { this.scoutStartedAgain = told; }
+  /**
+   * Told once this process has stopped a VM and keeps it (`stop`'s `final`), the stop confirmed (app/scouts.ts
+   * `Scouts.vmStopped`: a held scout's memory is gone from then on, whatever is written to it after).
+   */
+  private stoppedKept: (house: string, pet: string) => void = () => {};
+  onStoppedKept(told: (house: string, pet: string) => void) { this.stoppedKept = told; }
 
   /**
    * Whether a backup holds VM `name` (it writes a home or skills being copied, app/backup-holds.ts): no lifecycle call
@@ -890,6 +902,9 @@ export class PetPlane {
         skipped();
         continue;
       }
+      if (placed.scout && held) {
+        try { this.scoutStartedAgain(placed.house, placed.pet); } catch { /* the run's own record: never this reload's failure */ }
+      }
       moved?.();
       started.push(placed);
       } catch (error) {
@@ -927,6 +942,9 @@ export class PetPlane {
     if (identity) await this.beforeStop(identity[1]!, identity[2]!);
     await this.runtime.stopContainer(name);
     if (final) { this.placedShares.delete(name); this.keptStopped.add(name); }
+    if (final && identity) {
+      try { this.stoppedKept(identity[1]!, identity[2]!); } catch { /* the run's own record: never the stop's failure */ }
+    }
     this.resident = this.resident.map((info) => (info.name === name ? { ...info, state: "stopped" } : info));
   }
 

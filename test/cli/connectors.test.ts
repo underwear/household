@@ -205,3 +205,13 @@ test("a plugin's kind whose plugin is off: listed with what it needs, not connec
   expect(said).toEqual(["Ledger (ledger)  not available: Ledger needs plugin Ledger, which is off: turn it on first (house plugin enable ledger)", "  c1  Ann's ledger  bots: owl  full access"]);
   await expect(runConnectors(paths, "connector", ["add", "work", "ledger"], { flow: "form" })).rejects.toThrow("can't be connected now: Ledger needs plugin Ledger");
 });
+
+test("access over what was read: the account's access revision (from a Household that gives one) goes with the change; one changed since is refused by it, in its words", async () => {
+  const revised = KINDS.map((kind) => ({ ...kind, accounts: kind.accounts.map((account) => ({ ...account, accessRevision: "0123456789abcdef" })) }));
+  const { paths, calls } = await daemon({
+    "GET /api/houses/work/connectors": [revised, revised],
+    "PATCH /api/houses/work/connectors/mail/m1/access": [{ ok: true }],
+  });
+  await runConnectors(paths, "connector", ["access", "work", "mail", "m1"], { access: "read" });
+  expect(calls.find((call) => call.method === "PATCH")!.body).toEqual({ pets: ["owl"], writePolicy: "disabled", accessRevision: "0123456789abcdef" });
+});

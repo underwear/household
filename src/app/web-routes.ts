@@ -9,7 +9,7 @@ import { CONNECTOR_KIND_SEGMENT, oauthCookieName, signedInPath } from "../core/c
 import type { HouseInboxes } from "./house-inboxes";
 import type { InboxDestinations } from "./inbox-destinations";
 import { pausedWords } from "../core/resource-state";
-import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type InboxDestinationView, type PollSource } from "../core/house-inboxes";
+import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type InboxDestinationView, type InboxView, type PollSource } from "../core/house-inboxes";
 import type { Previews } from "./previews";
 import { FeatureRegistry, previewSettings } from "../core/house-features";
 import { sideworkerProfileProblems } from "./agents";
@@ -36,7 +36,9 @@ import { findHouse, petDisplay, petTitle, type House, type Household } from "../
 import { PET_NAME_PATTERN, shownName } from "../core/names";
 import { formatAllowEntry, sameEndpoint } from "../core/network-policy";
 import { NOTE_MAX } from "../infra/config-schema";
-import { NotFoundError, type ConfigStore, type EditOptions } from "../infra/config-store";
+import { ChangedSince, NotFoundError, partRevisionSchema, type ConfigStore, type EditOptions } from "../infra/config-store";
+import { configParts, type ConfigPart } from "../core/config-parts";
+import { accessRevision } from "./connector-host";
 import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS, type AgentKey } from "../core/keys";
@@ -75,7 +77,7 @@ import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumeTarget, type Vol
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { ensureFolder, inspectFolder, mountable } from "../infra/volume-folders";
 import { join } from "node:path";
-import type { PetAvailability, VolumesView } from "./web-views";
+import type { PetAvailability, VolumesView, WorkspaceBudgetView } from "./web-views";
 import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
 import { homeVolume } from "./homes";
 
@@ -520,7 +522,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * `idOf`: each channel's id, by its place (`ConfigStore.channelRef`, of the config `house` was read from). `revisions`:
    * read with that config (`snapshot`); none: the view has no revision (its deletion can't be confirmed from it).
    */
-  const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string, ownerRefOf: (index: number) => string, revisions?: ReadonlyMap<string, string>): HouseView => {
+  const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string, ownerRefOf: (index: number) => string, partRevision: (part: ConfigPart) => string, revisions?: ReadonlyMap<string, string>): HouseView => {
     const own = house.network.allow;
     const implied = agentHosts(deps.agents, house, keys).filter((host) => !own.some((entry) => sameEndpoint(entry, host)));
     const revision = revisions?.get(house.name);
@@ -529,8 +531,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ...(revision === undefined ? {} : { revision }),
       features: featureRegistry.switches(house),
       preview: previewSettings(house),
-      resources: workspaceBudget(house, deps.resourceAllocations?.(house.name)),
+      resources: { ...workspaceBudget(house, deps.resourceAllocations?.(house.name)), revision: partRevision(configParts.resources(house.name)) },
       sideworkerProfiles: house.sideworkerProfiles ?? [],
+      parts: { features: partRevision(configParts.features(house.name)), sideworkerProfiles: partRevision(configParts.sideworkerProfiles(house.name)) },
       allow: [
         ...own.map((host) => ({ host: formatAllowEntry(host), byAgent: false, ...(host.reach ? { granted: true } : {}) })),
         ...implied.map((host) => ({ host: formatAllowEntry(host), byAgent: true })),
@@ -619,7 +622,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const now = await snapshot().catch(() => undefined);
       paired = now && JSON.stringify(findHouse(now.household, name)) === JSON.stringify(findHouse(household, name)) ? now.revisions : undefined;
     }
-    return houseView(house, await deps.petStates(), household.keys, (index) => config.channelRef(household, name, index), (index) => config.ownerRef(household, name, index), paired);
+    return houseView(house, await deps.petStates(), household.keys, (index) => config.channelRef(household, name, index), (index) => config.ownerRef(household, name, index), (part) => config.partRevision(part, household), paired);
   };
 
   /**
@@ -1068,8 +1071,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // The workspace switches there are now, in the owner's words: the features page and `house features` list these.
     ["GET", /^\/api\/features$/, async () => json(featureRegistry.list() satisfies FeatureView[])],
     ["PUT", at("/features"), async ({ request, params: [house] }) => {
-      const settings = await bodyOf(request, featureRegistry.settingsSchema());
-      const household = await config.setHouseFeatures(house!, settings, featureRegistry.names());
+      const { revision, ...settings } = await bodyOf(request, featureRegistry.settingsSchema().extend({ revision: partRevisionSchema.optional() }));
+      const household = await config.setHouseFeatures(house!, settings, featureRegistry.names(), { seen: { part: configParts.features(house!), revision } });
       events.info(`web: workspace ${house!} features changed`);
       // How many of the workspace's previews the reload applying this closed, as that reload's own job counted them (a
       // switch or the links' address changed closes them): never worked out here from the config or from samples.
@@ -1091,22 +1094,24 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json({ ok: true });
     }],
     ["PUT", at("/sideworker-profiles"), async ({ request, params: [house] }) => {
-      const { profiles } = await bodyOf(request, z.strictObject({ profiles: sideworkerProfilesSchema }));
+      const { profiles, revision } = await bodyOf(request, z.strictObject({ profiles: sideworkerProfilesSchema, revision: partRevisionSchema.optional() }));
       const household = await config.load();
       const current = findHouse(household, house!);
       if (!current) throw new NotFoundError("workspace not found");
       const problems = sideworkerProfileProblems(deps.agents, { ...current, sideworkerProfiles: profiles }, household.keys);
       if (problems.length) throw new HouseholdError(problems.join("; "));
-      return written(await config.setSideworkerProfiles(house!, profiles), house!, "sideworker profiles changed");
+      return written(await config.setSideworkerProfiles(house!, profiles, { seen: { part: configParts.sideworkerProfiles(house!), revision } }), house!, "sideworker profiles changed");
     }],
     ["GET", at("/volumes"), async ({ params: [name] }) => {
-      const house = findHouse(await loadEffective(), name!);
+      // Each volume with its revision in the config as read (a save gives it back: `configParts.volume`).
+      const read = await config.load();
+      const house = findHouse(deps.sideworkers?.expanded(read) ?? read, name!);
       if (!house) throw new NotFoundError("workspace not found");
       const homeOf = (pet: (typeof house.pets)[number]) => effectivePetHome(pet, deps.agents.get(pet.agent ?? DEFAULT_AGENT)?.home ?? "/home/agent");
       const view: VolumesView = {
         volumes: await Promise.all((house.volumes ?? []).map(async volume => {
           const state = await mountable(volume.path, deps.protectedDirs?.() ?? []);
-          return { ...volume, note: volume.note ?? null, target: volumeTarget(volume.name), present: state === "ok", problem: state === "ok" ? null : state };
+          return { ...volume, note: volume.note ?? null, target: volumeTarget(volume.name), present: state === "ok", problem: state === "ok" ? null : state, revision: config.partRevision(configParts.volume(name!, volume.name), read) };
         })),
         homes: house.pets.filter(pet => roleOf(pet) !== "scout").map(pet => ({
           bot: pet.name,
@@ -1131,35 +1136,37 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!findHouse(household, house!)) throw new NotFoundError("workspace not found");
       const nested = nestingIn(household.houses, house!, name, folder.path, fields.access);
       if (nested) throw new HouseholdError(nested);
-      await ensureFolder(folder.path);
-      return written(await config.putVolume(house!, name, { ...fields, path: folder.path }, { create: true }), house!, `volume ${name} added`, 201);
+      // Made once the save is accepted (under the config's lock): a refused one leaves no folder behind.
+      return written(await config.putVolume(house!, name, { ...fields, path: folder.path }, { create: true, accepted: () => ensureFolder(folder.path) }), house!, `volume ${name} added`, 201);
     }],
     ["PUT", at("/volumes/([^/]+)"), async ({ request, params: [house, name] }) => {
-      const fields = await bodyOf(request, volumeFieldsSchema);
+      const { revision, ...fields } = await bodyOf(request, volumeFieldsSchema.extend({ revision: partRevisionSchema.optional() }));
       const current = findHouse(await config.load(), house!)?.volumes?.find((volume: Volume) => volume.name === name);
       if (!current) throw new NotFoundError("volume not found");
       const path = fields.path === current.path ? current.path : (await inspectFolder(fields.path, deps.protectedDirs?.() ?? [], deps.msbShareCheck)).path;
       // Made only for a new folder: an unplugged disk's mount point is not filled with an empty one.
       const nested = nestingIn((await config.load()).houses, house!, name!, path, fields.access);
       if (nested) throw new HouseholdError(nested);
-      if (path !== current.path) await ensureFolder(path);
-      return written(await config.putVolume(house!, name!, { ...fields, path }), house!, `volume ${name} changed`);
+      // A new folder made once the save is accepted (under the config's lock): a refused one (changed since) makes none.
+      return written(await config.putVolume(house!, name!, { ...fields, path }, { seen: { part: configParts.volume(house!, name!), revision }, ...(path !== current.path ? { accepted: () => ensureFolder(path) } : {}) }), house!, `volume ${name} changed`);
     }],
     ["DELETE", at("/volumes/([^/]+)"), async ({ params: [house, name] }) => written(await config.removeVolume(house!, name!), house!, `volume ${name} removed (its folder stays)`)],
     ["GET", at("/connectors"), async ({ params: [name] }) => {
       if (!findHouse(await config.load(), name!)) throw new NotFoundError("workspace not found");
-      return json(deps.connectorSummaries?.(name!) ?? []);
+      // Each account with the revision of its bots and access as shown here: a save of them gives it back.
+      return json((deps.connectorSummaries?.(name!) ?? []).map((summary) => ({ ...summary, accounts: summary.accounts.map((account) => ({ ...account, accessRevision: account.accessRevision ?? accessRevision(summary.kind, name!, account) })) })));
     }],
     ["GET", at("/resources"), async ({ params: [name] }) => {
-      const house = findHouse(await config.load(), name!);
+      const household = await config.load();
+      const house = findHouse(household, name!);
       if (!house) throw new NotFoundError("workspace not found");
-      return json(workspaceBudget(house, deps.resourceAllocations?.(name!)));
+      return json({ ...workspaceBudget(house, deps.resourceAllocations?.(name!)), revision: config.partRevision(configParts.resources(name!), household) } satisfies WorkspaceBudgetView);
     }],
     ["PUT", at("/resources"), async ({ request, params: [name] }) => {
-      const resources = await bodyOf(request, workspaceResourcesSchema);
+      const { revision, ...resources } = await bodyOf(request, workspaceResourcesSchema.extend({ revision: partRevisionSchema.optional() }));
       const problems = beyondHost(resources, host);
       if (problems.length) throw new HouseholdError(problems.join("; "));
-      return written(await config.setWorkspaceResources(name!, resources), name!, "resource budget changed");
+      return written(await config.setWorkspaceResources(name!, resources, { seen: { part: configParts.resources(name!), revision } }), name!, "resource budget changed");
     }],
     ["GET", /^\/api\/parked$/, async () => json(await parked().list())],
     // With Household running only into empty places: replacing a live file (`--force`) needs it stopped (a source may be
@@ -1220,7 +1227,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const { household: read, revisions } = await snapshot();
       const states = await deps.petStates();
       const household = deps.sideworkers?.expanded(read) ?? read;
-      return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index), (index) => config.ownerRef(read, house.name, index), revisions)));
+      return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index), (index) => config.ownerRef(read, house.name, index), (part) => config.partRevision(part, read), revisions)));
     }],
     // The keys, a bare list (`house key signin` reads it too: cli/signin.ts).
     ["GET", /^\/api\/keys$/, async () => json(keysOf(await config.load()) satisfies KeyView[])],
@@ -1718,13 +1725,18 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["GET", at("/inboxes"), async ({ params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      const found = findHouse(await config.load(), house!);
+      const household = await config.load();
+      const found = findHouse(household, house!);
       if (!found) throw new NotFoundError("Workspace not found");
-      // Each with where its source is reached, from the config as written (the view's source has its URL cut).
-      return json(deps.houseInboxes.list(house!).map((view) => {
+      // Each with where its source is reached, from the config as written (the view's source has its URL cut), and the
+      // revision of the inbox it shows (as last applied: a config written since and not applied yet holds another, so an
+      // edit from this view is refused until it shows what the config holds).
+      const shown = deps.houseInboxes.shownInboxes(house!);
+      return json(deps.houseInboxes.list(house!).map((view): InboxView => {
         const written = (found.inboxes ?? []).find((each) => each.name === view.inbox.name);
         const destination = written && deps.inboxDestinations?.view(house!, written);
-        return destination ? { ...view, destination } : view;
+        const revision = config.valueRevision(configParts.inbox(house!, view.inbox.name), shown.find((each) => each.name === view.inbox.name));
+        return destination ? { ...view, destination, revision } : { ...view, revision };
       }));
     }],
     ["POST", at("/inboxes/test"), async ({ request, params: [house] }) => {
@@ -1763,8 +1775,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["PUT", at("/inboxes/([^/]+)"), async ({ request, params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      const raw = await bodyOf(request, z.unknown());
-      if ((raw as { name?: unknown } | null)?.name !== name) throw new HouseholdError("An inbox's ID cannot be changed");
+      // The inbox's revision as the form was opened on it (`revision`), beside its settings.
+      const given = await bodyOf(request, z.unknown());
+      const { revision: givenRevision, ...raw } = given !== null && typeof given === "object" && !Array.isArray(given) ? given as Record<string, unknown> : {};
+      const revision = partRevisionSchema.optional().safeParse(givenRevision);
+      if (!revision.success) throw new HouseholdError(revision.error.issues[0]!.message);
+      if (raw.name !== name) throw new HouseholdError("An inbox's ID cannot be changed");
       return deps.houseInboxes.edit(house!, name!, async () => {
         // Its address classified again first, always (§3.6), as the form makes it of the inbox saved now; the write
         // below takes it only for that same address (an edit in between is refused, never saved unclassified).
@@ -1782,7 +1798,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           if (deps.inboxDestinations && (!candidate.success || !deps.inboxDestinations.sameReach(house!, candidate.data, parsed.data))) throw new HouseholdError("This inbox changed while it was saved: save it again");
           deps.houseInboxes!.assertChange(house!, parsed.data);
           return parsed.data;
-        } }, false, { beforeWrite: () => {
+        } }, false, { seen: { part: configParts.inbox(house!, name!), revision: revision.data }, beforeWrite: () => {
           // Its incarnation first (one it has, or a new one for an inbox added by hand no reload gave one yet): a reload
           // that could not see this save then retires nothing of it, its address's record included.
           deps.houseInboxes!.saved(house!, name!);
@@ -1815,9 +1831,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      const subscriber = await bodyOf(request, inboxSubscriberSchema);
+      // With the revision of the inbox as the bot's page showed it: a switch pressed on a page older than a change made
+      // since (the bot taken off the inbox elsewhere) never subscribes it again.
+      const { revision, ...subscriber } = await bodyOf(request, inboxSubscriberSchema.extend({ revision: partRevisionSchema.optional() }));
       return deps.houseInboxes.edit(house!, name!, async () => {
-        const household = await config.setInboxSubscriber(house!, name!, pet!, subscriber);
+        const household = await config.setInboxSubscriber(house!, name!, pet!, subscriber, { seen: { part: configParts.inbox(house!, name!), revision } });
         return written(household, house!, `${subscriber.subscribed ? "subscribed" : "unsubscribed"} ${pet} ${subscriber.subscribed ? "to" : "from"} inbox ${name}`);
       });
     }],
@@ -1912,6 +1930,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // A workspace's accounts: what was done, exactly, as data beside the words.
       if (error instanceof SourceAccountsRefusal) return json({ error: withoutPaths(error.message), outcome: error.outcome }, 409);
       if (error instanceof StaleWorkspaceError) return failure(409, error.message);
+      // Saved from a view older than the config: nothing written, the page or command looks again.
+      if (error instanceof ChangedSince) return failure(409, error.message);
       // An owner's error reads as a refusal does here: this is the owner's page.
       if (error instanceof HouseholdError || error instanceof OwnerError) return failure(400, withoutPaths(error.message));
       // The reload logged its failure already.

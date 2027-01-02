@@ -825,6 +825,252 @@ test("a run's VM may be booted once (QA M2, review 1): from its published launch
   await f.scouts.stop();
 });
 
+/** A fixture whose launch reports its VM made (as the daemon does), with a restart after a hold as the plane reports it. */
+function restartable(extra: Partial<ScoutDeps> = {}) {
+  let f: ReturnType<typeof fixture> | undefined;
+  f = fixture({ extra: { launch: async () => { const placed = placedScout(f!.scouts, f!.config); if (placed) f!.scouts.vmMade("work", placed.name); }, ...extra } });
+  /** Held with its bot (the plane says so once its stop is confirmed), then started again; the daemon tells after the reload. */
+  const restart = async (id: string, told = true) => { f!.scouts.vmStopped("work", id); f!.scouts.vmStartedAgain("work", id); if (told) f!.scouts.restartTold("work", id); await settle(); };
+  const requests = (id: string) => f!.scouts.status(parent, id).secret_requests;
+  return { ...f, restart, requests };
+}
+const GONE = (names: string, again = names) => `Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: ${names}. If you still need ${again.includes(",") ? "one" : "it"}, ask for it again with secret_ask (${again}); else go on without it, or finish as blocked.`;
+
+test("a run whose VM starts again after a hold (its bot unavailable) is told, with its thread, which values are gone, by name only; a given secret is kept as lost and can be asked for again; a run given nothing is told nothing", async () => {
+  const f = restartable();
+  const { id } = await f.scouts.spawn(parent, { task: "Buy the ticket", network: "open", values: { passport_number: "X1234567Z", city: "Andorra" } }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "card_pin");
+  await f.scouts.askSecret(self, "ssh_key");
+  await f.scouts.refuseSecret(parent, id, "ssh_key");
+  await f.scouts.giveSecret(parent, id, "card_pin", "4321"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  expect(f.requests(id)).toEqual([{ key: "card_pin", status: "given" }, { key: "ssh_key", status: "refused" }]);
+  const sent = f.sent.length, notices = f.notices.length;
+  await f.restart(id);
+  expect(f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text)).toEqual([GONE("passport_number, city, card_pin")]);
+  expect(f.notices.slice(notices)).toEqual([expect.stringContaining("started again after it was held. The values it was given are gone from its VM: passport_number, city, card_pin. It was told, and may ask for them again.")]);
+  // Names only, never a value; its bot is not told (the scout asks again, if it needs one).
+  expect(JSON.stringify([f.sent.slice(sent), f.notices.slice(notices), f.logs])).not.toMatch(/X1234567Z|Andorra|4321/);
+  expect(f.sent.slice(sent).filter((each) => each.pet === "parent")).toEqual([]);
+  // The given secret is kept in the run's history as lost (review m4); a refusal stays final.
+  expect(f.requests(id)).toEqual([{ key: "card_pin", status: "lost" }, { key: "ssh_key", status: "refused" }]);
+  await f.scouts.askSecret(self, "card_pin");
+  expect(f.requests(id)).toEqual([{ key: "card_pin", status: "pending" }, { key: "ssh_key", status: "refused" }]);
+  expect(f.sent.slice(sent).filter((each) => each.pet === "parent" && each.text.includes("asks you for secret card_pin"))).toHaveLength(1);
+  await f.scouts.askSecret(self, "ssh_key");
+  expect(f.sent.slice(sent).filter((each) => each.text.includes("asks you for secret ssh_key"))).toEqual([]);
+  // Held again: only what its memory held since (nothing: its data went with the first restart, card_pin not given again).
+  const again = [f.sent.length, f.notices.length];
+  await f.restart(id);
+  expect([f.sent.length, f.notices.length]).toEqual(again);
+  // Told once: a second ask of the daemon says nothing more.
+  f.scouts.restartTold("work", id); await settle();
+  expect([f.sent.length, f.notices.length]).toEqual(again);
+  // A run given nothing: nothing lost, nothing said.
+  const bare = await f.scouts.spawn(parent, { task: "Look around", network: "open" }); await settle();
+  const before = [f.sent.length, f.notices.length];
+  await f.restart(bare.id);
+  expect([f.sent.length, f.notices.length]).toEqual(before);
+  await f.scouts.stop();
+});
+
+test("a restart's names are masked by the run's values wherever they go (review H2); a secret name holding a value the run was given is refused when it is asked", async () => {
+  const notices: string[] = [];
+  let scouts: Scouts | undefined;
+  // As the daemon shows a thread notice: through the run's redactor.
+  const f = restartable({ notice: async (r, text) => { notices.push(scouts!.redact(r.house, r.id, text)); } });
+  scouts = f.scouts;
+  const { id } = await f.scouts.spawn(parent, { task: "Sign in", network: "open" }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "token");
+  // Asked before any value it could hold was given: allowed then.
+  await f.scouts.askSecret(self, "samplecode_pin");
+  await f.scouts.giveSecret(parent, id, "token", "samplecode"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  await f.scouts.giveSecret(parent, id, "samplecode_pin", "9911"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  // From now on a name holding a value it was given is refused, in words that name neither.
+  await expect(f.scouts.askSecret(self, "samplecode_otp")).rejects.toThrow("key must not contain a value this run was given");
+  const sent = f.sent.length, logs = f.logs.length;
+  await f.restart(id);
+  const said = [...f.sent.slice(sent).map((each) => each.text), ...notices, ...f.logs.slice(logs)];
+  expect(said.join("\n")).not.toContain("samplecode");
+  // A masked name is not offered to be asked for again (its real one is refused): said so.
+  expect(f.sent.slice(sent).map((each) => each.text)).toEqual(["Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: token, [masked]_pin. If you still need it, ask for it again with secret_ask (token); else go on without it, or finish as blocked. [masked]_pin can't be asked for again under its name, which holds a value you were given: go on without it, or finish as blocked."]);
+  expect(f.logs.slice(logs)).toEqual([`scout work/${id}: its VM started again after a hold; the values it was given are gone: token, [masked]_pin`]);
+  // The run's values stay known across the hold: still masked, still refused.
+  expect(f.scouts.redact("work", id, "samplecode")).toBe("[masked]");
+  await expect(f.scouts.askSecret(self, "samplecode_otp")).rejects.toThrow("key must not contain a value this run was given");
+  await f.scouts.stop();
+});
+
+test("review R1: every log line of a write completing after the hold, for a name holding a value given since, is masked", async () => {
+  let release!: () => void;
+  const f = restartable({ secret: async (_r, key) => { if (key === "samplecode_pin") await new Promise<void>((resolve) => { release = resolve; }); } });
+  const { id } = await f.scouts.spawn(parent, { task: "Sign in", network: "open" }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "samplecode_pin");
+  await f.scouts.askSecret(self, "token");
+  await f.scouts.giveSecret(parent, id, "token", "samplecode"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  // Its write held until after the hold.
+  await f.scouts.giveSecret(parent, id, "samplecode_pin", "9911"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  const logs = f.logs.length;
+  await f.restart(id);
+  release(); await settle();
+  const lines = f.logs.slice(logs);
+  expect(lines).toEqual([
+    `scout work/${id}: its VM started again after a hold; the values it was given are gone: [masked]_pin, token`,
+    `scout work/${id}: secret [masked]_pin: written into its VM before a hold stopped it, so it is not there`,
+  ]);
+  expect(JSON.stringify(f.logs)).not.toContain("samplecode");
+  await f.scouts.stop();
+});
+
+test("review R2: a restart's note stays until each of its scout and its thread has taken it, each told once; a failure never escapes", async () => {
+  let failSend = 1, failNotice = 0;
+  const notices: string[] = [];
+  const f = restartable({
+    send: (_h, pet, text) => { if (failSend > 0 && text.includes("is gone")) { failSend--; throw new Error("message store unavailable"); } f.sent.push({ pet, text }); },
+    notice: async (_r, text) => { if (failNotice > 0 && text.includes("gone from its VM")) { failNotice--; throw new Error("chat unavailable"); } notices.push(text); },
+  });
+  const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open", values: { city: "Andorra" } }); await settle();
+  const told = () => f.sent.filter((each) => each.pet === id && each.text.includes("is gone")).length;
+  const shown = () => notices.filter((text) => text.includes("gone from its VM")).length;
+  f.scouts.vmStopped("work", id); f.scouts.vmStartedAgain("work", id);
+  // The scout's message fails (its thread's notice goes): nothing escapes, the scout is told by the next reload.
+  expect(() => f.scouts.restartTold("work", id)).not.toThrow(); await settle();
+  expect([told(), shown()]).toEqual([0, 1]);
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([1, 1]);
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([1, 1]);
+  // The other way round: the thread's notice fails, the scout's message goes; each told once.
+  await f.scouts.askSecret({ house: "work", pet: id }, "token");
+  await f.scouts.giveSecret(parent, id, "token", "sample-1"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  failNotice = 1;
+  f.scouts.vmStopped("work", id); f.scouts.vmStartedAgain("work", id);
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([2, 1]);
+  f.scouts.restartTold("work", id); await settle();
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([2, 2]);
+  expect(f.logs.filter((line) => line.includes("the next reload tries again"))).toHaveLength(2);
+  await f.scouts.stop();
+});
+
+test("a hold's loss is recorded at its confirmed stop and told once its VM has started again, after the reload (review m2, R5): a secret given into the VM started again meanwhile, even before the plane says so, is not called gone", async () => {
+  const f = restartable();
+  const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open" }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "passport_number");
+  await f.scouts.askSecret(self, "card_pin");
+  await f.scouts.giveSecret(parent, id, "passport_number", "X1234567Z"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  // Its card open over the restart: answered after its VM started again, before the reload ends.
+  await f.scouts.giveSecret(parent, id, "card_pin", "4321"); await settle();
+  const sent = f.sent.length;
+  f.scouts.vmStopped("work", id);
+  // Stopped, not started again yet: nothing told.
+  f.scouts.restartTold("work", id); await settle();
+  expect(f.sent.slice(sent).filter((each) => each.pet === id)).toEqual([]);
+  // Its VM runs again (its agent still being set up, the plane not told yet): the Allow's value goes into it, and stays.
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  f.scouts.vmStartedAgain("work", id);
+  f.scouts.restartTold("work", id); await settle();
+  expect(f.delivered.map((each) => each.key)).toEqual(["passport_number", "card_pin"]);
+  expect(f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text)).toEqual(["Household: secret card_pin was given by parent. Read /run/household/secrets/card_pin.", GONE("passport_number")]);
+  expect(f.requests(id)).toEqual([{ key: "passport_number", status: "lost" }, { key: "card_pin", status: "given" }]);
+  await f.scouts.stop();
+});
+
+test("a value written into the VM as it was before it started again is not there (review M3): never said given, and the scout asks for it again", async () => {
+  let release!: () => void;
+  const memory = new Map<string, string>();
+  const f = restartable({ secret: async (_r, key, value) => { memory.set(key, value); await new Promise<void>((resolve) => { release = resolve; }); } });
+  const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open" }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "token");
+  await f.scouts.giveSecret(parent, id, "token", "sample-1"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  expect(memory.get("token")).toBe("sample-1");
+  const sent = f.sent.length;
+  // The VM stops (its memory with it) and starts again; only then does the write's acknowledgement come.
+  memory.clear();
+  await f.restart(id);
+  release(); await settle();
+  expect(memory.size).toBe(0);
+  const told = f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text);
+  expect(told).toEqual([GONE("token")]);
+  expect(f.requests(id)).toEqual([{ key: "token", status: "lost" }]);
+  expect(f.logs.at(-1)).toBe(`scout work/${id}: secret token: written into its VM before a hold stopped it, so it is not there`);
+  expect(await f.scouts.askSecret(self, "token")).toEqual({ key: "token", status: "pending" });
+  await f.scouts.stop();
+});
+
+test("a request whose delivery was uncertain before the hold is named gone and asked again without its \"may already be there\" note (review m3)", async () => {
+  const f = restartable();
+  const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open" }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "token");
+  // Its delivery's outcome could not be written: left delivering, uncertain.
+  const update = f.registry.update.bind(f.registry);
+  let fail = false;
+  f.registry.update = (agentId, projection, data) => { if (fail && data.includes('"status":"given"')) throw new Error("disk full"); return update(agentId, projection, data); };
+  fail = true;
+  await f.scouts.giveSecret(parent, id, "token", "sample-1"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  fail = false;
+  expect(f.requests(id)).toEqual([{ key: "token", status: "delivering" }]);
+  // Its bot decides again; the card, open over the restart, says it may already be there.
+  await f.scouts.giveSecret(parent, id, "token", "sample-3"); await settle();
+  const open = f.cards.at(-1)!;
+  expect(open.text).toContain("may already be there");
+  const sent = f.sent.length, delivered = f.delivered.length;
+  await f.restart(id);
+  expect(f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text)).toEqual([GONE("token")]);
+  expect(f.requests(id)).toEqual([{ key: "token", status: "lost" }]);
+  // Asked again: that card was the lost request's, so its Allow now delivers nothing and says nothing.
+  await f.scouts.askSecret(self, "token");
+  open.resolve("yes"); await settle();
+  expect(f.delivered.length).toBe(delivered);
+  expect(f.sent.slice(sent).filter((each) => each.pet === id)).toHaveLength(1);
+  expect(f.requests(id)).toEqual([{ key: "token", status: "pending" }]);
+  await f.scouts.giveSecret(parent, id, "token", "sample-2"); await settle();
+  expect(f.cards.at(-1)!.text).not.toContain("may already be there");
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  expect(f.requests(id)).toEqual([{ key: "token", status: "given" }]);
+  await f.scouts.stop();
+});
+
+test("a restart whose loss cannot be written says so honestly (review M4, m5): no promise to ask again for it; asked anyway, the loss is written first, or the scout is told why not", async () => {
+  const f = restartable();
+  const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open", values: { city: "Andorra" } }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "token");
+  await f.scouts.giveSecret(parent, id, "token", "sample-1"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  const update = f.registry.update.bind(f.registry);
+  let fail = true;
+  f.registry.update = (agentId, projection, data) => { if (fail && data.includes('"status":"lost"')) throw new Error("disk full"); return update(agentId, projection, data); };
+  const sent = f.sent.length, notices = f.notices.length;
+  await f.restart(id);
+  expect(f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text)).toEqual(["Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: city, token. If you still need it, ask for it again with secret_ask (city); else go on without it, or finish as blocked. Household could not record that token is gone: asking for it again may not work; then go on without it, or finish as blocked."]);
+  expect(f.notices.slice(notices)).toEqual([expect.stringContaining("It was told, and may ask for them again, but Household could not record that token is gone.")]);
+  expect(f.requests(id)).toEqual([{ key: "token", status: "given" }]);
+  // Asked while writes still fail: refused in words, nothing asked of its bot.
+  await expect(f.scouts.askSecret(self, "token")).rejects.toThrow("Household could not record that secret token is gone from your VM, so it cannot be asked for again now");
+  expect(f.sent.slice(sent).filter((each) => each.pet === "parent")).toEqual([]);
+  // Writable again: the loss is written, then it is asked again.
+  fail = false;
+  expect(await f.scouts.askSecret(self, "token")).toEqual({ key: "token", status: "pending" });
+  expect(f.sent.slice(sent).filter((each) => each.pet === "parent" && each.text.includes("asks you for secret token"))).toHaveLength(1);
+  await f.scouts.stop();
+});
+
 test("a running scout whose VM is gone (QA M2) ends failed at once, outside the reload: said on its card, its launch card (over its \"spawned\") and in its thread; allocation freed, no task again", async () => {
   const rewrites: { text: string; link: boolean }[] = [];
   const statuses: string[] = [];

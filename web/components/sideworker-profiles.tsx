@@ -7,15 +7,29 @@ import { TextField } from "./fields";
 import { harnessLabel, keysFor, modeLabel, useHarnessForm } from "./bots";
 import { ListSection, written } from "./section";
 
+/**
+ * A profile being edited (none: a new one), with the list and its revision as the dialog opened on them: what its save
+ * is made from, whatever the page reads meanwhile (a refocused tab refreshes the workspace), so a draft from before a
+ * change made elsewhere is refused with that older revision, never sent as the newer one.
+ */
+export interface ProfileDraft { profile?: SideworkerProfile; list: SideworkerProfile[]; revision: string | undefined }
+export const profileDraft = (house: WorkspaceView, profile?: SideworkerProfile): ProfileDraft => ({ ...(profile ? { profile } : {}), list: house.sideworkerProfiles ?? [], revision: house.parts?.sideworkerProfiles });
+/** The list a draft's save sends, and the revision it is sent over: both as the draft was opened. */
+export const draftSaved = (draft: ProfileDraft, profile: SideworkerProfile) => ({
+  profiles: draft.profile ? draft.list.map((current) => current.name === draft.profile!.name ? profile : current) : [...draft.list, profile],
+  revision: draft.revision,
+});
+
 /** What a bot may start a sideworker on: its own settings (always), or one of the workspace's profiles the owner added. */
 export function SideworkerProfiles({ house, agents, keys, refresh, notify }: {
   house: WorkspaceView; agents: HarnessView[]; keys: KeyView[]; refresh: () => Promise<void>; notify: (text: string, warning?: boolean) => void;
 }) {
   const profiles = house.sideworkerProfiles ?? [];
-  const [editing, setEditing] = useState<SideworkerProfile | "new">();
+  const [editing, setEditing] = useState<ProfileDraft>();
   const dialog = useDialog();
-  const save = async (next: SideworkerProfile[]) => {
-    const warning = await written(api.setSideworkerProfiles(house.name, next));
+  // Over the list as the page showed it when the change began: one changed since is refused, in words.
+  const save = async (next: SideworkerProfile[], revision: string | undefined) => {
+    const warning = await written(api.setSideworkerProfiles(house.name, next, revision));
     await refresh();
     notify(warning ?? "Sideworker profiles saved", warning !== undefined);
   };
@@ -24,7 +38,7 @@ export function SideworkerProfiles({ house, agents, keys, refresh, notify }: {
       title="Profiles"
       width="narrow"
       hint="A sideworker runs on its bot's own harness and model, unless the bot asks for one of these."
-      actions={<button type="button" className="btn small" onClick={() => setEditing("new")}>+ Add profile</button>}
+      actions={<button type="button" className="btn small" onClick={() => setEditing(profileDraft(house))}>+ Add profile</button>}
       empty="None yet: every sideworker runs on its bot's settings."
       items={[
         ...profiles.map((profile) => ({
@@ -34,10 +48,10 @@ export function SideworkerProfiles({ house, agents, keys, refresh, notify }: {
           note: `${profile.reasoningEffort ? `Reasoning ${profile.reasoningEffort}` : "Default reasoning"} · ${profile.mode ? modeLabel(agents, profile.agent, profile.mode) : "default permissions"}`,
         })),
       ]}
-      onEdit={name => setEditing(profiles.find(profile => profile.name === name))}
-      onRemove={name => dialog.open({ title: `Remove profile ${name}?`, body: "Running sideworkers keep it.", confirmLabel: "Remove profile", danger: true, onConfirm: () => save(profiles.filter(profile => profile.name !== name)) })}
+      onEdit={name => setEditing(profileDraft(house, profiles.find(profile => profile.name === name)))}
+      onRemove={name => { const opened = profileDraft(house); dialog.open({ title: `Remove profile ${name}?`, body: "Running sideworkers keep it.", confirmLabel: "Remove profile", danger: true, onConfirm: () => save(opened.list.filter(profile => profile.name !== name), opened.revision) }); }}
     />
-    {editing && <SideworkerProfileDialog profile={editing === "new" ? undefined : editing} agents={agents} keys={keysFor(keys, house.name)} taken={profiles.map(profile => profile.name)} onClose={() => setEditing(undefined)} save={profile => save(editing === "new" ? [...profiles, profile] : profiles.map(current => current.name === editing.name ? profile : current))} />}
+    {editing && <SideworkerProfileDialog profile={editing.profile} agents={agents} keys={keysFor(keys, house.name)} taken={editing.list.map(profile => profile.name)} onClose={() => setEditing(undefined)} save={profile => { const { profiles: next, revision } = draftSaved(editing, profile); return save(next, revision); }} />}
     {dialog.element}
   </>;
 }

@@ -162,7 +162,8 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
     // Bots left out stay as they are; `none` takes every bot off.
     const pets = values.pets === undefined ? account?.bots : values.pets.trim() === "none" ? [] : values.pets.split(",").map((pet) => pet.trim()).filter(Boolean);
     if (pets === undefined) throw new HouseholdError(`no ${found.label} account ${rest} in workspace '${house}' (house connector ls ${house})`);
-    await api(paths, "PATCH", `/api/houses/${enc(house)}/connectors/${enc(found.kind)}/${enc(rest)}/access`, { pets, ...(access ? { writePolicy: access } : {}) });
+    // Over its bots and access as just read (their revision, from a Household that gives one): a change made since is refused.
+    await api(paths, "PATCH", `/api/houses/${enc(house)}/connectors/${enc(found.kind)}/${enc(rest)}/access`, { pets, ...(access ? { writePolicy: access } : {}), ...(account?.accessRevision !== undefined ? { accessRevision: account.accessRevision } : {}) });
     const after = (await kindOf(paths, house, kind)).accounts.find((each) => each.id === rest);
     say(after ? `${found.label} account ${rest}: bots: ${after.bots.join(", ") || "-"}  ${connectorAccessWords(after.access)}` : `${found.label} account ${rest}: changed`);
     return true;

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { gib, type HostCapacity } from "../../src/core/resources";
 import { houseFeatures } from "../../src/core/house-features";
+import { richNodes } from "../../src/core/rich-text";
 import { secretHostsWords } from "../../src/core/scouts";
 import { api, type HarnessView, type WorkspaceView, type KeyView, type SecretView } from "../api";
 import { dataOf, RoutinesSection } from "./routines";
-import { routineApi, type RoutineForm, scoutApi, type OldScoutsView, type OldScoutsWorkspace, type ScoutHarness, type ScoutLimits, type ScoutPlace, type ScoutRunView, type ScoutStart } from "../scout-api";
+import { routineApi, type RoutineForm, scoutApi, type OldScoutsView, type OldScoutsWorkspace, type Revised, type ScoutHarness, type ScoutLimits, type ScoutPlace, type ScoutRunView, type ScoutStart } from "../scout-api";
 import { botPath, workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
 import { CheckList, ChoiceList, FormGroup, SelectField, StepperField, TextAreaField } from "./fields";
@@ -12,7 +13,7 @@ import { FeatureOff } from "./workspace";
 import { Cell, FormGrid, List, ListRow, Page, Section } from "./layout";
 import { Link } from "./link";
 import { keysFor, useHarnessForm } from "./bots";
-import { SkillPreview } from "./skills";
+import { ChatNodes, householdLines, PlainText } from "./chat-body";
 import { FreeLink } from "./workspace-resources";
 
 type Notify = (text: string, warning?: boolean) => void;
@@ -63,7 +64,7 @@ interface ScoutPageProps {
 const OFF_TEXT = "Bots cannot start scouts. Past runs stay here.";
 
 /** What the Scouts page shows: the runs, the harness and default size, the old scouts of this workspace. */
-export interface ScoutPageView { runs: ScoutRunView[]; agent: ScoutHarness | null; limits: ScoutLimits; old: OldScoutsWorkspace | null }
+export interface ScoutPageView { runs: ScoutRunView[]; agent: Revised<ScoutHarness> | null; limits: Revised<ScoutLimits>; old: OldScoutsWorkspace | null }
 
 /** The workspace's runs, harness and default size, polled while the page is open; its old scouts, read once. */
 function useScouts(house: WorkspaceView, initial?: ScoutPageView) {
@@ -135,9 +136,9 @@ export function ScoutsPage({ house, agents, keys, refresh, notify, initial }: Sc
       )}
       {settings && view && (
         <ScoutSettingsDialog view={view} agents={agents} keys={keysFor(keys, house.name)} onClose={() => setSettings(false)}
-          save={async (limits, agent) => {
-            await scoutApi.setLimits(house.name, limits);
-            if (agent) await scoutApi.setHarness(house.name, agent);
+          save={async (limits, agent, seen) => {
+            // One save: a change made since to either refuses both, nothing saved (the dialog stays open to say so).
+            await scoutApi.saveSettings(house.name, { limits, ...(seen.limits === undefined ? {} : { limitsRevision: seen.limits }), ...(agent ? { agent, ...(seen.agent === undefined ? {} : { agentRevision: seen.agent }) } : {}) });
             await load(); await refresh(); notify("Scout settings saved");
           }} />
       )}
@@ -272,11 +273,22 @@ export function ScoutRuns({ house, pets = [], runs, running = false, refresh, sa
         })}
       </List>
       {report && (
-        <Dialog onClose={() => setReport(undefined)} spec={{ title: "Scout report", confirmLabel: "Done", onConfirm: async () => {}, children: <SkillPreview content={report.report ?? ""} parseFrontmatter={false} /> }} />
+        <Dialog onClose={() => setReport(undefined)} spec={{ title: "Scout report", confirmLabel: "Done", onConfirm: async () => {}, children: <ScoutReport run={report} /> }} />
       )}
       {dialog.element}
     </>
   );
+}
+
+/**
+ * A scout's last message as it is written (`reportFormat`): its channel's reply markup (`html`, Telegram's) drawn from
+ * an allowlist of elements (`richNodes`: no markup from the text, links per `linkAllowed`), its line breaks kept; plain
+ * text (a rich reply, `parent_send`, a finish) exactly as written, nothing read as Markdown or HTML.
+ */
+export function ScoutReport({ run }: { run: Pick<ScoutRunView, "report" | "reportFormat"> }) {
+  const text = run.report ?? "";
+  const nodes = useMemo(() => (run.reportFormat === "html" ? householdLines(richNodes(text)) : undefined), [text, run.reportFormat]);
+  return <div className="scout-report">{nodes ? <ChatNodes nodes={nodes} lines /> : <PlainText text={text} />}</div>;
 }
 
 const agentValue = ({ agent, key, model, mode, reasoningEffort }: ReturnType<typeof useHarnessForm>["value"]): ScoutHarness =>
@@ -304,9 +316,11 @@ const resourcesValid = (r: Resources) => Object.values(r).every(n => Number.isIn
 /** The workspace's harness for scouts and the default VM size; a bot may choose a size within the shared budget. */
 function ScoutSettingsDialog({ view, agents, keys, onClose, save }: {
   view: ScoutPageView; agents: HarnessView[]; keys: KeyView[]; onClose: () => void;
-  save: (limits: ScoutLimits, agent?: ScoutHarness) => Promise<void>;
+  save: (limits: ScoutLimits, agent: ScoutHarness | undefined, seen: { limits?: string; agent?: string }) => Promise<void>;
 }) {
   const [text, setText] = useState(resourceText(view.limits));
+  // What the dialog opened on, by revision (the page goes on polling): a save over a change made since is refused.
+  const [seen] = useState(() => ({ limits: view.limits.revision, agent: view.agent ? view.agent.revision : "none" }));
   const form = useHarnessForm(agents, keys, agentStart(agents, view.agent), "scout");
   const [opened] = useState(() => JSON.stringify(agentValue(form.value)));
   const resources = resourceValue(text);
@@ -319,7 +333,7 @@ function ScoutSettingsDialog({ view, agents, keys, onClose, save }: {
         if (!resourcesValid(resources)) throw new Error("CPU and memory must be whole numbers.");
         const agentChanged = !view.agent || JSON.stringify(agentValue(form.value)) !== opened;
         if (agentChanged && form.error) throw new Error(form.error);
-        await save(resources, agentChanged ? agentValue(form.value) : undefined);
+        await save(resources, agentChanged ? agentValue(form.value) : undefined, seen);
       },
       children: (
         <>

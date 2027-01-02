@@ -11,9 +11,9 @@ test("a scout has no secret_request: only its calling pet asks the owner, with s
   const notices:string[]=[],unanswered:string[]=[],given:unknown[]=[],here:boolean[]=[];
   const isScout=(caller:PetIdentity)=>caller.pet==="scout-test";
   const scouts={isScout,
-    escalation:(c:PetIdentity,id:string,key:string)=>{if(c.pet!=="sibling"||id!=="scout-test")throw new Error("Only the calling bot may do this");return {run:{id},key,pet:"🤖 Sibling",scout:"🧭 General #1"};},
+    escalation:(c:PetIdentity,id:string,key:string)=>{if(c.pet!=="sibling"||id!=="scout-test")throw new Error("Only the calling bot may do this");return {run:{id},key,pet:"🤖 Sibling",scout:"🧭 General #1",at:0};},
     ownerSecret:async(...args:unknown[])=>{given.push(args.slice(0,3));here.push(typeof args[4]==="function");return {status:"given"};},
-    secretUnanswered:(_:PetIdentity,key:string)=>{unanswered.push(key);}} as unknown as Scouts;
+    secretUnanswered:(_:PetIdentity,key:string)=>{unanswered.push(key);},requestInstance:()=>0} as unknown as Scouts;
   const scoutRequests=new ScoutSecretRequests(scouts,async(c,text)=>{notices.push(`${c.pet}: ${text}`);});
   const requested:unknown[]=[];
   const petRequests={request:async(...args:unknown[])=>{requested.push(args);return {status:"pending"};}} as unknown as SecretRequests;
@@ -50,7 +50,7 @@ test("a scout has no secret_request: only its calling pet asks the owner, with s
 
 test("the owner's own run asks the owner directly, privately: /secret answers it as an escalation's would, one request at a time", async () => {
   const notices:string[]=[],given:unknown[]=[];
-  const scouts={isScout:(caller:PetIdentity)=>caller.pet==="scout-own",ownerSecret:async(...args:unknown[])=>{given.push(args.slice(0,3));return {status:"given"};},secretUnanswered:()=>{}} as unknown as Scouts;
+  const scouts={isScout:(caller:PetIdentity)=>caller.pet==="scout-own",ownerSecret:async(...args:unknown[])=>{given.push(args.slice(0,3));return {status:"given"};},secretUnanswered:()=>{},requestInstance:()=>0} as unknown as Scouts;
   const scoutRequests=new ScoutSecretRequests(scouts,async(c,text)=>{notices.push(`${c.pet}: ${text}`);});
   await scoutRequests.ask({house:"work",pet:"scout-own"},"city");
   expect(notices).toHaveLength(1);

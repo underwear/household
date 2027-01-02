@@ -540,15 +540,26 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   Household's defaults on Playwright's browser types themselves (their class's launchers, once): Household's proxy for
   both schemes, with its credentials, from `HTTPS_PROXY`/`HTTP_PROXY` (Chromium takes no credentials from the
   environment, and a managed policy can carry none, so a launcher default it is; guest services play no part), and
-  Chromium's own sandbox off; a launch's own options win. Every way into the package (the library, its test runner, its
-  command) launches through those. ESM `import` of `playwright` from the global folder was never served (Node's global
-  folders are CommonJS only). **The Chromium sandbox stays off for v0.29**, as Playwright has it: the microVM is the
-  boundary Household enforces, and a renderer escape lands as the agent's user, which the scout's own agent already is
-  (untrusted by design, with sudo in its VM); what such an escape could reach (the run's values in its tmpfs, the
-  hosts its network allows) the agent reaches anyway, and the proxy and gateway hold for both. This holds for the host
-  boundary, not for isolation between pages and other work inside the guest. Turning it on would need unprivileged
-  user namespaces or a setuid helper in a guest kernel Household doesn't control, and a launch that fails there would
-  fail every scout. Not tested in a live guest yet: QA checks whether it could run enabled. `tools.sh --check` opens a
+  Chromium's own sandbox on (Playwright's default is off); a launch's own options win. Every way into the package (the
+  library, its test runner, its command) launches through those. ESM `import` of `playwright` from the global folder
+  was never served (Node's global folders are CommonJS only). **The Chromium sandbox is on**: QA on v0.29.0 saw
+  Chromium start with it inside the scout guest on both harnesses, so the guest kernel gives it what it needs. It
+  adds isolation between pages and the rest of the agent's work inside the guest; the host boundary is still the
+  microVM alone (a renderer escape lands as the agent's user, which the scout's own agent already is, untrusted by
+  design with sudo in its VM, and the proxy and gateway hold for both). Because Household doesn't control the guest
+  kernel, a launch the shim made with the sandbox on that fails as the sandbox failing is retried once without it,
+  with a note on stderr in fixed words (the error can quote what the launch was given, a storage state say, so it is
+  never repeated), and only a retry that starts turns it off for the process's later launches: a guest that loses the
+  sandbox degrades to the old default instead of failing every scout. The test is narrow: Playwright's own rewrite
+  ("Chromium sandboxing failed!" on a line of its own, which it writes when the browser log says "No usable sandbox!"
+  or names the sandbox's crbug entries), or Chromium's own diagnostic ("No usable sandbox!", "Failed to move to new
+  namespace", a zygote or sandbox FATAL line) on a line of the browser's stderr as Playwright quotes it (`[pid=N][err]`,
+  bare or as a call-log bullet). Never a word elsewhere: the command line in either `<launching>` form (the proxy's
+  host `host.microsandbox.internal` is among its flags), an option's value, a timeout, a listener's error. Anything
+  else is passed on untried, and a server (`launchServer`) is never retried at all: its browser starts before it
+  listens, so a failure can come after one was started, with no handle to close it. A launch that failed in an
+  unfamiliar way needs its own `chromiumSandbox: false`; QA saw sandboxed launches work on both harnesses. A launch
+  that chose `chromiumSandbox` itself is never retried, and only Chromium gets the option. `tools.sh --check` opens a
   page with no `PLAYWRIGHT_BROWSERS_PATH` and an empty home too. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
   `playwright/`, then `browsers.lock` from the new playwright-core's `browsers.json` and download paths, each archive
   hashed) and keep `tools.sh` and `test/scripts/scout-image.test.ts` in step.
@@ -1275,12 +1286,19 @@ bot the registry can't tell (an id over 20 digits) is unavailable with words, an
 source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). With the disable protocol of P6.3b, the provider
 goes at step 1 (`disabling`: its generation ends, `inboxSourcesChanged` fires from `markOrigins("hold")` there), so the
 kind gate and the administrative stop act at step 1; its bots' locks are let go at the finish (step 6, outside the reload
-queue), and only once the requests it dispatched have settled (`Generation.dispatching`); an async timer's failure
+queue), and only once the requests it dispatched have settled (`Generation.dispatching`, a count: each dial from its start to
+its answer's end, its body read or its cancellation done, the finish's own and a late answer's included; looked at once
+every finisher has run, so the order of the host's cleanup does not matter); an async timer's failure
 counts only for the live run it came from. A lock's letting go the plugin calls is honoured only while its generation
 lives; from its end on the host's release at the finish is the only one. Every reader of a Telegram bot (its channels'
 poller, the setup's wait, a list of its groups) hands the bot on through one helper (`src/plugins/telegram/release.ts`):
 once its requests have been let go by their transport (`BotApi.settled`, the answer's body included) or at the cap
-(`NET_TIMEOUT_MAX_MS`), never earlier, in the background, off the reload and stop paths. A list of chats tells core when
+(`NET_TIMEOUT_MAX_MS`), never earlier, in the background, off the reload and stop paths. A list of its groups confirms
+its last read as it ends in that background wait too (the cap counting from its end), so a confirmation slow to let go
+never holds up the form's close; a stop closes to new lists (one still waiting for its bot gives it back unread), then waits
+for every watch that read (still listed, closing, or ended before) to end and be handed on, all within one deadline
+from the stop's start (`STOP_SETTLE_MS`, `ChatWatches.stopAll`), so the confirmation still goes out before the plugins
+stop. A list of chats tells core when
 (`WatchChats` option `settled`), and core hands the lock it held for the list on then (`ChatWatches`, bounded by the
 same cap); should the plugin's run end first, the host's word counts (its finish, then what it dispatched settled). Its skill `household-telegram-widgets` (with its
 `assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
@@ -1290,7 +1308,13 @@ apps (`SlackBot.problem`).
 Slack's client is Household's own, with no Slack SDK: the Web API and Socket Mode (`src/plugins/slack/api.ts`,
 `socket.ts`), both over the runtime's transport, `ctx.net` in the daemon (`transport.ts`), Bun's own in tests against a
 fake Slack (`bunTransport` in `test/plugins/slack-kit.ts`). `test/fixtures/slack-wire.json` holds the requests and frames
-of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them.
+of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them. A call, socket or file
+transfer that gets no answer says why as Telegram's does: `ctx.net`'s words rebuilt from known parts (`netReason` in
+`api.ts`: the host the client dialed, a transport code from an allow-list or a bounded number, never the failure's own
+text), in the error a bot or the owner reads (code `request_failed` kept; "could not be reached" only when nothing was
+sent, else "connection lost" or "no answer in time, so it may or may not have gone through", as Telegram words it), the
+channel's problem and its log line; a body that fails as it is read (a reset after the head, the size cap) says why as
+well, and a file transfer's words are a `lib.userError`, so the host passes them to its caller.
 
 The flow of a message:
 
@@ -2181,7 +2205,18 @@ VM-booting keeper for `SourceValues`' suites.
   it) boots nothing, touches nothing, and fails it with `ScoutVmGone` (`vm-gone` when it is not there, `vm-lost` when
   its end removes it), so a run never goes on in a blank VM without its values and session; a running or paused one is
   adopted as ever, and one this process stopped and kept itself (`keptStopped`: its bot unavailable, say) starts again
-  with its bot, as `docs/bots.md` promises (its in-memory values do not survive that stop). After every await of its start past its launch, readiness included, a run ended or lost stops
+  with its bot, as `docs/bots.md` promises. Its in-memory values do not survive that stop, so the resume is made
+  honest. The plane reports the hold's stop once it is confirmed (`PetPlane.onStoppedKept` → `Scouts.vmStopped`),
+  which records what it lost: a new boot (a write begun before completes as not there, never given), the names of the
+  data in its memory since the last one, and each secret given or on its way (its delivery uncertain), moved to
+  `lost` (kept in the run's history) as a new instance of the request. A card, an escalation, its timer, its reservation
+  or a failure of the old instance decides nothing of the one asked again; a value written after the stop goes into
+  the VM started again and stays. The plane reports the start the moment it succeeds (`onScoutStartedAgain`), and
+  the daemon tells it after every reload, for every placed scout (`restartTold`, never a reload's failure): the scout
+  and its thread, each until it has taken it and then never again, by name only, masked by the run's values (so is
+  every log line of a run, `logRun`; a name asked for is refused when it holds one, and one that does is not offered
+  to be asked again). `secret_ask` asks for a lost one again; a loss that could not be written is said so, and written
+  first by the next `secret_ask`. After every await of its start past its launch, readiness included, a run ended or lost stops
   there (`gone`), so no late line covers why it ended; an ended run's launch card takes no edit but `markEnded`'s own,
   and `markEnded` clears `lost`, `cardsFinal` and `makeable` for every path that ends a run. A scout whose
   placement failed is not in the reload's adoption pass (`Delivery.adopt`): it has no screen, so no "waiting in the

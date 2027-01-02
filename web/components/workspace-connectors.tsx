@@ -174,10 +174,10 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
         onClose={() => setFlowSetup(undefined)} saved={async (account) => { await refreshSummaries(); notify(`${account} connected`); }} />}
       {pluginAccess && <BotAccess key={`${pluginAccess.kind.kind}/${pluginAccess.account.id}`} house={house} title={pluginAccess.account.account} pets={pluginAccess.account.bots} policy={pluginAccess.account.access}
         body={`${pluginAccess.kind.label}, ${connectorAccessWords(pluginAccess.account.access)}. Changes apply right away; a bot losing access stops at once.`} onClose={() => setPluginAccess(undefined)}
-        save={async (pets, writePolicy) => { await api.shareConnection(house.name, pluginAccess.kind.kind, pluginAccess.account.id, pets, writePolicy); await refreshSummaries(); notify("Bot access saved"); }} />}
+        save={async (pets, writePolicy) => { await api.shareConnection(house.name, pluginAccess.kind.kind, pluginAccess.account.id, pets, writePolicy, pluginAccess.account.accessRevision); await refreshSummaries(); notify("Bot access saved"); }} />}
       {access && "mail" in access && <BotAccess key={access.mail.id} house={house} title={access.mail.email} pets={access.mail.pets} policy={mailWritePolicy(access.mail)}
         body={`Mail, ${mailAccessWords(access.mail)}. Saving checks the connection again${waiting(access.mail) ? " and cancels emails waiting for your approval" : ""}.`} onClose={() => setAccess(undefined)}
-        save={async (pets, writePolicy) => { await api.saveMail(house.name, { ...mailInput(access.mail, pets), ...mailPermissions(access.mail, writePolicy, !!access.mail.smtp) }, access.mail.id); await mail.refresh(); notify("Bot access saved"); }} />}
+        save={async (pets, writePolicy) => { await api.saveMail(house.name, { ...mailInput(access.mail, pets), ...mailPermissions(access.mail, writePolicy, !!access.mail.smtp) }, access.mail.id, access.mail.accessRevision); await mail.refresh(); notify("Bot access saved"); }} />}
       {dialog.element}
     </Page>
   );
