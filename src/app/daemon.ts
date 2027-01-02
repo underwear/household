@@ -274,8 +274,8 @@ export interface DaemonDeps {
   reservedPorts?: Set<number>;
   /** The data the database's migration left as it was, why, in the owner's words (`SqliteStore.dataProblems`). */
   dataProblems?: readonly string[];
-  /** The parked data in the state dir as it is now, one line each (app/parked.ts `parkedLines`): read at each status. */
-  parked?: () => Promise<readonly string[]>;
+  /** The parked data in the state dir as it is now, by `keys` (the config's as applied), one line each (app/parked.ts `parkedLines`): read at each status. */
+  parked?: (keys?: Household["keys"]) => readonly string[];
   /** How many unexpected errors (nothing else handled them) were logged since the start (app/stray-errors.ts). */
   strayErrors?: () => number;
   /**
@@ -1810,7 +1810,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     const operations = pets.progress.pending;
     const kept = keptVms();
     const unreadable = deletions.unreadable();
-    const parked = (await deps.parked?.()) ?? [];
+    // By the keys of the config as last applied: a status never reads household.yaml again (a plugin's parse with it).
+    const parked = deps.parked?.(appliedHousehold?.keys) ?? [];
     return {
       state, subjects, ...(kept.length ? { kept } : {}), ...(homeLeftovers.length ? { homeLeftovers } : {}), ...(unresolvedHomes.length ? { unresolvedHomes: unresolvedHomes.map(({ house, name, why }) => `${homeArchive.home(homeVolume(house, name))} (${why})`) } : {}), ...(unreadable.broken || unreadable.entries ? { deletionRecords: unreadable } : {}), // home-paths: names a home to the owner
       pets: [...shown?.map(asShown) ?? placed.map(({ house, pet, agent }) => ({ house, pet, agent: agent.name, container: petContainer(house, pet), state: "unknown" })), ...unavailableStates(), ...sparedStates()],
@@ -3787,7 +3788,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       const handle = webRoutes({
         ...(deps.host ? { host: deps.host } : {}),
         parked: {
-          list: async () => listParked(paths.stateDir, knownDataContributors(), (await config.load()).keys),
+          list: () => listParked(paths.stateDir, knownDataContributors(), appliedHousehold?.keys),
           restore: async (id) => {
             // A store core keeps (P6.9: ChatGPT's) is written under its keys' mutexes, household.yaml checked again there.
             const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, knownDataContributors(), { writes: (contributor, keys, write, files) => pluginSignins.restoring(contributor, keys, write, files) });
@@ -4758,7 +4759,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       // Plugins' data in the database: the database copied aside before a plugin's data is upgraded.
       plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports, hostEnv: pluginHostEnv(process.env, LEGACY_GRANTS), ...pythonOf(process.env) },
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
-      parked: async () => parkedLines(paths.stateDir, knownDataContributors(), (await config.load().catch(() => undefined))?.keys),
+      parked: (keys) => parkedLines(paths.stateDir, knownDataContributors(), keys),
       strayErrors: () => strays?.handled() ?? 0,
       ...(outboundOrigins.origins.size ? { outbound: { origins: outboundOrigins.origins } } : {}),
       // A backup's holds: the VMs' raw lifecycle (a running VM whose main job is over still writes), their mounts.

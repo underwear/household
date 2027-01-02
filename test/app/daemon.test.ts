@@ -5175,7 +5175,7 @@ test("`house status` says the parked data as it is now: an entry removed through
   const parking = [{ entry: { name: "volumes", label: "bot homes no restored bot has", reason: "unclaimed" as const, files: ["ghost.tar"] }, from: { files: { "ghost.tar": from } } }];
   writeParked(paths.stateDir, "20261223-1200-abcd", planParked({ created: "2026-12-23T12:00:00.000Z", household: "0.0.0" }, "2026-12-23T12:00:00.000Z", parking), parking);
   // As `runDaemon` gives it: read at each status, never the lines of the start.
-  const daemon = await startDaemon({ ...deps, parked: async () => parkedLines(paths.stateDir, []) });
+  const daemon = await startDaemon({ ...deps, parked: (keys) => parkedLines(paths.stateDir, [], keys) });
   try {
     expect((await status(paths.socket))!.parked).toEqual([expect.stringContaining("parked: bot homes no restored bot has, 1 file(s)")]);
     await callControl(paths.socket, "/api", { method: "DELETE", path: "/api/parked/20261223-1200-abcd/volumes" });
