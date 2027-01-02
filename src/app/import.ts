@@ -27,11 +27,11 @@ import { backupStamp } from "./migrations";
 import { assertDataDestination, byTarget, carriedHolders, contributorFiles, dataTarget, filesContributors, publishTarget, readDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
-import { dropStaging, newStaging, type BackupLock, type ImportPhase } from "../infra/backup-lock";
+import { dropStaging, newStaging, readImportIdentity, writeImportIdentity, type BackupLock, type ImportPhase } from "../infra/backup-lock";
 import { holdFileLock } from "../infra/file-lock";
 import { approvalRunFile } from "../infra/approval-store";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
 import { knownDataContributors, knownSigninFolders } from "./agents";
 import { pendingKeys } from "../infra/signin-folders";
@@ -270,6 +270,7 @@ export async function importHousehold(deps: BackupDeps, file: string, options: {
     await cleanUpAfter(paths.stateDir, runtime, log, held.lock.nonce);
     await importHeld(deps, held.lock, file, { ...options, signal }, prior);
     held.lock.release({ committed: true });
+    writeImportIdentity(paths.stateDir, undefined);
   } catch (error) {
     // Cut off midway (committing, or a cut-off restore's record kept): the lock stays, failed, so nothing starts on half a
     // restore. Even when saying so fails, its record stays: a committing lock is never given up but on success.
@@ -359,7 +360,8 @@ async function importHeld(
       if (!right || !realpathSync(path).startsWith(`${root}/`)) throw new HouseholdError(`not a Household backup: no ${name} in ${file}`);
       return path;
     };
-    const manifest = parseManifest(readFileSync(entry(BACKUP.manifest), "utf8"));
+    const manifestText = readFileSync(entry(BACKUP.manifest), "utf8");
+    const manifest = parseManifest(manifestText);
     const { household: from, schema: archived, created } = manifest;
     log(`archive from Household ${from.version}${from.commit ? ` at ${from.commit}` : ""} (schema ${archived}), made ${created}`);
     if (from.version !== VERSION) log(`warning: the archive is from Household ${from.version}, this is ${VERSION}; restoring anyway`);
@@ -417,6 +419,8 @@ async function importHeld(
     const recorded = recordedHomes(database, household);
     // A sideworker still starting when the backup was made: marked in the unpacked copy now (what the commit copies),
     // so its task is sent again and its bot's place told so.
+    // Which backup this is (M1), before anything here changes its copies: its manifest, config and database as archived.
+    const archive = createHash("sha256").update(JSON.stringify([createHash("sha256").update(manifestText).digest("hex"), sha256File(config), sha256File(database)])).digest("hex");
     const restarting = markRestoredStarts(database);
     const homes = [
       ...household.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name }))),
@@ -577,6 +581,14 @@ async function importHeld(
     // one's or refused (a change of operation, another backup, is never merged into its record: it is abandoned first).
     const writes = [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(houseSkillsRoot(paths.stateDir), house))];
     const replaces = restore.map(({ volume }) => `volume ${volume}`);
+    if (prior) {
+      // Only the very backup it was installing finishes it: anything else, or what can't be told, waits for its abandon.
+      const abandonFirst = `abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`;
+      const identity = readImportIdentity(paths.stateDir);
+      if (!identity || identity.suffix !== prior.suffix) throw new HouseholdError(`a restore stopped midway at ${prior.at}, and which backup it was installing is not recorded (a Household before this one ran it): nothing was changed. To be sure it is never mixed with another, ${abandonFirst}`);
+      if (identity.abandoning) throw new HouseholdError(`an abandon of the restore stopped midway at ${prior.at} was begun: nothing was changed. Finish it with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import`);
+      if (identity.archive !== archive) throw new HouseholdError(`a restore stopped midway at ${prior.at} of another backup than this one: nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or ${abandonFirst}`);
+    }
     if (prior && !sameOperation(prior, writes, replaces)) {
       throw new HouseholdError(`a restore stopped midway at ${prior.at} of another backup than this one (it writes and replaces other things): nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`);
     }
@@ -602,6 +614,8 @@ async function importHeld(
         homes: replaces.map((path) => ({ path })),
       };
       let phase = prior ? mergeCutOff(prior, planned) : planned;
+      // Which backup it installs, recorded before its first change (a retry over it is checked against it).
+      if (!prior) writeImportIdentity(paths.stateDir, { suffix: phase.suffix, archive });
       lock.update({ phase });
       const done = (list: "moved" | "written" | "homes", path: string) => {
         phase = { ...phase, [list]: (phase[list] as { path: string; done?: true }[]).map((each) => (each.path === path ? { ...each, done: true as const } : each)) };

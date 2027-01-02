@@ -1509,12 +1509,36 @@ test("over a restore cut off midway, an import of another backup (writing other 
   const phaseOf = () => { const there = readBackupLock(dest.paths.stateDir); return there && "state" in there ? there.state.phase : undefined; };
   const before = phaseOf();
   const config = readFileSync(dest.paths.configFile, "utf8");
-  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, other, { force: true }))).toBe(`a restore stopped midway at ${(before as { at: string }).at} of another backup than this one (it writes and replaces other things): nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`);
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, other, { force: true }))).toBe(`a restore stopped midway at ${(before as { at: string }).at} of another backup than this one: nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`);
   expect(phaseOf()).toEqual(before);
   expect(readFileSync(dest.paths.configFile, "utf8")).toBe(config);
   // Abandoned, the other backup imports.
   abandonImport(dest.paths.stateDir, () => {});
   await importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, other, { force: true });
+});
+
+test("over a restore cut off midway, only the very backup it was installing finishes it: one of the same shape is refused; so is a retry once its abandon began, or when which backup it was is not recorded", async () => {
+  const { file } = await exported();
+  const dest = await cutOff(file);
+  const phaseOf = () => { const there = readBackupLock(dest.paths.stateDir); return there && "state" in there ? there.state.phase : undefined; };
+  const before = phaseOf()!;
+  // Another backup writing and replacing the very same paths (its config differs): refused, nothing changed.
+  const same = await altered(file, (dir) => writeFileSync(join(dir, "household.yaml"), `${readFileSync(join(dir, "household.yaml"), "utf8")}# another\n`));
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, same, { force: true }))).toStartWith(`a restore stopped midway at ${(before as { at: string }).at} of another backup than this one: nothing was changed.`);
+  expect(phaseOf()).toEqual(before);
+  // Which backup it was not recorded (a Household before this one ran it): refused.
+  const identity = join(dest.paths.stateDir, "backup-import.json");
+  const kept = readFileSync(identity, "utf8");
+  rmSync(identity);
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file, { force: true }))).toStartWith(`a restore stopped midway at ${(before as { at: string }).at}, and which backup it was installing is not recorded`);
+  writeFileSync(identity, kept);
+  // An abandon begun (blocked on a missing original): the very same backup is refused, with the way to finish the abandon.
+  const moved = (before as { moved: { aside: string }[] }).moved.find((each) => each.aside.includes("household.yaml"))!;
+  rmSync(moved.aside);
+  expect(() => abandonImport(dest.paths.stateDir, () => {})).toThrow("so Household stays stopped");
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, file, { force: true }))).toStartWith("an abandon of the restore stopped midway at");
+  abandonImport(dest.paths.stateDir, () => {}, { yes: true });
+  expect(existsSync(identity)).toBe(false);
 });
 
 test("a retry never takes what the cut-off restore wrote but never recorded (a partial database) for an original: an abandon leaves nothing of it in place", async () => {

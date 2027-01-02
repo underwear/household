@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import { BackupLock, clearStaleLock, cutOffRestore, missingWayOut, unreadableWayOut, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type ImportPhase, type LockState } from "../infra/backup-lock";
+import { BackupLock, clearStaleLock, cutOffRestore, missingWayOut, readImportIdentity, unreadableWayOut, writeImportIdentity, heldBy, lockLive, pidAlive, partialGone, partialLeft, readBackupLock, readFrozen, stagingLeft, sweepStaging, writeFrozen, BACKUP_LOCK_FILE, FROZEN_FILE, type FrozenRecord, type ImportPhase, type LockState } from "../infra/backup-lock";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
 import { restoreStages, settleRestoreStages, type RestoreStage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
@@ -462,6 +462,9 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     throw new HouseholdError("the restore's record changed while it was read: run `house import --abandon` again");
   }
   let phase = previous.phase;
+  // Said before anything changes (M1): an abandon begun, a retry of the restore it undoes is refused from here on.
+  const identity = readImportIdentity(stateDir);
+  if (identity && identity.suffix === phase.suffix && !identity.abandoning) writeImportIdentity(stateDir, { ...identity, abandoning: true });
   /** What it moved aside and is not found; `blocked`: that many, not accepted (`yes`): Household stays stopped. */
   let missing = 0, blocked = 0;
   // What the restore left half-extracted beside the homes: of no use, removed (no restore runs: this holds the lock); an
@@ -545,4 +548,5 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     throw new HouseholdError(`${blocked} of what the restore moved aside ${blocked === 1 ? "was" : "were"} not found (above), so Household stays stopped: ${missingWayOut(phase.suffix)}`);
   }
   lock.release({ committed: true });
+  writeImportIdentity(stateDir, undefined);
 }

@@ -92,6 +92,33 @@ function parseLock(text: string): Exclude<LockRead, undefined> {
   }
 }
 
+/**
+ * Which backup a restore cut off midway was installing (M1), beside its lock: `backup-import.json`, written before its
+ * first change and gone once it commits or is abandoned. Its restore's suffix, the backup's identity (its manifest's,
+ * config's and database's digests), and whether an abandon of it began. Kept apart from the lock's record, which an
+ * abandon shrinks as it goes: a retry of another backup, or of one whose abandon began, is refused by it.
+ */
+export const IMPORT_IDENTITY_FILE = "backup-import.json";
+const identitySchema = z.object({ suffix: z.string().min(1), archive: z.string().regex(/^[0-9a-f]{64}$/), abandoning: z.literal(true).optional() }).strict();
+export type ImportIdentity = z.infer<typeof identitySchema>;
+
+/** The identity of the restore cut off midway, or undefined when there is none that can be read. */
+export function readImportIdentity(stateDir: string): ImportIdentity | undefined {
+  const path = join(stateDir, IMPORT_IDENTITY_FILE);
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return undefined;
+  try {
+    const parsed = identitySchema.safeParse(JSON.parse(readFileSync(path, "utf8")));
+    return parsed.success ? parsed.data : undefined;
+  } catch { return undefined; }
+}
+
+/** Writes it whole (none: removes it). */
+export function writeImportIdentity(stateDir: string, identity: ImportIdentity | undefined): void {
+  const path = join(stateDir, IMPORT_IDENTITY_FILE);
+  if (!identity) return rmSync(path, { force: true });
+  writeWhole(path, JSON.stringify(identity));
+}
+
 /** Whether process `pid` is there: one that is someone else's (EPERM) is. */
 export function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
