@@ -1517,6 +1517,24 @@ test("over a restore cut off midway, an import of another backup (writing other 
   await importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, other, { force: true });
 });
 
+test("a retry never takes what the cut-off restore wrote but never recorded (a partial database) for an original: an abandon leaves nothing of it in place", async () => {
+  const { file } = await exported();
+  const dest = blank();
+  dest.runtime.fail.add("load");
+  await fails(importHousehold(dest.deps, file)); // into a Household with nothing yet, cut off at the homes
+  // As if cut off midway through copying the database: not recorded written, ten bytes of it there.
+  const lock = join(dest.paths.stateDir, "backup.lock");
+  const record = JSON.parse(readFileSync(lock, "utf8"));
+  record.phase.written = record.phase.written.map((each: { path: string; done?: true }) => (each.path === dest.paths.database ? { path: each.path } : each));
+  writeFileSync(lock, JSON.stringify(record));
+  writeFileSync(dest.paths.database, "0123456789");
+  await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file, { force: true }));
+  abandonImport(dest.paths.stateDir, () => {});
+  // There was neither before the restore: there is neither after its abandon.
+  expect(existsSync(dest.paths.database)).toBe(false);
+  expect(existsSync(dest.paths.configFile)).toBe(false);
+});
+
 test("a restore run again over one cut off right after a move it never recorded keeps that original: an abandon puts it back", async () => {
   const { file } = await exported();
   const dest = await cutOff(file);

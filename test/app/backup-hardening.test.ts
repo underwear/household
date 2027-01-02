@@ -21,7 +21,7 @@ import { houseSkillsRoot } from "../../src/infra/house-skills";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { BackupLock, readBackupLock } from "../../src/infra/backup-lock";
-import { refuseStartForBackup } from "../../src/app/backup-guard";
+import { abandonImport, refuseStartForBackup } from "../../src/app/backup-guard";
 
 /*
  * The backup, parked-data and import hardening (P6.3d review: H2, H9, the parked index's temporary file): what is read is
@@ -372,3 +372,81 @@ test("an export refuses a parked file with another name (a hard link), as a rest
   linkSync(join(setup.restoreDir, "unknown-later.bin", "later.bin"), join(tempDir(), "elsewhere.bin"));
   expect(() => carryParked(setup.paths.stateDir, join(tempDir(), "carried"))).toThrow("later.bin has more than one name (a hard link): not copied");
 });
+
+// ---- Fix round 1 (GPT H2, M5, M6): an abandon puts back only what it can prove, a database with its side files -------
+
+/** A state dir with a cut-off restore whose record is `phase` (moved, written, with suffix S), its lock failed. */
+function cutOffWith(phase: { moved: { path: string; aside: string; done?: true }[]; written: { path: string; done?: true }[] }) {
+  const stateDir = tempDir();
+  const cut = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive: () => true }).lock;
+  cut.update({ phase: { name: "committing", suffix: "S", at: "t", homes: [], ...phase } });
+  cut.fail();
+  return stateDir;
+}
+const abandonFails = (stateDir: string, options: { yes?: boolean } = {}) => { try { abandonImport(stateDir, () => {}, { now: T0, alive: () => false, ...options }); } catch (error) { return (error as Error).message; } return undefined; };
+
+test("an abandon never puts an original side file (a WAL) back beside another database: the database and its side files go back together or not at all", () => {
+  const dir = tempDir();
+  const db = join(dir, "household.db");
+  writeFileSync(db, "the restore's database");
+  writeFileSync(`${db}.bak-S-wal`, "the original's WAL");
+  const stateDir = cutOffWith({ moved: [{ path: db, aside: `${db}.bak-S`, done: true }, { path: `${db}-wal`, aside: `${db}.bak-S-wal`, done: true }], written: [{ path: db, done: true }] });
+  expect(abandonFails(stateDir)).toStartWith("1 of what the restore moved aside was not found (above), so Household stays stopped");
+  expect(existsSync(`${db}-wal`)).toBe(false);
+  expect(readFileSync(`${db}.bak-S-wal`, "utf8")).toBe("the original's WAL");
+  // Accepted: still never assembled.
+  expect(abandonFails(stateDir, { yes: true })).toBeUndefined();
+  expect(existsSync(`${db}-wal`)).toBe(false);
+  expect(readFileSync(db, "utf8")).toBe("the restore's database");
+  expect(readFileSync(`${db}.bak-S-wal`, "utf8")).toBe("the original's WAL");
+});
+
+test("a whole database unit goes back together, and a side file of the restore's (recorded or not) is set aside, never left beside the original", () => {
+  const dir = tempDir();
+  const db = join(dir, "household.db");
+  writeFileSync(db, "the restore's database");
+  writeFileSync(`${db}-shm`, "the restore's index");
+  writeFileSync(`${db}.bak-S`, "the original");
+  writeFileSync(`${db}.bak-S-wal`, "the original's WAL");
+  const stateDir = cutOffWith({ moved: [{ path: db, aside: `${db}.bak-S`, done: true }, { path: `${db}-wal`, aside: `${db}.bak-S-wal`, done: true }], written: [{ path: db, done: true }] });
+  expect(abandonFails(stateDir)).toBeUndefined();
+  expect([readFileSync(db, "utf8"), readFileSync(`${db}-wal`, "utf8"), existsSync(`${db}-shm`)]).toEqual(["the original", "the original's WAL", false]);
+  expect(readFileSync(`${db}-shm.abandoned-S`, "utf8")).toBe("the restore's index");
+});
+
+test("an original whose move was planned but is neither aside nor in place is missing, never taken as never moved", () => {
+  const config = join(tempDir(), "household.yaml");
+  const stateDir = cutOffWith({ moved: [{ path: config, aside: `${config}.bak-S` }], written: [{ path: config }] });
+  expect(abandonFails(stateDir)).toStartWith("1 of what the restore moved aside was not found (above), so Household stays stopped");
+  expect(() => refuseStartForBackup(stateDir, T0, () => false)).toThrow("so Household stays stopped");
+});
+
+test("an abandon cut off right after a put-back finds it done (its original in place, the restore's copy set aside), not missing", () => {
+  const config = join(tempDir(), "household.yaml");
+  writeFileSync(config, "my config");
+  writeFileSync(`${config}.abandoned-S`, "the restore's config");
+  const stateDir = cutOffWith({ moved: [{ path: config, aside: `${config}.bak-S`, done: true }], written: [{ path: config, done: true }] });
+  expect(abandonFails(stateDir)).toBeUndefined();
+  expect(readFileSync(config, "utf8")).toBe("my config");
+  expect(readBackupLock(stateDir)).toBeUndefined();
+});
+
+test("a lock that is a link (even one leading nowhere) is one that cannot be read: never none; --abandon --yes keeps it aside", () => {
+  const stateDir = tempDir();
+  symlinkSync(join(tempDir(), "nowhere"), join(stateDir, "backup.lock"));
+  expect(readBackupLock(stateDir)).toEqual({ unreadable: "it is not a plain file" });
+  expect(() => refuseStartForBackup(stateDir, T0)).toThrow("cannot be read (it is not a plain file)");
+  expect(() => BackupLock.acquire(stateDir, "export", "pending", { now: () => T0 })).toThrow("cannot be read (it is not a plain file)");
+  abandonImport(stateDir, () => {}, { yes: true, now: T0 });
+  expect(readBackupLock(stateDir)).toBeUndefined();
+  expect(readdirSync(stateDir)).toEqual(["backup.lock.unreadable-20261103T211507Z"]);
+});
+
+test("an abandon right after a taker died holding the takeover's mutex waits only until that mutex is old, with a clock that moves", () => {
+  const stateDir = cutOffWith({ moved: [], written: [] });
+  writeFileSync(join(stateDir, "backup.lock.takeover"), "a dead taker's");
+  const started = performance.now();
+  abandonImport(stateDir, () => {}, { alive: () => false, settleMs: 0 });
+  expect(performance.now() - started).toBeLessThan(25_000);
+  expect(readBackupLock(stateDir)).toBeUndefined();
+}, 40_000);

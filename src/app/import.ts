@@ -291,7 +291,10 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
   // Decided by the disk too, as an abandon decides (a move done but not recorded, its record's write failed or cut off):
   // its aside there is an original, kept in the record so an abandon still puts it back.
   const priorMoved = prior.moved.filter((each) => each.done || lstatSync(each.aside, { throwIfNoEntry: false })).map((each) => ({ ...each, done: true as const }));
-  const touched = (path: string) => priorMoved.some((each) => each.path === path) || prior.written.some((each) => each.path === path && each.done);
+  // A path `prior` planned to write where it planned no move was not there before it (M2): whatever is there now is
+  // `prior`'s (a write done, or cut off before it was recorded), never an original.
+  const createdByPrior = (path: string) => prior.written.some((each) => each.path === path) && !prior.moved.some((each) => each.path === path);
+  const touched = (path: string) => priorMoved.some((each) => each.path === path) || createdByPrior(path) || prior.written.some((each) => each.path === path && each.done);
   const moved = [...priorMoved, ...planned.moved.filter((each) => !touched(each.path))];
   const written = [...prior.written.filter((each) => each.done), ...planned.written.filter((each) => !prior.written.some((done) => done.done && done.path === each.path))];
   const homes = [...prior.homes.filter((each) => each.done), ...planned.homes.filter((each) => !prior.homes.some((done) => done.done && done.path === each.path))];

@@ -203,7 +203,7 @@ test("`house import --abandon`: puts back what was moved aside, sets the restore
   const lines: string[] = [];
   // An original it moved aside is missing: all else put back and set aside, but Household stays stopped until the owner
   // accepts that (`--yes`), the way out said.
-  const way = `check the config and the database as they are now, then run \`house import --abandon --yes\` to accept that and let Household start (what the restore wrote stays aside as *.abandoned-S, never deleted)`;
+  const way = `check the config and the database as they are now, then run \`house import --abandon --yes\` to accept that and let Household start (what the abandon set aside is kept as *.abandoned-S, never deleted)`;
   expect(fails(() => abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive }))).toBe(`1 of what the restore moved aside was not found (above), so Household stays stopped: ${way}`);
   expect(() => refuseStartForBackup(stateDir, T0, dead)).toThrow(`a restore's abandon found what it had moved aside missing (${missing}.bak-S), so Household stays stopped: ${way}`);
   abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive: dead, yes: true });

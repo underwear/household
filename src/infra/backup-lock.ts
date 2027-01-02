@@ -70,9 +70,13 @@ export type LockRead = undefined | { state: LockState } | { unreadable: string }
 const lockFile = (stateDir: string) => join(stateDir, BACKUP_LOCK_FILE);
 
 export function readBackupLock(stateDir: string): LockRead {
+  // What is at its name, not what a link there leads to (M6): a link, even one leading nowhere, is no lock Household
+  // writes, and never reads as none.
+  const info = lstatSync(lockFile(stateDir), { throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (!info.isFile()) return { unreadable: "it is not a plain file" };
   let text: string;
   try { text = readFileSync(lockFile(stateDir), "utf8"); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     return { unreadable: (error as NodeJS.ErrnoException).code ?? "error" };
   }
   return parseLock(text);
@@ -113,14 +117,14 @@ export const unreadableWayOut = (then?: string) =>
 
 /** The way out once an abandon found originals missing (Household stays stopped until then): the exact command, and what stays aside. */
 export const missingWayOut = (suffix: string) =>
-  `check the config and the database as they are now, then run \`house import --abandon --yes\` to accept that and let Household start (what the restore wrote stays aside as *.abandoned-${suffix}, never deleted)`;
+  `check the config and the database as they are now, then run \`house import --abandon --yes\` to accept that and let Household start (what the abandon set aside is kept as *.abandoned-${suffix}, never deleted)`;
 
 /**
  * A restore that stopped midway, and what to do: run it again, or put back what it moved aside. One whose abandon found
  * originals missing (all it had written set aside, only those left in its record): the way to accept that.
  */
 export const cutOffRestore = (phase: Extract<ImportPhase, { name: "committing" }>) =>
-  phase.written.length === 0 && phase.moved.length > 0 && phase.moved.every((each) => each.done)
+  phase.written.length === 0 && phase.moved.length > 0
     ? `a restore's abandon found what it had moved aside missing (${phase.moved.map((each) => each.aside).join(", ")}), so Household stays stopped: ${missingWayOut(phase.suffix)}`
     : `a restore stopped midway at ${phase.at}: run \`house import --force <file>\` again, or \`house import --abandon\` to put back what it moved aside (*.bak-${phase.suffix})`;
 
@@ -160,6 +164,9 @@ export class BackupLock {
     /** The lock there now: held (by whom), stale (its text), or none; one that cannot be read refuses, unless young. */
     const judge = (): Verdict<LockState> => {
       const text = readText(file);
+      // Something at its name that reads as nothing (a link leading nowhere): never taken for none (M6).
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (info && !info.isFile()) throw new HouseholdError(`${file} cannot be read (it is not a plain file): ${unreadableWayOut()}`);
       if (text === undefined) return "gone";
       const there = parseLock(text);
       if ("unreadable" in there) {

@@ -78,20 +78,28 @@ export function tryMutex(lock: string, now: () => number = Date.now): Mutex | un
   return { still, release: () => { if (still()) rmSync(mutex, { force: true }); } };
 }
 
-/** `tryMutex`, waited for (a live taker holds it for milliseconds; a dead one's is cleared after TAKEOVER_MS). */
+/** How long a taker waits for the mutex, by the machine's own clock: far past a dead taker's clearing (M5). */
+const MUTEX_WAIT_MS = 3 * TAKEOVER_MS;
+const mutexStuck = (lock: string) => new HouseholdError(`${mutexOf(lock)} has stayed for over ${MUTEX_WAIT_MS / 1000} s: if no backup, restore or start of Household is running, remove it, then try again`);
+
+/** `tryMutex`, waited for (a live taker holds it for milliseconds; a dead one's is cleared after TAKEOVER_MS); never forever. */
 export function waitMutex(lock: string, now: () => number = Date.now): Mutex {
+  const until = performance.now() + MUTEX_WAIT_MS;
   for (;;) {
     const mutex = tryMutex(lock, now);
     if (mutex) return mutex;
+    if (performance.now() > until) throw mutexStuck(lock);
     Bun.sleepSync(5);
   }
 }
 
 /** `waitMutex`, without blocking. */
 export async function awaitMutex(lock: string, now: () => number = Date.now): Promise<Mutex> {
+  const until = performance.now() + MUTEX_WAIT_MS;
   for (;;) {
     const mutex = tryMutex(lock, now);
     if (mutex) return mutex;
+    if (performance.now() > until) throw mutexStuck(lock);
     await Bun.sleep(5);
   }
 }
