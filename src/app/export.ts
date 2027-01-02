@@ -186,7 +186,7 @@ async function exportHeld(
     mkdirSync(join(staging, BACKUP.data));
     // The contributors' live data and the parked data, read under the parked store's lock, together: a restore or
     // removal of parked data waits for both, so nothing moves between the two reads (P6.3d review M1).
-    const parked = await withFileLock(parkedLock(paths.stateDir), async (refresh) => {
+    const parked = await withFileLock(parkedLock(paths.stateDir), async (refresh, still) => {
       for (const contributor of contributors) {
         const problem = contributorProblem(contributor);
         if (problem) throw new HouseholdError(`this Household made a backup its own import would refuse: contributor ${shownName(contributor.id)} declares a ${problem} a backup does not take; nothing was written`);
@@ -208,9 +208,13 @@ async function exportHeld(
           }
           writeDataFile(join(staging, BACKUP.data, contributor.id), file, content);
           log(`${contributor.data.label} ${file.key?.name ?? file.path}: dedicated authentication saved`);
+          // Synchronous work holds no timer back: the lock kept fresh as it goes (M8).
+          refresh();
         }
         data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
       }
+      // Still this export's lock (M8): taken over while the reads above held it up, nothing of it is read as one.
+      if (!still()) throw new HouseholdError("the parked data's lock was taken over while this export read the sign-ins (it was held up over 30 s): nothing was written; run the export again");
       // Parked data goes on as it is: never dropped by a backup.
       return carryParked(paths.stateDir, join(staging, BACKUP.parked), log, refresh);
     }, 30_000);

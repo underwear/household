@@ -26,13 +26,15 @@ const STALE_MS = 30_000;
 /**
  * Runs `work` while holding `<path>.lock`, a file created with O_EXCL that holds the holder's pid, so editors in
  * different processes (the CLI, the daemon) and concurrent edits in one take turns. A lock whose holder is gone
- * (no such pid, or older than STALE_MS) is removed. Waits up to `timeoutMs` for a live holder.
+ * (no such pid, or older than STALE_MS) is removed. A holder refreshes and removes only its own lock file, and can ask
+ * whether it still holds it (`still`: one whose work blocked its timer past STALE_MS may have been taken over, M8).
+ * Waits up to `timeoutMs` for a live holder.
  * Not covered: two editors removing the same stale lock at the same instant (only after a crash, rare enough).
  */
-export async function withFileLock<T>(path: string, work: (refresh: () => void) => Promise<T>, timeoutMs = 5000, refreshMs = STALE_MS / 3): Promise<T> {
+export async function withFileLock<T>(path: string, work: (refresh: () => void, still: () => boolean) => Promise<T>, timeoutMs = 5000, refreshMs = STALE_MS / 3): Promise<T> {
   const held = await holdFileLock(path, timeoutMs, refreshMs);
   try {
-    return await work(held.refresh);
+    return await work(held.refresh, held.still);
   } finally {
     held.release();
   }
@@ -42,6 +44,8 @@ export async function withFileLock<T>(path: string, work: (refresh: () => void) 
 export interface FileLockHold {
   /** Keeps it fresh from work that runs long without yielding (a copy calls it as it goes; at most once in `refreshMs`). */
   refresh(): void;
+  /** Whether its lock file is still this holder's (not taken over while its work blocked its timer). */
+  still(): boolean;
   release(): void;
 }
 
@@ -60,19 +64,24 @@ export async function holdFileLock(path: string, timeoutMs = 5000, refreshMs = S
     }
     await Bun.sleep(20);
   }
+  // This holder's lock file, by its device and inode (M8): only it is kept fresh and removed, never one another made
+  // after taking it over.
+  const made = statSync(lock);
+  const mine = () => { const now = statSync(lock, { throwIfNoEntry: false }); return now !== undefined && now.dev === made.dev && now.ino === made.ino; };
   // Kept fresh while held, so a long hold (a big copy) never reads as left over: on a timer, and through `refresh`.
   let refreshed = Date.now();
-  const keepFresh = () => { refreshed = Date.now(); try { const now = new Date(); utimesSync(lock, now, now); } catch { /* gone: nothing to keep */ } };
+  const keepFresh = () => { refreshed = Date.now(); try { if (mine()) { const now = new Date(); utimesSync(lock, now, now); } } catch { /* gone: nothing to keep */ } };
   const timer = setInterval(keepFresh, refreshMs);
   timer.unref?.();
   let released = false;
   return {
     refresh: () => { if (!released && Date.now() - refreshed >= refreshMs) keepFresh(); },
+    still: () => !released && mine(),
     release: () => {
       if (released) return;
       released = true;
       clearInterval(timer);
-      rmSync(lock, { force: true });
+      if (mine()) rmSync(lock, { force: true });
     },
   };
 }
@@ -140,12 +149,14 @@ export function sweepTemporaries(path: string, olderThanMs = LEFTOVER_MS): void 
 /** The pid holding the lock, "stale" when it is left over, undefined when it cannot be told (yet). */
 function holderOf(lock: string): number | "stale" | undefined {
   let pid: number;
+  let age: number;
   try {
-    if (elapsedSince(statSync(lock).mtimeMs, Date.now(), false) > STALE_MS) return "stale"; // its pid says if it is gone
+    age = elapsedSince(statSync(lock).mtimeMs, Date.now(), false);
     pid = Number(readFileSync(lock, "utf8"));
   } catch {
     return undefined; // removed meanwhile: the next try takes it
   }
+  if (age > STALE_MS) return "stale"; // its pid says if it is gone
   if (!Number.isInteger(pid) || pid <= 0) return undefined; // created, its pid not written yet
   try {
     process.kill(pid, 0);

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { holdFileLock } from "../../src/infra/file-lock";
 import { dirname, join } from "node:path";
 import { withBundledKinds } from "../plugins/http-channel-kit";
@@ -539,4 +539,36 @@ test("an export of a key whose parked sign-in is newer than this Household reads
   const said = await fails(exportHousehold(setup.deps, join(tempDir(), "x.tar.gz")));
   expect(said).toContain("but it can't be put back here: its data is newer than this Household reads: update Household");
   expect(said).not.toContain("house parked restore");
+});
+
+// ---- Fix round 1 (GPT M8): the parked store's lock is never taken from a live holder, nor removed by a former one -------
+
+test("an export whose parked lock was taken over while it read the sign-ins (held up past 30 s) stops, and leaves the new holder's lock", async () => {
+  const source = await blank();
+  mkdirSync(dirname(source.auth), { recursive: true });
+  writeFileSync(source.auth, CODEX_AUTH);
+  const lock = `${parkedLock(source.paths.stateDir)}.lock`;
+  let taking: Promise<{ release(): void }> | undefined;
+  const log = (line: string) => {
+    if (!line.includes("dedicated authentication saved") || taking) return;
+    const old = new Date(Date.now() - 31_000);
+    utimesSync(lock, old, old); // as if its work blocked its timer 31 s: another takes the lock over
+    taking = holdFileLock(parkedLock(source.paths.stateDir), 0);
+  };
+  const file = join(tempDir(), "held.tar.gz");
+  expect(await fails(exportHousehold({ ...source.deps, log }, file))).toBe("the parked data's lock was taken over while this export read the sign-ins (it was held up over 30 s): nothing was written; run the export again");
+  expect(existsSync(file)).toBe(false);
+  expect(existsSync(lock)).toBe(true); // the new holder's, left
+  (await taking!).release();
+});
+
+test("a holder whose lock file was replaced (taken over) neither refreshes nor removes the new holder's", async () => {
+  const dir = tempDir();
+  const first = await holdFileLock(join(dir, "store"));
+  rmSync(join(dir, "store.lock"));
+  const second = await holdFileLock(join(dir, "store"));
+  first.release();
+  expect(existsSync(join(dir, "store.lock"))).toBe(true);
+  second.release();
+  expect(existsSync(join(dir, "store.lock"))).toBe(false);
 });
