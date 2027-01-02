@@ -1,4 +1,5 @@
 import { scoutAccessKey } from "../../src/app/scout-secret-access";
+import { parkedLines, planParked, writeParked } from "../../src/app/parked";
 import { SWEEP_MS } from "../../src/app/approvals";
 import { homesRoot } from "../../src/app/homes";
 import { saveThroughDaemon } from "../../src/app/export";
@@ -5161,6 +5162,24 @@ test("`/api/parked`: the admin's and the CLI's one way to parked data; replacing
     expect((await api("GET", "/api/parked"))!.body).toEqual({ entries: [], unreadable: [] });
     expect((await api("POST", "/api/parked/a/b/restore", { force: true }))!).toEqual({ status: 409, body: { error: "replacing what is in the way needs Household stopped: stop it, then run `house parked restore <entry> --force`" } });
     expect((await api("DELETE", "/api/parked/a/b"))!).toEqual({ status: 400, body: { error: "no parked entry a/b" } });
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test("`house status` says the parked data as it is now: an entry removed through the daemon is no longer said", async () => {
+  const { paths, config, deps } = setup();
+  await config.createHouse("work");
+  const from = join(tempDir(), "ghost.tar");
+  writeFileSync(from, "a home");
+  const parking = [{ entry: { name: "volumes", label: "bot homes no restored bot has", reason: "unclaimed" as const, files: ["ghost.tar"] }, from: { files: { "ghost.tar": from } } }];
+  writeParked(paths.stateDir, "20261223-1200-abcd", planParked({ created: "2026-12-23T12:00:00.000Z", household: "0.0.0" }, "2026-12-23T12:00:00.000Z", parking), parking);
+  // As `runDaemon` gives it: read at each status, never the lines of the start.
+  const daemon = await startDaemon({ ...deps, parked: (keys) => parkedLines(paths.stateDir, [], keys) });
+  try {
+    expect((await status(paths.socket))!.parked).toEqual([expect.stringContaining("parked: bot homes no restored bot has, 1 file(s)")]);
+    await callControl(paths.socket, "/api", { method: "DELETE", path: "/api/parked/20261223-1200-abcd/volumes" });
+    expect((await status(paths.socket))!.parked).toBeUndefined();
   } finally {
     await daemon.stop();
   }

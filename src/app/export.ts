@@ -20,8 +20,9 @@ import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
-import { contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
-import { carryParked, parkedLock } from "./parked";
+import { carriedHolders, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { readParked } from "../infra/parked-data";
+import { carryParked, oversizedParked, parkedCopyOf, parkedLock } from "./parked";
 import { withFileLock } from "../infra/file-lock";
 import { shownName } from "../core/backup-data";
 import { cleanUpAfter, Freezer, releaseHeld, takeBackupLock } from "./backup-guard";
@@ -183,24 +184,43 @@ async function exportHeld(
     const data: ManifestData[] = [];
     const excluded: ManifestExcluded[] = [];
     mkdirSync(join(staging, BACKUP.data));
-    for (const contributor of contributors) {
-      const problem = contributorProblem(contributor);
-      if (problem) throw new HouseholdError(`this Household made a backup its own import would refuse: contributor ${shownName(contributor.id)} declares a ${problem} a backup does not take; nothing was written`);
-      if (contributor.data.kind === "excluded") {
-        excluded.push({ id: contributor.id, label: contributor.data.label, why: contributor.data.why });
-        continue;
+    // The contributors' live data and the parked data, read under the parked store's lock, together: a restore or
+    // removal of parked data waits for both, so nothing moves between the two reads (P6.3d review M1).
+    const parked = await withFileLock(parkedLock(paths.stateDir), async (refresh, still) => {
+      for (const contributor of contributors) {
+        const problem = contributorProblem(contributor);
+        if (problem) throw new HouseholdError(`this Household made a backup its own import would refuse: contributor ${shownName(contributor.id)} declares a ${problem} a backup does not take; nothing was written`);
+        if (contributor.data.kind === "excluded") {
+          excluded.push({ id: contributor.id, label: contributor.data.label, why: contributor.data.why });
+          continue;
+        }
+        const files = contributorFiles(contributor as FilesContributor, household.keys);
+        const root = credentialRoot(paths.configFile, contributor);
+        for (const file of files) {
+          let content: string;
+          try { content = readDataFile(contributor as FilesContributor, root, file); } catch (error) {
+            // Not there because a restore parked it: said so, with the way to take it back (never an unexplained refusal).
+            const parked = lstatSync(join(root, file.path), { throwIfNoEntry: false }) ? undefined : parkedCopyOf(paths.stateDir, contributor.id, file.path, contributors, household.keys);
+            const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
+            if (parked && !parked.why) throw new HouseholdError(`${what}: its data is not where the key uses it, so a backup would be without it; a parked entry holds it (${parked.entry}): put it back with \`house parked restore ${parked.entry}\` (or sign that key in again, or remove the key), then export`);
+            if (parked) throw new HouseholdError(`${what}: its data is not where the key uses it, so a backup would be without it; a parked entry holds it (${parked.entry}), but it can't be put back here: ${parked.why}. Or sign that key in again, or remove the key, then export`);
+            throw error;
+          }
+          writeDataFile(join(staging, BACKUP.data, contributor.id), file, content);
+          log(`${contributor.data.label} ${file.key?.name ?? file.path}: dedicated authentication saved`);
+          // Synchronous work holds no timer back: the lock kept fresh as it goes (M8).
+          refresh();
+        }
+        data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
       }
-      const files = contributorFiles(contributor as FilesContributor, household.keys);
-      for (const file of files) {
-        const content = readDataFile(contributor as FilesContributor, credentialRoot(paths.configFile, contributor), file);
-        writeDataFile(join(staging, BACKUP.data, contributor.id), file, content);
-        log(`${contributor.data.label} ${file.key?.name ?? file.path}: dedicated authentication saved`);
-      }
-      data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
-    }
-    // Parked data goes on as it is: never dropped by a backup.
-    // Under the parked store's lock: a restore or removal of parked data waits for the carry.
-    const parked = await withFileLock(parkedLock(paths.stateDir), async (refresh) => carryParked(paths.stateDir, join(staging, BACKUP.parked), log, refresh), 30_000);
+      // A parked sign-in no restore could take back is refused with the way out, not carried (minor 2).
+      const oversized = oversizedParked(paths.stateDir, contributors);
+      if (oversized) throw new HouseholdError(oversized);
+      // Still this export's lock (M8): taken over while the reads above held it up, nothing of it is read as one.
+      if (!still()) throw new HouseholdError("the parked data's lock was taken over while this export read the sign-ins (it was held up over 30 s): nothing was written; run the export again");
+      // Parked data goes on as it is: never dropped by a backup.
+      return carryParked(paths.stateDir, join(staging, BACKUP.parked), log, refresh);
+    }, 30_000);
     if (parked.length) log(`${BACKUP.parked}: ${parked.length} folder(s) of parked data carried on`);
     mkdirSync(join(staging, BACKUP.volumes));
     // Whose each home is, as the snapshot says: the daemon copies one only while it is still that one's.
@@ -235,7 +255,10 @@ async function exportHeld(
     const locals = (id: string) => localManifest(paths.stateDir, id);
     const plugins = archivedPlugins(join(staging, BACKUP.database), bundled);
     if (plugins.length) log(`plugins: ${plugins.map((plugin) => `${plugin.id} ${plugin.version} (${plugin.source}, data version ${plugin.dataVersion})`).join(", ")}; a local plugin's code is never in a backup`);
-    const holders = secretHolders(plugins, bundled, locals);
+    // Whose secrets it holds: each plugin whose database data says so, and each whose sign-ins' files it carries (its
+    // contributor's data, or parked), once each (P6.3d review M2).
+    const carried = new Set([...data.filter((row) => row.files.length).map((row) => row.id), ...parkedData(join(staging, BACKUP.parked))]);
+    const holders = [...new Set([...secretHolders(plugins, bundled, locals), ...carriedHolders(contributors, (id) => carried.has(id))])].sort();
     const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id) ?? locals(id)?.label);
     if (holding) log(holding);
     // The pair's proof: each file's digest as the archive holds it (the database's after its scrub, closed), checked by an
@@ -320,7 +343,13 @@ export function archivedPlugins(database: string, bundled: readonly { manifest: 
  * the archive's `pluginsHoldingSecrets` (p4-design.md §7.5).
  */
 export function secretHolders(plugins: readonly ManifestPlugin[], bundled: readonly { manifest: unknown }[], local: (id: string) => { holdsSecrets?: boolean } | undefined = () => undefined): string[] {
-  return plugins.filter((plugin) => plugin.dataVersion > 0 && (plugin.source === "bundled" ? bundledHolds(bundled, plugin.id) : local(plugin.id)?.holdsSecrets === true)).map((plugin) => plugin.id);
+  // A local copy added over a bundled one (`--override`) holds what the bundled one kept too: either saying so is enough.
+  return plugins.filter((plugin) => plugin.dataVersion > 0 && (bundledHolds(bundled, plugin.id) || (plugin.source === "local" && local(plugin.id)?.holdsSecrets === true))).map((plugin) => plugin.id);
+}
+
+/** The contributors whose files the parked data carried into `dir` holds (each entry's `data.id` with files), by id. */
+function parkedData(dir: string): string[] {
+  return readParked(dir).flatMap((each) => ("index" in each ? each.index.entries.flatMap((entry) => (entry.data && entry.files.length ? [entry.data.id] : [])) : []));
 }
 
 /** Whether bundled plugin `id`'s manifest says its data holds secrets. */

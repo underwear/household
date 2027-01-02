@@ -72,6 +72,20 @@ export function declaredFile(data: Pick<BackupFiles, "paths">, path: string, key
 }
 
 /**
+ * The key name file `path` stands in for by `data`'s declared paths (the segment at a path's `{key}`), whatever keys the
+ * config has; undefined when no declared path with `{key}` matches it.
+ */
+export function keyOfPath(data: Pick<BackupFiles, "paths">, path: string): string | undefined {
+  const segments = path.split("/");
+  for (const declared of data.paths) {
+    const pattern = declared.split("/");
+    const at = pattern.indexOf(KEY_SEGMENT);
+    if (at >= 0 && pattern.length === segments.length && pattern.every((segment, index) => index === at || segment === segments[index])) return segments[at];
+  }
+  return undefined;
+}
+
+/**
  * A name from an archive (or a folder of the owner's) as a line shows it: as it is when it is plain, else quoted with
  * every control or non-ASCII character escaped, so nothing in it steers a terminal or hides what it is.
  */

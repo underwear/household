@@ -11,7 +11,7 @@ import type { Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { knownAgents, placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
+import { knownAgents, knownDataContributors, placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import { bundledWanted, harnessImages, pluginWantedOn } from "./harness-images";
 import { legacyBlocks } from "./plugin-inherited";
 import type { HarnessFacts } from "../core/agent";
@@ -303,7 +303,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   findings.push(...backupFindings(paths.stateDir, Date.now(), undefined, systemTmp).map(({ ok, text }): Finding => (ok ? { ok, warning: true, text } : { ok, text })));
   // Parked data a restore set aside: read here, so it is said whether the daemon runs or not.
   // One that cannot be read fails: an export refuses then.
-  findings.push(...parkedFindings(paths.stateDir).map(({ text, unreadable }): Finding => (unreadable ? { ok: false, text } : { ok: true, warning: true, text })));
+  findings.push(...parkedFindings(paths.stateDir, knownDataContributors(), household?.keys).map(({ text, unreadable }): Finding => (unreadable ? { ok: false, text } : { ok: true, warning: true, text })));
   try {
     const status = await callControl<StatusReport>(paths.socket, "/status");
     findings.push(

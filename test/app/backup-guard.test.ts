@@ -112,7 +112,7 @@ test("a lock that cannot be read refuses, naming the file; `takeBackupLock` says
   const stateDir = tempDir();
   writeFileSync(join(stateDir, "backup.lock"), "garbage");
   utimesSync(join(stateDir, "backup.lock"), new Date(T0), new Date(T0));
-  expect(fails(() => BackupLock.acquire(stateDir, "export", "pending"))).toBe(`${join(stateDir, "backup.lock")} cannot be read (not JSON): if no backup or restore runs, run \`house import --abandon --yes\` to clear it`);
+  expect(fails(() => BackupLock.acquire(stateDir, "export", "pending"))).toBe(`${join(stateDir, "backup.lock")} cannot be read (not JSON): if no backup or restore runs, run \`house import --abandon --yes\` to clear it: it keeps that file aside as backup.lock.unreadable-<time> and puts nothing back (look for *.bak-* files beside the config and the database)`);
   const fresh = join(tempDir(), "state");
   expect(takeBackupLock(fresh, "import").madeStateDir).toBe(true);
 });
@@ -201,7 +201,12 @@ test("`house import --abandon`: puts back what was moved aside, sets the restore
   cut.update({ phase: { name: "committing", suffix: "S", at: "t", moved: [{ path: config, aside: `${config}.bak-S`, done: true }, { path: database, aside: `${database}.bak-S`, done: true }, { path: missing, aside: `${missing}.bak-S`, done: true }], written: [{ path: config, done: true }, { path: database, done: true }, { path: auth, done: true }], homes: [{ path: "volume household.work.sibling.home", done: true }, { path: "volume household.work.stool.home" }] } });
   cut.fail();
   const lines: string[] = [];
-  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive });
+  // An original it moved aside is missing: all else put back and set aside, but Household stays stopped until the owner
+  // accepts that (`--yes`), the way out said.
+  const way = `check the config and the database as they are now, then run \`house import --abandon --yes\` to accept that and let Household start (what the abandon set aside is kept as *.abandoned-S, never deleted)`;
+  expect(fails(() => abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive }))).toBe(`1 of what the restore moved aside was not found (above), so Household stays stopped: ${way}`);
+  expect(() => refuseStartForBackup(stateDir, T0, dead)).toThrow(`a restore's abandon found what it had moved aside missing (${missing}.bak-S), so Household stays stopped: ${way}`);
+  abandonImport(stateDir, (line) => lines.push(line), { now: T0, alive: dead, yes: true });
   expect(readFileSync(config, "utf8")).toBe("my config");
   expect(readFileSync(`${config}.abandoned-S`, "utf8")).toBe("restored config");
   expect(readFileSync(database, "utf8")).toBe("my db");
@@ -212,7 +217,7 @@ test("`house import --abandon`: puts back what was moved aside, sets the restore
   // Only the homes it did replace are said.
   expect(lines.join("\n")).not.toContain("household.work.stool.home");
   expect(lines).toContain("parked data the restore wrote stays parked (house status lists it)");
-  expect(lines.at(-1)).toBe("abandoned, 1 of what it moved aside not found (above): Household can start; check its config before you do");
+  expect(lines.at(-1)).toBe("abandoned, 1 of what it moved aside not found (above), accepted: Household can start; check its config before you do");
   // The phase is cleared: the start goes on.
   expect(readBackupLock(stateDir)).toBeUndefined();
   await backupAtDaemonStart(stateDir, new FakeRuntime(), () => {}, T0, alive);
@@ -228,9 +233,12 @@ test("`--abandon` refuses while a restore runs or when none was cut off midway; 
   writeFileSync(join(stateDir, "backup.lock"), "garbage");
   expect(fails(() => abandonImport(stateDir, () => {}))).toStartWith(`${join(stateDir, "backup.lock")} cannot be read (not JSON), so what the restore moved aside is not known`);
   const lines: string[] = [];
-  abandonImport(stateDir, (line) => lines.push(line), { yes: true });
+  abandonImport(stateDir, (line) => lines.push(line), { yes: true, now: T0 });
   expect(readBackupLock(stateDir)).toBeUndefined();
-  expect(lines).toEqual([`cleared ${join(stateDir, "backup.lock")}: nothing was put back; look for *.bak-* files beside the config and the database`]);
+  // Kept aside, never deleted: what it holds may still be read by hand.
+  const kept = join(stateDir, "backup.lock.unreadable-20261103T211507Z");
+  expect(readFileSync(kept, "utf8")).toBe("garbage");
+  expect(lines).toEqual([`cleared ${join(stateDir, "backup.lock")} (kept as ${kept}): nothing was put back; look for *.bak-* files beside the config and the database`]);
 });
 
 test("status and doctor say a backup running, one stopped, and a VM it left paused", () => {

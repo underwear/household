@@ -5,6 +5,7 @@ import { HouseholdError } from "../core/errors";
 import { approvalRunFile } from "../infra/approval-store";
 import { bumpConfigCount, preflightConfigCount, preflightRecoveryCount } from "../infra/config-count";
 import { writeWhole } from "../infra/file-lock";
+import { syncFolder } from "../infra/durable-files";
 import { copyChecked, PAIR, readProof, sha256File, type PairEntry } from "../infra/pair-snapshot";
 import type { Paths } from "../infra/paths";
 import { readRestoreMarker, removeRestoreMarker, restoreMarkerFile, writeRestoreMarker, type RestoreMarker } from "../infra/restore-marker";
@@ -167,6 +168,8 @@ function installPair(deps: RestoreDeps, marker: RestoreMarker): Plan {
       step("config-count");
       rmSync(marker.config, { force: true });
     }
+    // The rename (or removal) on disk before the restore is taken as done (Opus m4).
+    syncFolder(dirname(marker.config));
     step("config");
   }
   if ("sha256" in plan.database) {
@@ -180,6 +183,7 @@ function installPair(deps: RestoreDeps, marker: RestoreMarker): Plan {
     step("sidecars");
     rmSync(marker.database, { force: true });
   }
+  syncFolder(dirname(marker.database));
   step("database");
   const run = approvalRunFile(paths.stateDir);
   if (marker.lineage === "restore" && plan.lineage && "sha256" in plan.lineage) {

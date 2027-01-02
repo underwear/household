@@ -1039,7 +1039,7 @@ test("a contributor this Household does not have, or whose data is newer, is par
   expect(readFileSync(join(parked.dir, "future-store", "codex", "auth.json"), "utf8")).toBe(CODEX_AUTH);
   expect(statSync(join(parked.dir, "future-store", "codex", "auth.json")).mode & 0o777).toBe(0o600);
   expect(statSync(join(parked.dir, "parked.json")).mode & 0o777).toBe(0o600);
-  expect(dest.lines).toContain(`parked: Codex subscription (future-store v1), 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(parked.dir, "future-store")}: this Household has nothing that uses it`);
+  expect(dest.lines).toContain(`parked: Codex subscription (future-store v1), 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(parked.dir, "future-store")}: this Household has nothing that uses it: update Household, or remove it`);
   // This Household's own ChatGPT store is not in that backup: its key signs in again.
   expect(dest.lines).toContain("Codex subscription codex: not in this backup (the Household that made it did not have it): sign in again");
   expect(dest.lines.join("\n")).not.toContain("portable-refresh-secret");
@@ -1143,14 +1143,14 @@ test("parked data is said by `house status` and `house doctor` until the owner d
   await importHousehold(dest.deps, await altered(file, (dir) => writeFileSync(join(dir, "volumes", "household.work.ghost.home.tar"), "ghost-home")));
   const { dir } = parkedIn(dest.paths.stateDir);
   const line = `parked: bot homes no restored bot has, 1 file(s) from the backup made ${NOW.toISOString()} by Household ${VERSION}, in ${join(dir, "volumes")}: nothing in the restored Household names it`;
-  expect(parkedLines(dest.paths.stateDir)).toEqual([line]);
+  expect(parkedLines(dest.paths.stateDir, [])).toEqual([line]);
   expect(dataLines({ dataProblems: ["x"], parked: [line] })).toEqual(["data: x (house doctor)", line]);
   mkdirSync(join(dest.paths.stateDir, "parked", "broken"));
   const broken = `parked data in ${join(dest.paths.stateDir, "parked", "broken")} cannot be read (it has no plain parked.json): an export refuses until it is fixed or moved out of ${join(dest.paths.stateDir, "parked")}`;
-  expect(parkedLines(dest.paths.stateDir)).toEqual([line, broken]);
+  expect(parkedLines(dest.paths.stateDir, [])).toEqual([line, broken]);
   // Doctor fails on the one that cannot be read: an export refuses then.
-  expect(parkedFindings(dest.paths.stateDir)).toEqual([{ text: line }, { text: broken, unreadable: true }]);
-  expect(parkedLines(tempDir())).toEqual([]);
+  expect(parkedFindings(dest.paths.stateDir, [])).toEqual([{ text: line }, { text: broken, unreadable: true }]);
+  expect(parkedLines(tempDir(), [])).toEqual([]);
   // In Household's state, which no volume may be.
   expect(protectedFolderList(dest.paths).some(({ path }) => dir.startsWith(`${path}/`))).toBe(true);
 });
@@ -1204,7 +1204,7 @@ test("an export never writes a backup its own import refuses: a parked folder's 
   const refused = join(tempDir(), "odd.tar.gz");
   expect(await fails(exportHousehold(odd.deps, refused))).toBe(`parked data in ${join(odd.paths.stateDir, "parked", "old backup é")} has a name a backup does not take: rename it to plain letters, digits, dots and dashes, then run the export again`);
   expect(existsSync(refused)).toBe(false);
-  expect(parkedFindings(odd.paths.stateDir).filter((finding) => finding.unreadable).length).toBe(1);
+  expect(parkedFindings(odd.paths.stateDir, []).filter((finding) => finding.unreadable).length).toBe(1);
 
   // The longest name a backup takes, there already with other files: the one carried in is cut short to take its suffix.
   const long = "x".repeat(128);
@@ -1489,8 +1489,8 @@ async function cutOff(file: string) {
 test("running the import again after a restore was cut off, refused before it commits, keeps the record of the cut-off one", async () => {
   const { file } = await exported();
   const dest = await cutOff(file);
-  // Run again without --force: refused (it would replace), and the record of the first stays, as it was.
-  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file))).toStartWith("would replace:");
+  // Run again without --force: refused (finishing it is the owner's explicit say), and the record of the first stays.
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file))).toStartWith("a restore stopped midway at ");
   const there = readBackupLock(dest.paths.stateDir);
   expect(there && "state" in there ? there.state.phase?.name : undefined).toBe("committing");
   await expect(backupAtDaemonStart(dest.paths.stateDir, dest.runtime, () => {})).rejects.toThrow("a restore stopped midway at");
@@ -1499,6 +1499,83 @@ test("running the import again after a restore was cut off, refused before it co
   await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, file, { force: true }));
   abandonImport(dest.paths.stateDir, () => {});
   expect(readFileSync(dest.paths.configFile, "utf8")).toBe(dest.before);
+});
+
+test("over a restore cut off midway, an import of another backup (writing other things) is refused, nothing changed, until the cut-off one is abandoned", async () => {
+  const { file } = await exported();
+  const dest = await cutOff(file);
+  // Another backup: without the CA, so it would not write the TLS dir the cut-off one did.
+  const other = await altered(file, (dir) => { rmSync(join(dir, "tls", "ca.crt")); rmSync(join(dir, "tls", "ca.key")); });
+  const phaseOf = () => { const there = readBackupLock(dest.paths.stateDir); return there && "state" in there ? there.state.phase : undefined; };
+  const before = phaseOf();
+  const config = readFileSync(dest.paths.configFile, "utf8");
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, other, { force: true }))).toBe(`a restore stopped midway at ${(before as { at: string }).at} of another backup than this one: nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`);
+  expect(phaseOf()).toEqual(before);
+  expect(readFileSync(dest.paths.configFile, "utf8")).toBe(config);
+  // Abandoned, the other backup imports.
+  abandonImport(dest.paths.stateDir, () => {});
+  await importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, other, { force: true });
+});
+
+test("over a restore cut off midway, only the very backup it was installing finishes it: one of the same shape is refused; so is a retry once its abandon began, or when which backup it was is not recorded", async () => {
+  const { file } = await exported();
+  const dest = await cutOff(file);
+  const phaseOf = () => { const there = readBackupLock(dest.paths.stateDir); return there && "state" in there ? there.state.phase : undefined; };
+  const before = phaseOf()!;
+  // Another backup writing and replacing the very same paths (its config differs): refused, nothing changed.
+  const same = await altered(file, (dir) => writeFileSync(join(dir, "household.yaml"), `${readFileSync(join(dir, "household.yaml"), "utf8")}# another\n`));
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, same, { force: true }))).toStartWith(`a restore stopped midway at ${(before as { at: string }).at} of another backup than this one: nothing was changed.`);
+  expect(phaseOf()).toEqual(before);
+  // Which backup it was not recorded (a Household before this one ran it): refused.
+  const identity = join(dest.paths.stateDir, "backup-import.json");
+  const kept = readFileSync(identity, "utf8");
+  rmSync(identity);
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file, { force: true }))).toStartWith(`a restore stopped midway at ${(before as { at: string }).at}, and which backup it was installing is not recorded`);
+  writeFileSync(identity, kept);
+  // An abandon begun (blocked on a missing original): the very same backup is refused, with the way to finish the abandon.
+  const moved = (before as { moved: { aside: string }[] }).moved.find((each) => each.aside.includes("household.yaml"))!;
+  rmSync(moved.aside);
+  expect(() => abandonImport(dest.paths.stateDir, () => {})).toThrow("so Household stays stopped");
+  expect(await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 120_000) }, file, { force: true }))).toStartWith("an abandon of the restore stopped midway at");
+  abandonImport(dest.paths.stateDir, () => {}, { yes: true });
+  expect(existsSync(identity)).toBe(false);
+});
+
+test("a retry never takes what the cut-off restore wrote but never recorded (a partial database) for an original: an abandon leaves nothing of it in place", async () => {
+  const { file } = await exported();
+  const dest = blank();
+  dest.runtime.fail.add("load");
+  await fails(importHousehold(dest.deps, file)); // into a Household with nothing yet, cut off at the homes
+  // As if cut off midway through copying the database: not recorded written, ten bytes of it there.
+  const lock = join(dest.paths.stateDir, "backup.lock");
+  const record = JSON.parse(readFileSync(lock, "utf8"));
+  record.phase.written = record.phase.written.map((each: { path: string; done?: true }) => (each.path === dest.paths.database ? { path: each.path } : each));
+  writeFileSync(lock, JSON.stringify(record));
+  writeFileSync(dest.paths.database, "0123456789");
+  await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file, { force: true }));
+  abandonImport(dest.paths.stateDir, () => {});
+  // There was neither before the restore: there is neither after its abandon.
+  expect(existsSync(dest.paths.database)).toBe(false);
+  expect(existsSync(dest.paths.configFile)).toBe(false);
+});
+
+test("a restore run again over one cut off right after a move it never recorded keeps that original: an abandon puts it back", async () => {
+  const { file } = await exported();
+  const dest = await cutOff(file);
+  // As if the first restore was cut off right after it moved the config aside, before it recorded that (or wrote the
+  // backup's config): its record says the move was not done, and nothing is at the config's name.
+  const lock = join(dest.paths.stateDir, "backup.lock");
+  const record = JSON.parse(readFileSync(lock, "utf8"));
+  const config = dest.paths.configFile;
+  record.phase.moved = record.phase.moved.map((each: { path: string; aside: string; done?: true }) => (each.path === config ? { path: each.path, aside: each.aside } : each));
+  record.phase.written = record.phase.written.map((each: { path: string; done?: true }) => (each.path === config ? { path: each.path } : each));
+  writeFileSync(lock, JSON.stringify(record));
+  rmSync(config);
+  // Run again, cut off once more: the original stays in the record, and the abandon puts it back.
+  dest.runtime.fail.add("load");
+  await fails(importHousehold({ ...dest.deps, now: () => new Date(NOW.getTime() + 60_000) }, file, { force: true }));
+  abandonImport(dest.paths.stateDir, () => {});
+  expect(readFileSync(config, "utf8")).toBe(dest.before);
 });
 
 test("a committing lock is never given up but on success: not when saying it failed fails too", async () => {
@@ -1653,7 +1730,7 @@ test("parked data: listed with whether it can be restored here; restored where i
   const auth = join(dedicatedAuthRoot(dest.paths.configFile), "codex", "auth.json");
   mkdirSync(dirname(auth), { recursive: true });
   writeFileSync(auth, "in the way");
-  expect(await fails(restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors))).toStartWith(`in the way: ${dirname(auth)}. With Household stopped,`);
+  expect(await fails(restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors))).toStartWith(`in the way: key codex (${dirname(auth)}); an entry is restored whole or not at all, so nothing was restored. With Household stopped,`);
   expect(await restoreParked(dest.paths.stateDir, dest.paths.configFile, id, keys, contributors, { force: true, now: NOW })).toEqual([dirname(auth)]);
   expect(readFileSync(auth, "utf8")).toBe(CODEX_AUTH);
   expect(readdirSync(dirname(dirname(auth))).sort()).toEqual(["codex", `codex${BAK}`]);
@@ -1844,18 +1921,16 @@ test("a crash between linking the parked index in place and removing its tempora
   const source = await household();
   const crash = Bun.spawn(["bun", join(import.meta.dir, "parked-index-crash.ts"), source.paths.stateDir, tempDir()], { stdout: "pipe", stderr: "pipe" });
   expect(await crash.exited).toBe(9);
-  const restore = join(source.paths.stateDir, "parked", "20261223-1200-abcd");
-  // Left beside the index: its temporary file, a dotfile.
-  expect(readdirSync(restore).filter((name) => name.endsWith(".new"))).toHaveLength(1);
-  expect(readdirSync(restore).filter((name) => name.endsWith(".new")).every((name) => name.startsWith("."))).toBe(true);
+  // Cut off before the restore folder was published (M7): only its hidden box, marked, is there.
+  const root = join(source.paths.stateDir, "parked");
+  expect(readdirSync(root)).toEqual([expect.stringMatching(/^\.20261223-1200-abcd\.[0-9a-f]{8}\.parking$/)]);
   const file = join(tempDir(), "after-crash.tar.gz");
   await exportHousehold(source.deps, file);
   const listing = (await runCommand(["tar", "-tzf", file])).stdout;
-  expect(listing).toContain("parked/20261223-1200-abcd/parked.json");
-  expect(listing).not.toContain(".new");
+  expect(listing).not.toContain("parked/");
   expect(source.lines.filter((line) => line.includes("dotfile"))).toEqual([]);
   // Swept by the export, under the parked store's lock.
-  expect(readdirSync(restore).sort()).toEqual(["parked.json", "unknown-later.bin"]);
+  expect(readdirSync(root)).toEqual([]);
 });
 
 test("the approvals' blob file is no backup's: an export leaves it out, a restore neither parks nor touches it", async () => {

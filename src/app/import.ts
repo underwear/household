@@ -3,7 +3,7 @@ import type { Household } from "../core/household";
 import { z } from "zod";
 import { HostHomeStorage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { installKeyFile, installKeyProblem } from "../infra/secrets";
@@ -24,14 +24,15 @@ import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
 import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
-import { assertDataDestination, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { assertDataDestination, byTarget, carriedHolders, contributorFiles, sweepStagedBeside, dataTarget, filesContributors, publishTarget, readDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
-import { dropStaging, newStaging, type BackupLock, type ImportPhase } from "../infra/backup-lock";
+import { dropStaging, newStaging, readImportIdentity, writeImportIdentity, type BackupLock, type ImportPhase } from "../infra/backup-lock";
 import { holdFileLock } from "../infra/file-lock";
+import { syncFile, syncFolder, writeNewSynced } from "../infra/durable-files";
 import { approvalRunFile } from "../infra/approval-store";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
 import { knownDataContributors, knownSigninFolders } from "./agents";
 import { pendingKeys } from "../infra/signin-folders";
@@ -270,6 +271,7 @@ export async function importHousehold(deps: BackupDeps, file: string, options: {
     await cleanUpAfter(paths.stateDir, runtime, log, held.lock.nonce);
     await importHeld(deps, held.lock, file, { ...options, signal }, prior);
     held.lock.release({ committed: true });
+    writeImportIdentity(paths.stateDir, undefined);
   } catch (error) {
     // Cut off midway (committing, or a cut-off restore's record kept): the lock stays, failed, so nothing starts on half a
     // restore. Even when saying so fails, its record stays: a committing lock is never given up but on success.
@@ -288,11 +290,27 @@ type Committing = Extract<ImportPhase, { name: "committing" }>;
  * it is not of an original; one `prior` had yet to move is this one's original.
  */
 function mergeCutOff(prior: Committing, planned: Committing): Committing {
-  const touched = (path: string) => prior.moved.some((each) => each.path === path && each.done) || prior.written.some((each) => each.path === path && each.done);
-  const moved = [...prior.moved.filter((each) => each.done), ...planned.moved.filter((each) => !touched(each.path))];
+  // Decided by the disk too, as an abandon decides (a move done but not recorded, its record's write failed or cut off):
+  // its aside there is an original, kept in the record so an abandon still puts it back.
+  const priorMoved = prior.moved.filter((each) => each.done || lstatSync(each.aside, { throwIfNoEntry: false })).map((each) => ({ ...each, done: true as const }));
+  // A path `prior` planned to write where it planned no move was not there before it (M2): whatever is there now is
+  // `prior`'s (a write done, or cut off before it was recorded), never an original.
+  const createdByPrior = (path: string) => prior.written.some((each) => each.path === path) && !prior.moved.some((each) => each.path === path);
+  const touched = (path: string) => priorMoved.some((each) => each.path === path) || createdByPrior(path) || prior.written.some((each) => each.path === path && each.done);
+  const moved = [...priorMoved, ...planned.moved.filter((each) => !touched(each.path))];
   const written = [...prior.written.filter((each) => each.done), ...planned.written.filter((each) => !prior.written.some((done) => done.done && done.path === each.path))];
   const homes = [...prior.homes.filter((each) => each.done), ...planned.homes.filter((each) => !prior.homes.some((done) => done.done && done.path === each.path))];
   return { ...prior, moved, written, homes };
+}
+
+/**
+ * Whether a restore that writes `writes` and replaces `replaces` is the same operation as `prior` (a restore cut off
+ * midway): the very same paths, nothing more or less. Another backup (with a TLS dir, an install key, keys or homes the
+ * other has not) is not: merged, the record would no longer say what an abandon puts back.
+ */
+function sameOperation(prior: Committing, writes: readonly string[], replaces: readonly string[]): boolean {
+  const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && [...a].sort().every((each, at) => each === [...b].sort()[at]);
+  return same(prior.written.map(({ path }) => path), writes) && same(prior.homes.map(({ path }) => path), replaces);
 }
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
@@ -304,6 +322,9 @@ async function importHeld(
   prior?: Committing,
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
+  // A restore cut off midway is finished only on the owner's explicit say (what it moved aside may already be all of
+  // what would be replaced, so nothing else would ask): its record stays as it is.
+  if (prior && !force) throw new HouseholdError(`a restore stopped midway at ${prior.at}: finish it with \`house import --force <file>\`, or put back what it moved aside with \`house import --abandon\``);
   // A sign-in being saved or checked here (a stage, a candidate: A3): refused before anything changes, whatever --force
   // says. Recovery never promotes, and a restored key of the same name and marker must not meet an unfinished save.
   for (const folder of signinFolders) {
@@ -340,7 +361,8 @@ async function importHeld(
       if (!right || !realpathSync(path).startsWith(`${root}/`)) throw new HouseholdError(`not a Household backup: no ${name} in ${file}`);
       return path;
     };
-    const manifest = parseManifest(readFileSync(entry(BACKUP.manifest), "utf8"));
+    const manifestText = readFileSync(entry(BACKUP.manifest), "utf8");
+    const manifest = parseManifest(manifestText);
     const { household: from, schema: archived, created } = manifest;
     log(`archive from Household ${from.version}${from.commit ? ` at ${from.commit}` : ""} (schema ${archived}), made ${created}`);
     if (from.version !== VERSION) log(`warning: the archive is from Household ${from.version}, this is ${VERSION}; restoring anyway`);
@@ -348,8 +370,14 @@ async function importHeld(
     // with the database, unread until they are added (p4-design.md §7.5).
     for (const plugin of lackedPlugins(manifest.plugins ?? [], bundled, paths.stateDir)) log(`plugin ${plugin.id} ${plugin.version}: this Household lacks it: its data is kept, unread, until you add it`);
     // Its data holds secret material (a GitHub App's private keys): the archive is to be kept as its secrets are.
-    const holding = holdsSecretsNote(manifest.pluginsHoldingSecrets ?? [], (id) => pluginLabel(bundled, id));
-    if (holding) log(holding);
+    // Its data holds secret material as its manifest says, and as the files it carries say: this Household's contributors'
+    // data in it (from format 5 as its manifest lists it, before at a legacy contributor's own folder), whatever the
+    // Household that made it listed (P6.3d review M2).
+    const carriesFiles = (id: string) => manifest.format === BACKUP.format
+      ? manifest.data.some((row) => row.id === id && row.files.length > 0)
+      : contributors.some((each) => each.id === id && each.data.kind === "files" && each.data.legacy === true && lstatSync(join(root, each.folder), { throwIfNoEntry: false })?.isDirectory() === true);
+    /** This Household's contributors whose data the archive's carried parked data holds (their indexes, checked below: M9). */
+    const parkedData = new Set<string>();
     const config = entry(BACKUP.config);
     const database = entry(BACKUP.database);
     // A database's side files in the archive would be read as its own by the first open (a rollback journal applied to
@@ -391,6 +419,8 @@ async function importHeld(
     const recorded = recordedHomes(database, household);
     // A sideworker still starting when the backup was made: marked in the unpacked copy now (what the commit copies),
     // so its task is sent again and its bot's place told so.
+    // Which backup this is (M1), before anything here changes its copies: its manifest, config and database as archived.
+    const archive = createHash("sha256").update(JSON.stringify([createHash("sha256").update(manifestText).digest("hex"), sha256File(config), sha256File(database)])).digest("hex");
     const restarting = markRestoredStarts(database);
     const homes = [
       ...household.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name }))),
@@ -490,11 +520,16 @@ async function importHeld(
       if (manifest.parked.length) mkdirSync(join(staging, "parked-in"));
       for (const restore of manifest.parked) {
         const dir = join(staging, "parked-in", restore);
-        copyParked(entry(`${BACKUP.parked}/${restore}`, "dir"), dir, `the backup's ${BACKUP.parked}/${restore}`, skipped(`${BACKUP.parked}/${restore}`));
+        const carriedIndex = copyParked(entry(`${BACKUP.parked}/${restore}`, "dir"), dir, `the backup's ${BACKUP.parked}/${restore}`, skipped(`${BACKUP.parked}/${restore}`));
+        for (const each of carriedIndex.entries) if (each.data && each.files.length) parkedData.add(each.data.id);
         // The same folder there already (the same backup restored again): decided now, so the commit only copies.
         carried.push({ restore, dir, already: parkedAlready(paths.stateDir, restore, dir) });
       }
     }
+    // Whose secrets it may hold, said once its carried parked data is read too (an older archive lists none, or only some).
+    const holders = [...new Set([...(manifest.pluginsHoldingSecrets ?? []), ...carriedHolders(contributors, (id) => carriesFiles(id) || parkedData.has(id))])].sort();
+    const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id));
+    if (holding) log(holding);
     // What it parks, recorded as a reader reads it, now: a name it cannot record refuses here, before any change.
     const parkedAt = now();
     const parkIndex = parking.length ? planParked({ created, household: from.version }, parkedAt.toISOString(), parking) : undefined;
@@ -547,6 +582,21 @@ async function importHeld(
     for (const [what, path] of [["config", paths.configFile], ["database", paths.database]] as const) {
       if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new HouseholdError(`the ${what} ${path} is a link: a restore replaces the file itself, so it is refused here; put the file in its place (or point HOUSEHOLD_CONFIG_DIR at its folder), then import`);
     }
+    // What this restore writes and replaces: recorded in its phase, and, over a restore cut off midway, the same as that
+    // one's or refused (a change of operation, another backup, is never merged into its record: it is abandoned first).
+    const writes = [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(houseSkillsRoot(paths.stateDir), house))];
+    const replaces = restore.map(({ volume }) => `volume ${volume}`);
+    if (prior) {
+      // Only the very backup it was installing finishes it: anything else, or what can't be told, waits for its abandon.
+      const abandonFirst = `abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`;
+      const identity = readImportIdentity(paths.stateDir);
+      if (!identity || identity.suffix !== prior.suffix) throw new HouseholdError(`a restore stopped midway at ${prior.at}, and which backup it was installing is not recorded (a Household before this one ran it): nothing was changed. To be sure it is never mixed with another, ${abandonFirst}`);
+      if (identity.abandoning) throw new HouseholdError(`an abandon of the restore stopped midway at ${prior.at} was begun: nothing was changed. Finish it with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import`);
+      if (identity.archive !== archive) throw new HouseholdError(`a restore stopped midway at ${prior.at} of another backup than this one: nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or ${abandonFirst}`);
+    }
+    if (prior && !sameOperation(prior, writes, replaces)) {
+      throw new HouseholdError(`a restore stopped midway at ${prior.at} of another backup than this one (it writes and replaces other things): nothing was changed. Finish that restore with its own backup (\`house import --force <its file>\`), or abandon it first with \`house import --abandon\` (\`house import --abandon --yes\` if it says something it moved aside is missing), then import this one`);
+    }
     // The config's write count, checked before anything moves: a damaged one, or one with no room left, refuses here.
     preflightConfigCount(paths.configFile);
     // The parked store's lock, taken before the commit (a wait or a refusal here changes nothing), held through it.
@@ -565,10 +615,12 @@ async function importHeld(
       const planned: Committing = {
         name: "committing", suffix: stamp, at: now().toISOString(),
         moved: [...present.map((path) => ({ path, aside: asideName(path, paths.database, suffix) })), ...usedSkills.map((house) => ({ path: join(skillsRoot, house), aside: join(skillsRoot, `${house}${suffix}`) }))],
-        written: [paths.configFile, paths.database, ...(ca.length > 0 ? [paths.tlsDir] : []), ...(key ? [installKeyFile(paths.stateDir)] : []), ...new Set(auth.map(({ target }) => target)), ...skillArchives.map(({ house }) => join(skillsRoot, house))].map((path) => ({ path })),
-        homes: restore.map(({ volume }) => ({ path: `volume ${volume}` })),
+        written: writes.map((path) => ({ path })),
+        homes: replaces.map((path) => ({ path })),
       };
       let phase = prior ? mergeCutOff(prior, planned) : planned;
+      // Which backup it installs, recorded before its first change (a retry over it is checked against it).
+      if (!prior) writeImportIdentity(paths.stateDir, { suffix: phase.suffix, archive });
       lock.update({ phase });
       const done = (list: "moved" | "written" | "homes", path: string) => {
         phase = { ...phase, [list]: (phase[list] as { path: string; done?: true }[]).map((each) => (each.path === path ? { ...each, done: true as const } : each)) };
@@ -589,6 +641,9 @@ async function importHeld(
       mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
       copyFileSync(database, paths.database);
       chmodSync(paths.database, 0o600);
+      // On disk before it is recorded written (Opus m4): a crash never leaves an empty database with the lock cleared.
+      syncFile(paths.database);
+      syncFolder(paths.stateDir);
       done("written", paths.database);
       restored.push("database");
       log(`database: ${paths.database} (schema ${schema})`);
@@ -597,29 +652,39 @@ async function importHeld(
       rmSync(approvalRunFile(paths.stateDir), { force: true });
       if (ca.length > 0) {
         mkdirSync(paths.tlsDir, { mode: 0o700 });
-        for (const name of ca) writeFileSync(join(paths.tlsDir, name), readFileSync(join(tls.dir, name)), { mode: 0o600, flag: "wx" });
+        for (const name of ca) writeNewSynced(join(paths.tlsDir, name), readFileSync(join(tls.dir, name)));
+        syncFolder(paths.tlsDir);
         done("written", paths.tlsDir);
         restored.push("tls"); // the same CA: pets keep trusting it
         log(`tls: ${paths.tlsDir}`);
       }
       if (key) {
-        writeFileSync(installKeyFile(paths.stateDir), readFileSync(key), { mode: 0o600, flag: "wx" });
+        writeNewSynced(installKeyFile(paths.stateDir), readFileSync(key));
+        syncFolder(paths.stateDir);
         done("written", installKeyFile(paths.stateDir));
         restored.push("install key");
         log(`${BACKUP.installKey}: this install's key`);
       }
-      for (const { contributor, file, content, folder, target } of auth) {
-        writeDataFile(folder, file, content);
+      // Each target (a key's folder, or a file) published whole, never over anything: one cut off leaves it whole or
+      // not there, never a partial file in a rerun's way.
+      for (const target of new Set(auth.map(({ target }) => target))) {
+        const of = auth.filter((each) => each.target === target);
+        const { contributor, folder } = of[0]!;
+        // What a cut-off run left being made beside it goes first (never in anyone's way, tokens in it).
+        sweepStagedBeside(target);
+        for (const group of byTarget(of)) publishTarget(folder, group);
         done("written", target);
-        const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
-        restored.push(what);
-        log(`${what}: dedicated authentication restored`);
+        for (const { file } of of) {
+          const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
+          restored.push(what);
+          log(`${what}: dedicated authentication restored`);
+        }
       }
       // Parked: in the state dir, where nothing of it is used; said, until the owner takes it back or removes it.
       if (parkIndex) {
         const dir = writeParked(paths.stateDir, `${backupStamp(parkedAt)}-${randomBytes(2).toString("hex")}`, parkIndex, parking, parkedHold?.refresh);
         restored.push("parked data");
-        for (const each of parkIndex.entries) log(parkedLine(dir, parkIndex, each));
+        for (const each of parkIndex.entries) log(parkedLine(dir, parkIndex, each, contributors));
       }
       for (const { restore, dir, already } of carried) {
         const placed = carryIn(paths.stateDir, restore, dir, already, parkedHold?.refresh);

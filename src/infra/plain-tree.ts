@@ -6,9 +6,9 @@ import { shownName } from "../core/backup-data";
 /**
  * Copies dir `from` into new dir `to` with only its folders (made 0700) and plain files (0600), dotfiles left
  * out (each told to `dotfile`, relative to `from`). For what an archive brings: a link or anything else is refused, before or midway, so nothing outside
- * `from` is ever read. Resolves to the copied files, relative to `from`.
+ * `from` is ever read; with `singleLink`, a file with more than one name too. Resolves to the copied files, relative to `from`.
  */
-export function copyPlainTree(from: string, to: string, under = "", dotfile: (path: string) => void = () => {}, tick: () => void = () => {}): string[] {
+export function copyPlainTree(from: string, to: string, under = "", dotfile: (path: string) => void = () => {}, tick: () => void = () => {}, { singleLink = false }: { singleLink?: boolean } = {}): string[] {
   mkdirSync(to, { mode: 0o700 });
   const copied: string[] = [];
   for (const name of readable(from, () => readdirSync(from)).sort()) {
@@ -18,7 +18,7 @@ export function copyPlainTree(from: string, to: string, under = "", dotfile: (pa
     }
     const source = join(from, name);
     if (readable(source, () => lstatSync(source)).isDirectory()) {
-      copied.push(...copyPlainTree(source, join(to, name), join(under, name), dotfile, tick));
+      copied.push(...copyPlainTree(source, join(to, name), join(under, name), dotfile, tick, { singleLink }));
       continue;
     }
     // Opened without following a link (nor waiting on a fifo), then checked on the open file: what is checked is
@@ -31,7 +31,10 @@ export function copyPlainTree(from: string, to: string, under = "", dotfile: (pa
       throw cannotRead(source, error);
     }
     try {
-      if (!fstatSync(fd).isFile()) throw notPlain(source);
+      const info = fstatSync(fd);
+      if (!info.isFile()) throw notPlain(source);
+      // `singleLink`: a file with another name (a hard link) is a way to a file elsewhere: refused, on the open file.
+      if (singleLink && info.nlink !== 1) throw new HouseholdError(`${shownName(source)} has more than one name (a hard link): not copied`);
       copyOpen(fd, join(to, name), writeSync, tick);
     } finally {
       closeSync(fd);

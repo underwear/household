@@ -1,10 +1,12 @@
 // Parks one file in a state dir and dies (exit 9) right after the parked index is linked in place, before its temporary
-// file is removed: a crash between link and unlink (backup.test.ts).
+// file is removed: a crash between link and unlink, before the restore folder is published (backup.test.ts).
 import { mock } from "bun:test";
 import * as fs from "node:fs";
 import { join } from "node:path";
 
-mock.module("node:fs", () => ({ ...fs, rmSync: (path: fs.PathLike, options?: fs.RmOptions) => (String(path).endsWith(".new") ? process.exit(9) : fs.rmSync(path, options)) }));
+// The real ones, taken before the mock: a mocked module's namespace is updated in place.
+const real = { ...fs };
+mock.module("node:fs", () => ({ ...real, rmSync: (path: fs.PathLike, options?: fs.RmOptions) => (String(path).endsWith(".new") ? process.exit(9) : real.rmSync(path, options)) }));
 const { planParked, writeParked } = await import("../../src/app/parked");
 const [stateDir, scratch] = process.argv.slice(2);
 const from = join(scratch!, "later.bin");

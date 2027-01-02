@@ -207,7 +207,7 @@ export function sizeOf(dir: string): number {
 export function holdsSecretsNote(ids: readonly string[], label: (id: string) => string | undefined = () => undefined): string | undefined {
   const holding = ids.map((id) => { const name = label(id); return name && name !== id ? `${name} (${id})` : id; });
   if (!holding.length) return undefined;
-  return `this backup may hold the secrets of plugin${holding.length === 1 ? "" : "s"} ${holding.join(", ")} (a GitHub App's private key, say): keep it as safely as the secrets it already holds`;
+  return `this backup may hold the secrets of plugin${holding.length === 1 ? "" : "s"} ${holding.join(", ")} (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds`;
 }
 
 /** The household field of bundled plugin `id`'s manifest, as it ships (unchecked: read for what a backup tells). */

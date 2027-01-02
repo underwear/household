@@ -201,7 +201,10 @@ web (own package) ──► /api of the daemon; types from src/
   system can't sync folders at all. **The trust assumption:** the config's folder and these stores are the host's and private; no bot mounts them
   (`infra/volume-folders.ts`). The checks keep Household from following or clobbering what is not its own there; they
   do not contain another process of the same user renaming folders under it (no name check can), and the durability
-  they give is against a process's crash, not a power loss (household.yaml's own rename is not synced).
+  they give is against a crash of Household or the system. household.yaml (both writers), its write count, the backup
+  lock, parked data and what an import restores are synced the same way (`infra/durable-files.ts`). On macOS every
+  sync is a plain `fsync(2)`, not `F_FULLFSYNC` (Bun has no `fcntl`): a power cut on a Mac without a battery can still
+  lose or reorder writes in the drive's cache, as SQLite's default can. Full sync is on the backlog.
   The gateway asks every value it filled again after a request's body is read: its rule still the bot's for that host
   and the value in its header still the current one (a managed value's keeper asked too), else 503 (never filled again
   late).

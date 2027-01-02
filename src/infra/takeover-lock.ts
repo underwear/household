@@ -78,20 +78,28 @@ export function tryMutex(lock: string, now: () => number = Date.now): Mutex | un
   return { still, release: () => { if (still()) rmSync(mutex, { force: true }); } };
 }
 
-/** `tryMutex`, waited for (a live taker holds it for milliseconds; a dead one's is cleared after TAKEOVER_MS). */
+/** How long a taker waits for the mutex, by the machine's own clock: far past a dead taker's clearing (M5). */
+const MUTEX_WAIT_MS = 3 * TAKEOVER_MS;
+const mutexStuck = (lock: string) => new HouseholdError(`${mutexOf(lock)} has stayed for over ${MUTEX_WAIT_MS / 1000} s: if no backup, restore or start of Household is running, remove it, then try again`);
+
+/** `tryMutex`, waited for (a live taker holds it for milliseconds; a dead one's is cleared after TAKEOVER_MS); never forever. */
 export function waitMutex(lock: string, now: () => number = Date.now): Mutex {
+  const until = performance.now() + MUTEX_WAIT_MS;
   for (;;) {
     const mutex = tryMutex(lock, now);
     if (mutex) return mutex;
+    if (performance.now() > until) throw mutexStuck(lock);
     Bun.sleepSync(5);
   }
 }
 
 /** `waitMutex`, without blocking. */
 export async function awaitMutex(lock: string, now: () => number = Date.now): Promise<Mutex> {
+  const until = performance.now() + MUTEX_WAIT_MS;
   for (;;) {
     const mutex = tryMutex(lock, now);
     if (mutex) return mutex;
+    if (performance.now() > until) throw mutexStuck(lock);
     await Bun.sleep(5);
   }
 }
@@ -151,21 +159,26 @@ function taken<H>(lock: string, replaced?: string): Taking<H> {
   return replaced === undefined ? { taken: true } : { taken: true, replaced };
 }
 
+/** A new holder's record: as it is, or made from the stale lock's text it replaces (undefined: none was there). */
+export type LockText = string | ((replaced: string | undefined) => string);
+const textFor = (text: LockText, replaced?: string) => (typeof text === "string" ? text : text(replaced));
+
 /**
- * Takes `lock` holding `text` (its holder's record): made when there is none; else `judge`d, and a stale one written
- * over under the mutex (`replaceIfStill`); a held one returned for the lock to refuse with. A file being written this
- * instant reads as no lock for a moment ("wait"): looked at again shortly.
+ * Takes `lock` holding `text` (its holder's record, or made from the stale record it replaces, in the same write):
+ * made when there is none; else `judge`d, and a stale one written over under the mutex (`replaceIfStill`); a held one
+ * returned for the lock to refuse with. A file being written this instant reads as no lock for a moment ("wait"):
+ * looked at again shortly.
  */
-export function takeLock<H>(lock: string, text: string, judge: () => Verdict<H>, now: () => number = Date.now): Taking<H> {
+export function takeLock<H>(lock: string, text: LockText, judge: () => Verdict<H>, now: () => number = Date.now): Taking<H> {
   for (let round = 0; round < ROUNDS; round++) {
-    if (createWhole(lock, text)) return taken(lock);
+    if (createWhole(lock, textFor(text))) return taken(lock);
     const verdict = judge();
     if (verdict === "gone") continue;
     if (verdict === "wait") { Bun.sleepSync(20); continue; }
     if ("held" in verdict) return verdict;
     const mutex = waitMutex(lock, now);
     try {
-      if (replaceIfStill(lock, verdict.stale, text, mutex, verdict.still)) return taken(lock, verdict.stale);
+      if (replaceIfStill(lock, verdict.stale, textFor(text, verdict.stale), mutex, verdict.still)) return taken(lock, verdict.stale);
     } finally {
       mutex.release();
     }

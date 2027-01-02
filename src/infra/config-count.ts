@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { syncFolder, writeNewSynced } from "./durable-files";
 import { basename, dirname, join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { writeWhole } from "./file-lock";
@@ -128,15 +129,27 @@ export function replaceConfigWhole(path: string, bytes: Uint8Array | undefined):
   bumpConfigCount(path);
   if (bytes === undefined) {
     rmSync(real, { force: true });
+    syncedAfter(real);
     return;
   }
   const temporary = join(dirname(real), `.${basename(real)}.${randomBytes(6).toString("hex")}.tmp`);
   try {
-    writeFileSync(temporary, bytes, { mode: 0o600, flag: "wx" });
-    chmodSync(temporary, 0o600);
+    // On disk before it takes the config's name (H11): a power loss leaves the old file or the new one.
+    writeNewSynced(temporary, bytes);
     renameSync(temporary, real);
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;
+  }
+  syncedAfter(real);
+}
+
+/**
+ * The config's folder synced after its rename or removal: one that cannot be synced at all is nothing to do; one that
+ * fails now is said (M11), the change in place already (never taken as not made).
+ */
+function syncedAfter(real: string): void {
+  try { syncFolder(dirname(real)); } catch (error) {
+    throw new HouseholdError(`${real} was written, but its folder could not be synced to disk (${(error as NodeJS.ErrnoException).code ?? "error"}): the change is in place, but a power cut could still undo it; check the disk`);
   }
 }

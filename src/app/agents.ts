@@ -173,7 +173,7 @@ export const knownSigninFolders = (): string[] => [...new Set(knownSigninStores(
 
 /** The data contributors of a backup (app/backup-data.ts): the sign-ins' stores, each by its source's declaration. */
 export const knownDataContributors = (): DataContributor[] =>
-  backupContributors(knownSigninStores().map((store) => ({ id: store.source, folder: store.folder, backup: store.backup, provider: store.provider, marker: store.marker })));
+  backupContributors(knownSigninStores().map((store) => ({ id: store.source, folder: store.folder, backup: store.backup, provider: store.provider, marker: store.marker, plugin: store.plugin })));
 
 /** The credential source whose sign-in `value` is (it starts with the source's marker), from the sources' table alone. */
 export const markerSource = (value: string, sources: readonly CredentialSource[] = knownCredentialSources()): CredentialSource | undefined =>
