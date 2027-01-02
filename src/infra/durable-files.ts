@@ -1,5 +1,4 @@
-import { closeSync, constants, fchmodSync, fsyncSync, linkSync, lstatSync, openSync, renameSync, unlinkSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync, constants, fchmodSync, fsyncSync, linkSync, openSync, unlinkSync, writeSync } from "node:fs";
 
 /*
  * Writes that are on disk before anyone takes them as done (H11: a crash or a power loss leaves the old file or the new
@@ -40,22 +39,16 @@ export function writeNewSynced(path: string, bytes: string | Uint8Array, mode = 
 
 /**
  * Puts the whole file `temporary` under name `path` (in the same folder), never over anything there (`EEXIST`): a hard
- * link, then the temporary name goes, then the folder is synced. Where the file system has no hard links, a rename right
- * after a check that nothing is there (as an export publishes its archive).
+ * link, then the temporary name goes. Where the file system has no hard links it is refused, never a check and a
+ * replacing rename (something may come under the name between the two). The folder is the caller's to sync.
  */
-export function publishNoClobber(temporary: string, path: string): void {
-  let linked = false;
+export function linkNoClobber(temporary: string, path: string): void {
   try {
     linkSync(temporary, path);
-    linked = true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "EXDEV") throw error;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EXDEV") throw Object.assign(new Error(`${path}: this file system cannot put a file in place without risking replacing one (it has no hard links): not written`), { code: "ENOTSUP" });
+    throw error;
   }
-  if (linked) unlinkSync(temporary);
-  else {
-    if (lstatSync(path, { throwIfNoEntry: false })) throw Object.assign(new Error(`${path} exists`), { code: "EEXIST" });
-    renameSync(temporary, path);
-  }
-  syncFolder(dirname(path));
+  unlinkSync(temporary);
 }

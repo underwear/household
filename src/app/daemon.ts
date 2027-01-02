@@ -122,7 +122,7 @@ import { agentAllocations, daemonConfig, forgetUnreadableAgents, unreadableAgent
 import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type BotDataHook, type FilesOutcome } from "./bot-data";
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
-import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
+import { listParked, parkedLines, removeParked, restoreParked, settleParkedRestore } from "./parked";
 import { backupAtDaemonStart, backupFindings, Freezer, refuseStartForBackup } from "./backup-guard";
 import type { ContainerRuntime } from "../infra/runtime";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
@@ -4167,6 +4167,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // This is the one daemon now: what a backup or restore needs of its start comes first of all, before anything is
       // read or made (a refusal stops the start here, and the socket with it).
       await deps.afterBind?.();
+      // A parked restore a crash cut off, settled before any store is read (all of its entry or none: M3).
+      await settleParkedRestore(paths.stateDir);
       const loaded = await config.load();
       startRead = loaded;
       seeConfig(loaded); // its secrets redacted from what plugins log, from their start on

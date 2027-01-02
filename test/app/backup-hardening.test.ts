@@ -13,7 +13,7 @@ import { exportHousehold, secretHolders } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
 import { packDir, unpackFile } from "../../src/infra/tarball";
 import { householdConfig } from "../../src/app/kinds";
-import { carryParked, listParked, parkedLines, parkedLock, planParked, removeParked, restoreParked, writeParked, type Parking } from "../../src/app/parked";
+import { carryParked, listParked, parkedLines, parkedLock, planParked, removeParked, restoreParked, settleParkedRestore, writeParked, type Parking } from "../../src/app/parked";
 import { homesRoot } from "../../src/app/homes";
 import type { BackupDeps } from "../../src/app/backup";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -71,12 +71,12 @@ async function parkedCodex({ more = false }: { more?: boolean } = {}) {
 const keysOf = async (configFile: string) => (await householdConfig(configFile).load()).keys;
 
 /** Runs `parked-restore-crash.ts` in `mode` on `setup`'s entry: it dies (9) at that point. */
-async function crashed(mode: string, setup: { paths: { stateDir: string; configFile: string }; id: string }) {
+async function crashed(mode: string, setup: { paths: { stateDir: string; configFile: string }; id: string }, expected = 9) {
   const child = Bun.spawn(["bun", join(import.meta.dir, "parked-restore-crash.ts"), mode, setup.paths.stateDir, setup.paths.configFile, setup.id], { stdout: "pipe", stderr: "pipe" });
   const timer = setTimeout(() => child.kill(), 10_000);
   const code = await child.exited;
   clearTimeout(timer);
-  if (code !== 9) throw new Error(`the restore did not die where asked (${code}): ${await new Response(child.stderr).text()} ${await new Response(child.stdout).text()}`);
+  if (code !== expected) throw new Error(`the restore did not die where asked (${code}): ${await new Response(child.stderr).text()} ${await new Response(child.stdout).text()}`);
 }
 
 // ---- H2: a contributor's file read by its descriptor, as a store reads it ------------------------------------------
@@ -104,7 +104,7 @@ test("a contributor's file is at most what a sign-in store reads (1 MiB), and UT
   writeFileSync(blob, "x".repeat(1_048_577));
   expect(await fails(exportHousehold({ ...source.deps, contributors: [plain] }, join(tempDir(), "large.tar.gz")))).toBe("Plain blob.txt: its blob.txt is larger than a backup carries");
   writeFileSync(blob, Buffer.from([0x61, 0xff, 0xfe, 0x62]));
-  expect(await fails(exportHousehold({ ...source.deps, contributors: [plain] }, join(tempDir(), "bytes.tar.gz")))).toBe("Plain blob.txt: dedicated authentication does not match its configured account");
+  expect(await fails(exportHousehold({ ...source.deps, contributors: [plain] }, join(tempDir(), "bytes.tar.gz")))).toBe("Plain blob.txt: its blob.txt is not UTF-8 text, so it is not carried");
 });
 
 test("a key's folder is published whole, never over one that came meanwhile", async () => {
@@ -450,3 +450,69 @@ test("an abandon right after a taker died holding the takeover's mutex waits onl
   expect(performance.now() - started).toBeLessThan(25_000);
   expect(readBackupLock(stateDir)).toBeUndefined();
 }, 40_000);
+
+
+// ---- Fix round 1 (GPT M3): a parked restore is all of its entry or none, whenever it is cut off ----------------------
+
+test("a parked restore cut off once its first key is in place leaves, after the next start's settling, neither key: run again, both", async () => {
+  const setup = await parkedTwo({ both: true });
+  const other = join(dirname(dirname(setup.auth)), "other", "auth.json");
+  await crashed("first-key", setup);
+  expect([existsSync(setup.auth), existsSync(other)].filter(Boolean)).toHaveLength(1); // part of it, until settled
+  await settleParkedRestore(setup.paths.stateDir);
+  expect([existsSync(setup.auth), existsSync(other)]).toEqual([false, false]);
+  expect(readFileSync(setup.index, "utf8")).toBe(setup.before);
+  await restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors());
+  expect([readFileSync(setup.auth, "utf8"), readFileSync(other, "utf8")]).toEqual([CODEX_AUTH, CODEX_AUTH]);
+});
+
+test("a parked restore cut off once it said every key was in place is finished, not undone: its entry dropped, its keys kept", async () => {
+  const setup = await parkedTwo({ both: true });
+  await crashed("completed", setup);
+  await settleParkedRestore(setup.paths.stateDir);
+  expect(readFileSync(setup.auth, "utf8")).toBe(CODEX_AUTH);
+  expect(listParked(setup.paths.stateDir, contributors()).entries).toEqual([]);
+});
+
+test("a folder sync that fails after a key is put in place undoes the whole entry's restore (the failure inside the rollback)", async () => {
+  const setup = await parkedTwo({ both: true });
+  await crashed("eio-publish", setup, 3);
+  expect(existsSync(dirname(setup.auth))).toBe(false);
+  expect(existsSync(join(dirname(dirname(setup.auth)), "other"))).toBe(false);
+  expect(readFileSync(setup.index, "utf8")).toBe(setup.before);
+  expect(existsSync(join(setup.paths.stateDir, "parked", ".restoring.json"))).toBe(false);
+});
+
+test("a folder sync that fails right after --force moved a key's folder aside puts that folder back", async () => {
+  const setup = await parkedCodex();
+  mkdirSync(dirname(setup.auth), { recursive: true });
+  writeFileSync(setup.auth, "its own");
+  await crashed("eio-aside-force", setup, 3);
+  expect(readFileSync(setup.auth, "utf8")).toBe("its own");
+  expect(readdirSync(dirname(dirname(setup.auth)))).toEqual(["codex"]);
+});
+
+// ---- Fix round 1 (GPT M4): a live copy counts as the entry put back only as a store would read it -------------------
+
+test("an identical live sign-in with another name (a hard link) is no entry put back: in the way, the parked copy kept", async () => {
+  const setup = await parkedCodex();
+  mkdirSync(dirname(setup.auth), { recursive: true });
+  writeFileSync(setup.auth, CODEX_AUTH);
+  linkSync(setup.auth, join(tempDir(), "elsewhere.json"));
+  expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors()))).toStartWith(`in the way: key codex (${dirname(setup.auth)})`);
+  expect(listParked(setup.paths.stateDir, contributors()).entries).toHaveLength(1);
+});
+
+/** Whether the disk of `dir` takes a name in another case for the same file (macOS' usual one). */
+const caseInsensitive = (dir: string) => { writeFileSync(join(dir, "probe"), ""); return existsSync(join(dir, "PROBE")); };
+
+test("a key's folder named in another case is neither the key's sign-in to export nor the entry put back", async () => {
+  const setup = await parkedCodex();
+  const root = dirname(dirname(setup.auth));
+  mkdirSync(join(root, "CODEX"), { recursive: true });
+  writeFileSync(join(root, "CODEX", "auth.json"), CODEX_AUTH);
+  if (!caseInsensitive(tempDir())) return; // a disk that tells the cases apart: another folder, nothing to test
+  expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors()))).toStartWith("in the way: key codex");
+  expect(listParked(setup.paths.stateDir, contributors()).entries).toHaveLength(1);
+  expect(await fails(exportHousehold(setup.deps, join(tempDir(), "cased.tar.gz")))).toStartWith("Codex subscription codex:");
+});

@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createWhole, sweepTemporaries, temporaryOf, withFileLock } from "../infra/file-lock";
-import { assertDataDestination, byTarget, dataTarget, publishedAlready, publishTarget, readDataFile, sweepStaged, unpublish, type DataContributor, type FilesContributor, type Published, type TargetFiles } from "./backup-data";
+import { assertDataDestination, byTarget, commitStaged, dataTarget, publishedAlready, readDataFile, stageTarget, type DataContributor, type FilesContributor, type TargetFiles } from "./backup-data";
+import { z } from "zod";
 import { syncFolder, writeNewSynced } from "../infra/durable-files";
 import type { AgentKey } from "../core/keys";
 import { declaredFile, keyOfPath, shownName, validRelative, type BackupKey } from "../core/backup-data";
@@ -85,7 +86,7 @@ export function carryParked(stateDir: string, into: string, log: (line: string) 
   const root = parkedRoot(stateDir);
   // The root checked first (a link or anything not a plain folder refuses below, nothing in it touched), then what a
   // crash cut off of a change of it finished: under the parked store's lock no one is changing it now.
-  if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) finishDrops(stateDir);
+  if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) { finishDrops(stateDir); recoverParkedRestore(stateDir); }
   const restores = readParked(root);
   if (restores.length === 0) return [];
   mkdirSync(into, { mode: 0o700 });
@@ -384,10 +385,90 @@ export function finishDrops(stateDir: string): void {
   }
 }
 
+/** A step of a parked restore, journaled before it is taken. */
+const journalStep = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("aside"), target: z.string().min(1), aside: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal("staged"), path: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal("publish"), path: z.string().min(1), dev: z.number(), ino: z.number() }).strict(),
+]);
+const journalSchema = z.object({ entry: z.string().min(1), complete: z.literal(true).optional(), steps: z.array(journalStep) }).strict();
+type JournalStep = z.infer<typeof journalStep>;
+/** Where a parked restore under way keeps its journal: hidden in the parked root, one at a time (the parked store's lock). */
+const journalFile = (stateDir: string) => join(parkedRoot(stateDir), ".restoring.json");
+
+/** A parked restore's journal (M3): each step written, on disk, before it is taken. */
+class RestoreJournal {
+  readonly steps: JournalStep[] = [];
+  private done = false;
+  constructor(private readonly stateDir: string, private readonly entry: string, { existing = false }: { existing?: boolean } = {}) {
+    if (!existing) this.write();
+  }
+  add(step: JournalStep): void { this.steps.push(step); this.write(); }
+  complete(): void { this.done = true; this.write(); }
+  remove(): void { rmSync(journalFile(this.stateDir), { force: true }); syncFolder(parkedRoot(this.stateDir)); }
+  private write(): void {
+    const path = journalFile(this.stateDir);
+    const temporary = temporaryOf(path, "tmp");
+    try {
+      writeNewSynced(temporary, JSON.stringify({ entry: this.entry, ...(this.done ? { complete: true } : {}), steps: this.steps }));
+      renameSync(temporary, path);
+    } catch (error) {
+      rmSync(temporary, { force: true });
+      throw error;
+    }
+    syncFolder(parkedRoot(this.stateDir));
+  }
+}
+
+/** Undoes `steps`, last first: what it published (only while it is still that entry), what it staged, what it moved aside back. */
+function rollBack(steps: readonly JournalStep[]): void {
+  for (const step of [...steps].reverse()) {
+    if (step.kind === "publish") {
+      const info = lstatSync(step.path, { throwIfNoEntry: false });
+      if (info && info.dev === step.dev && info.ino === step.ino) rmSync(step.path, { recursive: true, force: true });
+    } else if (step.kind === "staged") {
+      rmSync(step.path, { recursive: true, force: true });
+    } else if (lstatSync(step.aside, { throwIfNoEntry: false }) && !lstatSync(step.target, { throwIfNoEntry: false })) {
+      renameSync(step.aside, step.target);
+    }
+  }
+}
+
+/** A daemon's start: a parked restore a crash cut off settled (`recoverParkedRestore`), under the parked store's lock; none left, nothing taken. */
+export async function settleParkedRestore(stateDir: string): Promise<void> {
+  if (!lstatSync(journalFile(stateDir), { throwIfNoEntry: false })) return;
+  await withFileLock(parkedLock(stateDir), async () => recoverParkedRestore(stateDir), 30_000);
+}
+
+/**
+ * Settles a parked restore a crash cut off (M3), under the parked store's lock: one whose every key was in place has its
+ * entry dropped; any other is undone whole (what it published, staged and moved aside), so no reader or start ever uses
+ * part of an entry. Called by every change of parked data and at the daemon's start. A journal that cannot be read is
+ * left, said (nothing is guessed).
+ */
+export function recoverParkedRestore(stateDir: string): void {
+  const path = journalFile(stateDir);
+  if (!lstatSync(path, { throwIfNoEntry: false })) return;
+  let journal: z.infer<typeof journalSchema>;
+  try {
+    const parsed = journalSchema.safeParse(JSON.parse(readFileSync(path, "utf8")));
+    if (!parsed.success) throw new Error("not a journal Household writes");
+    journal = parsed.data;
+  } catch (error) {
+    throw new HouseholdError(`${path} (a parked restore cut off) cannot be read (${(error as Error).message}): look at what it names, then move it out of ${parkedRoot(stateDir)}`);
+  }
+  if (journal.complete) {
+    try { const { dir, index, entry } = parkedEntry(stateDir, journal.entry); dropEntry(dir, index, entry); } catch { /* dropped already */ }
+  } else rollBack(journal.steps);
+  rmSync(path, { force: true });
+  syncFolder(parkedRoot(stateDir));
+}
+
 /** Removes parked entry `id` (`<restore>/<entry>`), the owner's explicit choice: its files are gone for good. */
 export async function removeParked(stateDir: string, id: string): Promise<void> {
   await withFileLock(parkedLock(stateDir), async () => {
     finishDrops(stateDir);
+    recoverParkedRestore(stateDir);
     const { dir, index, entry } = parkedEntry(stateDir, id);
     dropEntry(dir, index, entry);
   });
@@ -412,6 +493,7 @@ export interface ParkedFile { path: string; key?: string; content: string }
 export async function restoreParked(stateDir: string, configFile: string, id: string, keys: readonly AgentKey[], contributors: readonly DataContributor[], { force = false, now = new Date(), writes }: { force?: boolean; now?: Date; writes?: ParkedWrites } = {}): Promise<string[]> {
   return withFileLock(parkedLock(stateDir), async () => {
     finishDrops(stateDir);
+    recoverParkedRestore(stateDir);
     const { dir, index, entry } = parkedEntry(stateDir, id);
     const why = notRestorable(entry, contributors);
     if (why) throw new HouseholdError(`${entry.label} (${shownName(id)}) cannot be restored: ${why}`);
@@ -435,8 +517,6 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
     const touched = [...new Map(files.flatMap(({ file }) => (file.key ? [[file.key.name, file.key] as const] : []))).values()];
     const targets = byTarget(files);
     const write = async () => {
-      // What a restore cut off left being made beside them: hidden, never in the way; gone first.
-      for (const target of targets) sweepStaged(folder, target);
       // What holds exactly what it would be restored with already is done (one cut off after it published, before the
       // entry was dropped): never in the way, never written again.
       const pending = targets.filter((target) => !publishedAlready(folder, target));
@@ -445,14 +525,15 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
       if (inTheWay.length && !force) {
         // Named by key where it has one: the entry is restored whole or not at all, so one key in the way stops every key.
         const named = blocked.map(({ aside, files: each }) => { const key = each[0]?.file.key?.name; return key === undefined ? join(folder, aside) : `key ${key} (${join(folder, aside)})`; });
-        throw new HouseholdError(`in the way: ${named.join(", ")}; an entry is restored whole or not at all, so nothing was restored. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
+        throw new HouseholdError(`in the way: ${named.join(", ")}; an entry is restored whole or not at all, so nothing was restored. With Household stopped, \`house parked restore ${id} --force\` moves it aside first (if it is this entry put back already and renewed since, \`house parked remove ${id}\` drops the parked copy instead)`);
       }
       writeAll(inTheWay, pending);
     };
     const writeAll = (inTheWay: string[], pending: TargetFiles[]) => {
-      // All or nothing: what is in the way moved aside, every target published whole; one that fails undoes what was done.
-      const asides: { target: string; aside: string }[] = [];
-      const published: Published[] = [];
+      // All or nothing across the entry's keys (M3): each step journaled before it is taken, so an exception undoes it
+      // here and a crash is undone by the next start or change of parked data (`recoverParkedRestore`); the journal says
+      // complete only once every key is in place.
+      const journal = new RestoreJournal(stateDir, id);
       /** The folders the restore made, outermost first: an undo removes only those (never one that was there). */
       const made: string[] = [];
       try {
@@ -460,23 +541,30 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
           const base = `${target}.bak-${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
           let aside = base;
           for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${base}-${n}`;
+          journal.add({ kind: "aside", target, aside });
           renameSync(target, aside);
           syncFolder(dirname(target));
-          asides.push({ target, aside });
         }
-        for (const target of pending) published.push(...publishTarget(folder, target, made));
+        const staged = pending.flatMap((target) => stageTarget(folder, target, made, (path) => journal.add({ kind: "staged", path })));
+        for (const each of staged) {
+          journal.add({ kind: "publish", path: each.path, dev: each.dev, ino: each.ino });
+          commitStaged(each);
+          syncFolder(dirname(each.path));
+        }
+        journal.complete();
       } catch (error) {
-        // What it published, then the folders it made (innermost first; one something else went into stays), then what
-        // it moved aside, back (one that cannot go back stays aside, never lost).
-        unpublish(published);
+        // What it published, what it staged, then the folders it made (innermost first; one something else went into
+        // stays), then what it moved aside, back (one that cannot go back stays aside, never lost).
+        rollBack(journal.steps);
         for (const path of [...made].reverse()) try { rmdirSync(path); } catch { /* not empty: not only the restore's */ }
-        for (const { target, aside } of asides) try { renameSync(aside, target); } catch { /* something is there now: it stays aside */ }
+        journal.remove();
         throw error;
       }
     };
     if (writes) await writes(contributor.id, touched, write, files.map(({ file, content }) => ({ path: file.path, ...(file.key ? { key: file.key.name } : {}), content })));
     else await write();
     dropEntry(dir, index, entry);
+    new RestoreJournal(stateDir, id, { existing: true }).remove();
     return files.map(({ target }) => target);
   });
 }

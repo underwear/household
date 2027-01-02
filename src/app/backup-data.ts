@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { publishNoClobber, syncFolder, writeNewSynced } from "../infra/durable-files";
+import { linkNoClobber, syncFolder, writeNewSynced } from "../infra/durable-files";
 import { expandPaths, type BackupData, type BackupFiles, type BackupKey, type DataFile } from "../core/backup-data";
 import type { CredentialSource } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
@@ -71,35 +71,53 @@ const foldersTo = (root: string, file: DataFile) => {
 };
 
 /**
+ * The bytes of file `path` (relative, `/`-separated) in `root`: every folder on the way a plain folder and it a plain file,
+ * each named exactly so (never one a case-insensitive disk takes for it: M4), the file with one name and at most
+ * `MAX_DATA_FILE`, read through the descriptor it was checked on. Or why not.
+ */
+export function readPlainData(root: string, path: string): Buffer | "absent" | "not plain" | "linked" | "large" {
+  const segments = path.split("/");
+  let at = root;
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return "absent";
+  for (const [index, segment] of segments.entries()) {
+    let names: string[];
+    try { names = readdirSync(at); } catch { return "not plain"; }
+    if (!names.includes(segment)) return lstatSync(join(at, segment), { throwIfNoEntry: false }) ? "not plain" : "absent";
+    at = join(at, segment);
+    if (index < segments.length - 1 && !lstatSync(at).isDirectory()) return "not plain";
+  }
+  let fd: number;
+  // Non-blocking: a FIFO there can't hold the open; it is refused by its type below.
+  try { fd = openSync(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { return "not plain"; }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) return "not plain";
+    if (info.nlink !== 1) return "linked";
+    if (info.size > MAX_DATA_FILE) return "large";
+    // Read whole, at most one byte past the bound: one that grew meanwhile is refused, never cut short.
+    const buffer = Buffer.alloc(MAX_DATA_FILE + 1);
+    let length = 0;
+    for (let read; (read = readSync(fd, buffer, length, buffer.length - length, length)) > 0;) length += read;
+    return length > MAX_DATA_FILE ? "large" : buffer.subarray(0, length);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * The file `file` in `root` (a contributor's folder): a plain one with one name, in plain folders, at most
  * `MAX_DATA_FILE`, valid UTF-8, one its declaration accepts. Never follows a link, on either export or restore: read
  * through the descriptor it was checked on (never by its name again), so what is checked is what is carried.
  */
 export function readDataFile(contributor: FilesContributor, root: string, file: DataFile): string {
-  const path = join(root, file.path);
   const required = () => new HouseholdError(`${named(contributor, file)}: a plain dedicated ${last(file.path)} is required for backup`);
-  if (!foldersTo(root, file).every((folder) => lstatSync(folder, { throwIfNoEntry: false })?.isDirectory())) throw required();
-  let fd: number;
-  // Non-blocking: a FIFO there can't hold the open; it is refused by its type below.
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { throw required(); }
-  let bytes: Buffer;
-  try {
-    const info = fstatSync(fd);
-    if (!info.isFile()) throw required();
-    if (info.nlink !== 1) throw new HouseholdError(`${named(contributor, file)}: its ${last(file.path)} has more than one name (a hard link), so it is not carried`);
-    if (info.size > MAX_DATA_FILE) throw new HouseholdError(`${named(contributor, file)}: its ${last(file.path)} is larger than a backup carries`);
-    // Read whole, at most one byte past the bound: one that grew meanwhile is refused, never cut short.
-    const buffer = Buffer.alloc(MAX_DATA_FILE + 1);
-    let length = 0;
-    for (let read; (read = readSync(fd, buffer, length, buffer.length - length, length)) > 0;) length += read;
-    if (length > MAX_DATA_FILE) throw new HouseholdError(`${named(contributor, file)}: its ${last(file.path)} is larger than a backup carries`);
-    bytes = buffer.subarray(0, length);
-  } finally {
-    closeSync(fd);
-  }
+  const read = readPlainData(root, file.path);
+  if (read === "absent" || read === "not plain") throw required();
+  if (read === "linked") throw new HouseholdError(`${named(contributor, file)}: its ${last(file.path)} has more than one name (a hard link), so it is not carried`);
+  if (read === "large") throw new HouseholdError(`${named(contributor, file)}: its ${last(file.path)} is larger than a backup carries`);
   let content: string;
-  // Decoded as it is: bytes that are not UTF-8 are refused, never repaired into others.
-  try { content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { content = ""; }
+  // Decoded as it is: bytes that are not UTF-8 are refused, never repaired into others, and said as such (Opus m2).
+  try { content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(read); } catch { throw new HouseholdError(`${named(contributor, file)}: its ${last(file.path)} is not UTF-8 text, so it is not carried`); }
   if (!content || (contributor.data.accept && !contributor.data.accept(file.path, content, file.key))) {
     throw new HouseholdError(`${named(contributor, file)}: dedicated authentication does not match its configured account`);
   }
@@ -119,8 +137,6 @@ export function assertDataDestination(contributor: FilesContributor, root: strin
 
 /** A name of what a write or a restore is making beside `name` until it is whole: hidden, never a key's or a file's. */
 const stagingName = (name: string) => `.${name}.${randomBytes(4).toString("hex")}.restoring`;
-/** Whether `entry` is such a name of `name`'s (`stagingName`). */
-const stagingOf = (name: string, entry: string) => new RegExp(`^\\.${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]{8}\\.restoring$`).test(entry);
 
 /** Makes the folders from `root` to `folder` that are not there (0700), each added to `made` (outermost first), their parents synced. */
 function makeFolders(root: string, folder: string, made: string[]): void {
@@ -145,7 +161,8 @@ export function writeDataFile(root: string, file: DataFile, content: string, mad
   const temporary = join(dirname(path), stagingName(last(file.path)));
   try {
     writeNewSynced(temporary, content);
-    publishNoClobber(temporary, path);
+    linkNoClobber(temporary, path);
+    syncFolder(dirname(path));
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;
@@ -167,55 +184,50 @@ const isFolderTarget = ({ aside, files }: TargetFiles) => files.some(({ file }) 
 
 /**
  * Whether `target` in `root` holds exactly what it would be restored with already (a restore that published it and was
- * cut off before it said so): each file there, plain, with that text, and (a key's folder) nothing else in it.
+ * cut off before it said so): each file there read as a store reads it (exact names, a plain file with one name, through
+ * its descriptor: M4) with those very bytes, and (a key's folder) nothing else in it. Anything uncertain is no.
  */
 export function publishedAlready(root: string, target: TargetFiles): boolean {
-  const same = (path: string, content: string) => {
-    const info = lstatSync(path, { throwIfNoEntry: false });
-    return info?.isFile() === true && info.size === Buffer.byteLength(content) && readFileSync(path, "utf8") === content;
-  };
-  if (!isFolderTarget(target)) return target.files.every(({ file, content }) => same(join(root, file.path), content));
-  const folder = join(root, target.aside);
-  if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return false;
+  const same = (path: string, content: string) => { const there = readPlainData(root, path); return Buffer.isBuffer(there) && there.equals(Buffer.from(content, "utf8")); };
+  if (!target.files.every(({ file, content }) => same(file.path, content))) return false;
+  if (!isFolderTarget(target)) return true;
   const listed = (dir: string, within: string): string[] => readdirSync(dir).flatMap((name) => {
     const info = lstatSync(join(dir, name));
     return info.isDirectory() ? listed(join(dir, name), `${within}${name}/`) : [`${within}${name}`];
   });
   const expected = target.files.map(({ file }) => file.path.slice(target.aside.length + 1)).sort();
-  const there = listed(folder, "").sort();
-  return there.length === expected.length && there.every((name, at) => name === expected[at]) && target.files.every(({ file, content }) => same(join(root, file.path), content));
-}
-
-/** Removes what a restore cut off left being made beside `target` in `root` (`stagingName`): never a key's or a file's. */
-export function sweepStaged(root: string, target: TargetFiles): void {
-  const paths = isFolderTarget(target) ? [join(root, target.aside)] : target.files.map(({ file }) => join(root, file.path));
-  for (const path of paths) {
-    let names: string[];
-    try { names = readdirSync(dirname(path)); } catch { continue; }
-    for (const name of names.filter((entry) => stagingOf(basename(path), entry))) rmSync(join(dirname(path), name), { recursive: true, force: true });
-  }
+  const there = listed(join(root, target.aside), "").sort();
+  return there.length === expected.length && there.every((name, at) => name === expected[at]);
 }
 
 /** What a restore published: where, and which entry it is (its device and inode), so an undo removes only that. */
 export interface Published { path: string; dev: number; ino: number }
 
+/** A publication made ready under a hidden name (`staged`): where it goes (`path`), whether a folder, and its identity (kept by its rename or link). */
+export interface Staged { staged: string; path: string; folder: boolean; dev: number; ino: number }
+
 /**
- * Publishes `target` into `root` whole, never over anything there (`EEXIST`): a file as `writeDataFile` writes it; a key's
- * folder made beside it under a hidden name with all its files (each synced, the folders synced), then renamed into place
- * in one step, so a key's folder is there whole or not at all, whenever this dies. Folders it makes on the way are added
- * to `made`. Resolves to what it published.
+ * Makes `target`'s publication ready in `root`: a file written under a hidden name beside its own (synced), a key's
+ * folder made beside it under a hidden name with all its files (each synced, the folders synced). `onStage` is told
+ * each hidden name before it is made (a journal's). Folders it makes on the way are added to `made`. Nothing is at a
+ * name anyone reads yet.
  */
-export function publishTarget(root: string, target: TargetFiles, made: string[] = []): Published[] {
-  const identity = (path: string): Published => { const info = lstatSync(path); return { path, dev: info.dev, ino: info.ino }; };
+export function stageTarget(root: string, target: TargetFiles, made: string[] = [], onStage: (staged: string) => void = () => {}): Staged[] {
+  const identity = (staged: string, path: string, folder: boolean): Staged => { const info = lstatSync(staged); return { staged, path, folder, dev: info.dev, ino: info.ino }; };
   if (!isFolderTarget(target)) {
     return target.files.map(({ file, content }) => {
-      writeDataFile(root, file, content, made);
-      return identity(join(root, file.path));
+      const path = join(root, file.path);
+      makeFolders(root, dirname(path), made);
+      const temporary = join(dirname(path), stagingName(last(file.path)));
+      onStage(temporary);
+      try { writeNewSynced(temporary, content); } catch (error) { rmSync(temporary, { force: true }); throw error; }
+      return identity(temporary, path, false);
     });
   }
   const folder = join(root, target.aside);
   makeFolders(root, dirname(folder), made);
   const staged = join(dirname(folder), stagingName(basename(folder)));
+  onStage(staged);
   mkdirSync(staged, { mode: 0o700 });
   try {
     const inner: string[] = [];
@@ -226,16 +238,46 @@ export function publishTarget(root: string, target: TargetFiles, made: string[] 
     }
     for (const dir of [...inner].reverse()) syncFolder(dir);
     syncFolder(staged);
-    // Nothing there now under the key's mutex and the parked store's lock (or with Household stopped): a name that came
-    // meanwhile refuses. The rename would take an empty folder's place; anything in one refuses it.
-    if (lstatSync(folder, { throwIfNoEntry: false })) throw Object.assign(new Error(`${folder} exists`), { code: "EEXIST" });
-    renameSync(staged, folder);
   } catch (error) {
     rmSync(staged, { recursive: true, force: true });
     throw error;
   }
-  syncFolder(dirname(folder));
-  return [identity(folder)];
+  return [identity(staged, folder, true)];
+}
+
+/**
+ * Puts a staged publication under its name, never over anything there (`EEXIST`): a folder in one rename (nothing there
+ * under the key's mutex and the parked store's lock, or with Household stopped: a name that came meanwhile refuses; the
+ * rename would take an empty folder's place, anything in one refuses it), a file by a hard link (where the file system
+ * has none: refused, never a check and a replacing rename). Its folder is synced by the caller.
+ */
+export function commitStaged(each: Staged): void {
+  if (each.folder) {
+    if (lstatSync(each.path, { throwIfNoEntry: false })) throw Object.assign(new Error(`${each.path} exists`), { code: "EEXIST" });
+    renameSync(each.staged, each.path);
+    return;
+  }
+  linkNoClobber(each.staged, each.path);
+}
+
+/**
+ * Publishes `target` into `root` whole, never over anything there (`stageTarget`, then `commitStaged`, each folder synced):
+ * a key's folder is there whole or not at all, whenever this dies. Resolves to what it published.
+ */
+export function publishTarget(root: string, target: TargetFiles, made: string[] = []): Published[] {
+  const staged = stageTarget(root, target, made);
+  const published: Published[] = [];
+  try {
+    for (const each of staged) {
+      commitStaged(each);
+      published.push({ path: each.path, dev: each.dev, ino: each.ino });
+      syncFolder(dirname(each.path));
+    }
+  } catch (error) {
+    for (const each of staged) rmSync(each.staged, { recursive: true, force: true });
+    throw error;
+  }
+  return published;
 }
 
 /** Removes what `publishTarget` published, only while it is still that entry (another's since is left as it is). */
