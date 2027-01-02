@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import { metaAccount, type SigninFacts } from "../core/signin-facts";
 import { listPlainFolder, RenamedNotSynced, sha256Hex, type PlainFolderSeams } from "../infra/plain-folder";
-import { CANDIDATE, DESCRIPTOR, KeyFolder, parseDescriptor, parseVerdict, VERDICT, type CandidateDescriptor, type CandidateVerdict } from "../infra/signin-folders";
+import { CANDIDATE, DESCRIPTOR, KeyFolder, parseDescriptor, parseReserveNote, parseVerdict, RESERVE, RESERVE_NOTE, VERDICT, type CandidateDescriptor, type CandidateVerdict } from "../infra/signin-folders";
 import type { SigninFences } from "./signin-fences";
 import type { Life, SigninLives } from "./signin-lives";
 
@@ -666,6 +666,8 @@ export class SigninKeys {
       }
       this.notePending(source, key, undefined);
       this.deps.lives.bump(source, key, null);
+      // A copy fallen back to that has renewed: its reserve's note is done with (best effort: a note alone holds nothing).
+      try { if ((await this.reserveOf(def, folder)) === "used") { await folder.remove([RESERVE, RESERVE_NOTE]); await folder.remove([RESERVE]); } } catch { /* tried again at the next promotion */ }
       try {
         await this.seam("promote:descriptor", key);
         await folder.remove([CANDIDATE, DESCRIPTOR]);
@@ -727,6 +729,124 @@ export class SigninKeys {
       this.notePending(source, key, undefined);
       this.deps.lives.bump(source, key, "diverged");
     });
+  }
+
+  /** What key `key` keeps aside (`reserveOf`), for its life `life`. */
+  async kept(source: string, key: string, life: string): Promise<ReserveState> {
+    const def = this.need(source);
+    if (!this.alive(source, key, life)) throw new StoreRevoked(key);
+    return this.reserveOf(def, this.folder(def, key));
+  }
+
+  /**
+   * The copy a key keeps aside (round 1, ChatGPT's rule 3): none; `ready`, its copy there as its note says; `used`, fallen
+   * back to (its note alone, or its copy gone); `failed`, that copy refused too. A copy without its note is nothing decided.
+   */
+  async reserveOf(def: SigninStoreDef, folder: KeyFolder): Promise<ReserveState> {
+    if ((await folder.kind([RESERVE])) === "absent") return undefined;
+    const noteRead = await folder.read([RESERVE, RESERVE_NOTE]);
+    const note = noteRead ? parseReserveNote(noteRead.text) : undefined;
+    if (!note) return undefined;
+    if (note.failed) return "failed";
+    if (note.used) return "used";
+    const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
+    const copy = await folder.read([RESERVE, def.facts.canonical], spec.maxBytes);
+    return copy && copy.digest === note.copy ? "ready" : "used";
+  }
+
+  /**
+   * A contested candidate decided without a provider's check (round 1, ChatGPT's rule 3): the copy `pick`ed is the key's
+   * (`candidate`: renamed over the outside copy; `outside`: the candidate taken out), the other kept aside in the key's
+   * reserve first, never deleted. Refused while the key keeps another copy aside already (or one refused).
+   */
+  async choose(source: string, key: string, life: string, digest: string, pick: "outside" | "candidate", lease: unknown): Promise<void> {
+    const def = this.need(source);
+    const holder = this.holding(source, key, lease, life);
+    if (!holder || (holder.kind === "verify" && holder.candidate !== digest)) throw new HouseholdError(`key '${key}': a contested candidate is decided under its exchange's or its verify lease only`);
+    if (pick !== "outside" && pick !== "candidate") throw new HouseholdError(`key '${key}': a contested candidate is decided for the outside copy or the candidate`);
+    const guard = () => { if (!this.alive(source, key, life) || !this.holding(source, key, lease, life)) throw new StoreRevoked(key); };
+    await this.issued(source, key, () => this.locked(source, key, async () => {
+      guard();
+      const folder = this.folder(def, key, guard);
+      const found = await this.quarantine(def, folder);
+      const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
+      const live = await folder.read([def.facts.canonical], spec.maxBytes);
+      if (!found.descriptor || !found.candidate || found.descriptor.candidate !== digest || found.candidate.digest !== digest || !found.descriptor.contested) throw new HouseholdError(`key '${key}': that is not a contested candidate waiting`);
+      if (found.verdict?.candidate === digest) throw new HouseholdError(`key '${key}': that candidate was found another account's`);
+      if (!live || live.digest !== found.descriptor.base) throw new HouseholdError(`key '${key}': its sign-in changed since the candidate: nothing decided`);
+      const kept = await this.reserveOf(def, folder);
+      if (kept === "ready" || kept === "failed") throw new HouseholdError(`key '${key}': it keeps another copy aside already: nothing decided`);
+      const account = found.descriptor.account;
+      const chosen = pick === "candidate" ? found.candidate.text : live.text;
+      const metaSpec = def.facts.files.find((each) => each.name === def.facts.meta.file)!;
+      const meta = def.facts.meta.file === def.facts.canonical ? chosen : (await folder.read([def.facts.meta.file], metaSpec.maxBytes))?.text;
+      if (metaAccount(def.facts, meta) !== account || (await this.completeSignin(def, folder, chosen, account)) === false) throw new HouseholdError(`key '${key}': that copy is no sign-in of its account: nothing decided`);
+      const other = pick === "candidate" ? live : found.candidate;
+      const landed = async (write: () => Promise<unknown>) => { try { await write(); } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; } };
+      // The other copy kept aside first, its note after it: a crash before the note leaves the contest to decide again.
+      await this.seam("choose:reserve", key);
+      await landed(() => folder.write([RESERVE, def.facts.canonical], other.text));
+      await landed(() => folder.write([RESERVE, RESERVE_NOTE], JSON.stringify({ v: 1, copy: other.digest, account })));
+      await this.seam("choose:swap", key);
+      if (pick === "candidate") await landed(() => folder.replace([CANDIDATE, def.facts.canonical], [def.facts.canonical], { source: digest, destination: live.digest, max: spec.maxBytes }));
+      else await folder.remove([CANDIDATE, def.facts.canonical]);
+      this.notePending(source, key, undefined);
+      this.deps.lives.bump(source, key, null);
+      try {
+        await folder.remove([CANDIDATE, VERDICT]);
+        await folder.remove([CANDIDATE, DESCRIPTOR]);
+        await folder.remove([CANDIDATE]);
+      } catch {
+        this.state(source, key).dirty = true;
+        this.resolveLater(def, key);
+      }
+    }));
+  }
+
+  /**
+   * The key's canonical copy refused at the provider (a renewal whose exchange completed with nothing rotated): the copy
+   * kept aside takes its place, once (its note says `used`). False when there is none ready (or a candidate waits).
+   */
+  async fallBack(source: string, key: string, life: string, lease: unknown): Promise<boolean> {
+    const def = this.need(source);
+    if (!this.holding(source, key, lease, life)) throw new HouseholdError(`key '${key}': a fallback is made under its renewal's lease only`);
+    const guard = () => { if (!this.alive(source, key, life) || !this.holding(source, key, lease, life)) throw new StoreRevoked(key); };
+    let done = false;
+    await this.issued(source, key, () => this.locked(source, key, async () => {
+      guard();
+      const folder = this.folder(def, key, guard);
+      if ((await folder.kind([CANDIDATE])) !== "absent" || (await this.reserveOf(def, folder)) !== "ready") return;
+      const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
+      const note = parseReserveNote((await folder.read([RESERVE, RESERVE_NOTE]))!.text)!;
+      const copy = await folder.read([RESERVE, def.facts.canonical], spec.maxBytes);
+      // Only a sign-in of the key's own account (the marker's now, the note's then) ever takes the place.
+      const account = this.deps.lives.of(source, key)!.marker.slice(def.facts.marker.prefix.length);
+      if (!copy || note.account !== account || !(await this.completeSignin(def, folder, copy.text, account))) return;
+      const live = await folder.read([def.facts.canonical], spec.maxBytes);
+      await this.seam("fallback:swap", key);
+      try {
+        await folder.replace([RESERVE, def.facts.canonical], [def.facts.canonical], { source: note.copy, destination: live ? live.digest : "absent", max: spec.maxBytes });
+      } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; }
+      this.deps.lives.bump(source, key, null);
+      done = true;
+      try { await folder.write([RESERVE, RESERVE_NOTE], JSON.stringify({ ...note, used: true })); } catch { /* its copy gone: read as used */ }
+    }));
+    return done;
+  }
+
+  /** The copy fallen back to refused at the provider too: the key withheld (`diverged`), kept so across restarts. */
+  async reserveFailed(source: string, key: string, life: string, lease: unknown): Promise<void> {
+    const def = this.need(source);
+    if (!this.holding(source, key, lease, life)) throw new HouseholdError(`key '${key}': a refused fallback is said under its renewal's lease only`);
+    const guard = () => { if (!this.alive(source, key, life) || !this.holding(source, key, lease, life)) throw new StoreRevoked(key); };
+    await this.issued(source, key, () => this.locked(source, key, async () => {
+      guard();
+      const folder = this.folder(def, key, guard);
+      if ((await this.reserveOf(def, folder)) !== "used") throw new HouseholdError(`key '${key}': it has fallen back to no copy kept aside`);
+      const note = parseReserveNote((await folder.read([RESERVE, RESERVE_NOTE]))!.text)!;
+      await folder.write([RESERVE, RESERVE_NOTE], JSON.stringify({ ...note, used: true, failed: true }));
+      this.deps.lives.bump(source, key, "diverged");
+    }));
   }
 
   /**
@@ -821,6 +941,9 @@ export function fresherThan(facts: Pick<SigninFacts, "times">, candidate: string
  * (a newer sign-in from outside, or an older backup): neither goes before both are verified.
  */
 export type CandidateRelation = "unusable" | "redundant" | "rebase" | "contested";
+
+/** What a key keeps aside (`SigninKeys.reserveOf`). */
+export type ReserveState = "ready" | "used" | "failed" | undefined;
 
 /** The digest of the credential canonical file `text` carries (`SigninFacts.credential`), or undefined. */
 export function credentialDigest(facts: Pick<SigninFacts, "credential">, text: string): string | undefined {

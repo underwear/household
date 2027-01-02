@@ -656,3 +656,100 @@ test("round 1 (Opus m5): no reminder times for a key held back for anything but 
   const foreign = await timesOf(r.dir);
   expect([foreign.withheld, foreign.times]).toEqual(["foreign", undefined]);
 });
+
+// ---- round 1, ChatGPT's rule 3: the copy issued later used, the other kept aside for one fallback ------------------
+
+/** A contested candidate on key `k` (ChatGPT): the rig, the life, both copies. */
+async function contested() {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const dir = join(r.root, "k");
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const old = storeAt(now, -30, -24, "refresh-r1");
+  writeFileSync(join(dir, "auth.json"), old, { mode: 0o600 });
+  await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+  await reconcileLives(r);
+  const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, old);
+  const outside = storeAt(now, -1, 200, "refresh-outside");
+  writeFileSync(join(dir, "auth.json"), outside);
+  const candidate = storeAt(now, -2, 100, "refresh-r2");
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, candidate, lease)).toBe("contested");
+  return { r, id, lease, outside, candidate, dir };
+}
+
+for (const pick of ["outside", "candidate"] as const) {
+  test(`round 1 rule 3 (ChatGPT): a contested candidate decided for the ${pick} copy: that copy served, the other kept aside in the key's reserve, never deleted, kept across a restart`, async () => {
+    const { sha256Hex } = await import("../../src/infra/plain-folder");
+    const { r, id, lease, outside, candidate, dir } = await contested();
+    await r.keys.choose(CODEX_FACTS.id, "k", id, sha256Hex(candidate), pick, lease);
+    lease.end();
+    const used = pick === "outside" ? outside : candidate, aside = pick === "outside" ? candidate : outside;
+    expect(readFileSync(join(dir, "auth.json"), "utf8")).toBe(used);
+    expect(readFileSync(join(dir, ".household-reserve", "auth.json"), "utf8")).toBe(aside);
+    expect([r.lives.of(CODEX_FACTS.id, "k")!.withheld, await r.keys.kept(CODEX_FACTS.id, "k", id)]).toEqual([undefined, "ready"]);
+    expect(Object.keys(folderOf(r.root, "k")).some((name) => name.startsWith(".household-candidate"))).toBe(false);
+    const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+    await next.commits.recover(next.def);
+    await reconcileLives(next);
+    const life = next.lives.of(CODEX_FACTS.id, "k")!;
+    expect([life.withheld, await next.keys.kept(CODEX_FACTS.id, "k", life.id), readFileSync(join(dir, "auth.json"), "utf8") === used]).toEqual([undefined, "ready", true]);
+  });
+}
+
+test("round 1 rule 3 (ChatGPT fallback): the copy in use refused falls back once to the copy kept aside; that one refused too holds the key back (diverged) across restarts; a renewal of the fallen-back copy clears the reserve", async () => {
+  const { sha256Hex } = await import("../../src/infra/plain-folder");
+  const { r, id, lease, outside, candidate, dir } = await contested();
+  await r.keys.choose(CODEX_FACTS.id, "k", id, sha256Hex(candidate), "outside", lease);
+  lease.end();
+  // The outside copy refused at its next renewal: the candidate kept aside takes its place, once.
+  const second = dispatched(r, "k", id, outside);
+  expect(await r.keys.fallBack(CODEX_FACTS.id, "k", id, second)).toBe(true);
+  expect(readFileSync(join(dir, "auth.json"), "utf8")).toBe(candidate);
+  expect(await r.keys.kept(CODEX_FACTS.id, "k", id)).toBe("used");
+  expect(await r.keys.fallBack(CODEX_FACTS.id, "k", id, second)).toBe(false);
+  second.end();
+  // Refused too: held back, and so after a restart.
+  const third = dispatched(r, "k", id, candidate);
+  await r.keys.reserveFailed(CODEX_FACTS.id, "k", id, third);
+  third.end();
+  expect(r.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("diverged");
+  const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+  await next.commits.recover(next.def);
+  await reconcileLives(next);
+  expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("diverged");
+  // Another run: the fallen-back copy renews instead, and the reserve's note goes with its promotion.
+  const again = await contested();
+  await again.r.keys.choose(CODEX_FACTS.id, "k", again.id, sha256Hex(again.candidate), "outside", again.lease);
+  again.lease.end();
+  const swap = dispatched(again.r, "k", again.id, again.outside);
+  expect(await again.r.keys.fallBack(CODEX_FACTS.id, "k", again.id, swap)).toBe(true);
+  swap.end();
+  const renew = dispatched(again.r, "k", again.id, again.candidate);
+  const renewed = storeAt(Date.now(), 0, 240, "refresh-r3");
+  expect(await again.r.keys.writeCandidate(CODEX_FACTS.id, "k", again.id, renewed, renew)).toBeUndefined();
+  await again.r.keys.promote(CODEX_FACTS.id, "k", again.id, sha256Hex(renewed), { account: ACCOUNT }, renew);
+  renew.end();
+  expect([await again.r.keys.kept(CODEX_FACTS.id, "k", again.id), readFileSync(join(again.dir, "auth.json"), "utf8") === renewed]).toEqual([undefined, true]);
+});
+
+test("round 1 rule 3 (ChatGPT): a second contest never overwrites a copy kept aside (refused: the key held instead); a copy kept aside of another account never takes the key's place", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const { sha256Hex } = await import("../../src/infra/plain-folder");
+  const { r, id, lease, candidate, dir } = await contested();
+  await r.keys.choose(CODEX_FACTS.id, "k", id, sha256Hex(candidate), "outside", lease);
+  lease.end();
+  // A copy kept aside that names another account (put there by hand): no fallback to it.
+  writeFileSync(join(dir, ".household-reserve", "auth.json"), storeText({ expiresAt: Date.now() + DAY, account: "someone-else" }));
+  writeFileSync(join(dir, ".household-reserve", "reserve.json"), JSON.stringify({ v: 1, copy: sha256Hex(readFileSync(join(dir, ".household-reserve", "auth.json"), "utf8")), account: ACCOUNT }));
+  const live = readFileSync(join(dir, "auth.json"), "utf8");
+  const swap = dispatched(r, "k", id, live);
+  expect(await r.keys.fallBack(CODEX_FACTS.id, "k", id, swap)).toBe(false);
+  expect(readFileSync(join(dir, "auth.json"), "utf8")).toBe(live);
+  // Another contest while a copy is kept aside: refused.
+  writeFileSync(join(dir, "auth.json"), storeAt(Date.now(), -1, 300, "refresh-another"));
+  const rotated = storeAt(Date.now(), -1, 100, "refresh-r9");
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, rotated, swap)).toBe("contested");
+  await expect(r.keys.choose(CODEX_FACTS.id, "k", id, sha256Hex(rotated), "candidate", swap)).rejects.toThrow("keeps another copy aside");
+  swap.end();
+});

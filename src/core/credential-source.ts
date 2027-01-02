@@ -104,7 +104,7 @@ export function withheldWords(state: SigninWithheld, again: string): string {
     case "foreign": return `a renewal came back signed in to another account: it is kept aside and never used. Sign in again (${again}), or remove the key`;
     case "mismatch": return `its sign-in data doesn't match the key: sign in again (${again})`;
     case "incomplete": return `a crash left its sign-in data unfinished: sign in again (${again}), or remove the key`;
-    case "diverged": return `another copy of this sign-in was saved outside Household while it renewed it, and Household couldn't confirm which of the two still works: both are kept and neither is used (checked again at the next start). Sign in again to be sure (${again}), or remove the key`;
+    case "diverged": return `another sign-in was saved for this key outside Household, and Household couldn't confirm that either of the two still works: both are kept and neither is used. Sign in again to be sure (${again}), or remove the key`;
     case "stuck": return `its sign-in data couldn't be checked as Household started: restart Household to check it again, or sign in again (${again}), or remove the key`;
   }
 }

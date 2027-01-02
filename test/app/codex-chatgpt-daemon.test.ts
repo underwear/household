@@ -346,19 +346,20 @@ for (const fault of ["exchange", "marker", "store"] as const) {
   }, 60_000);
 }
 
-test("H3 (GPT outside, round 1): another sign-in saved from outside while the exchange runs is kept and the rotation kept beside it (contested): the key held back in one message, nothing of either lost", async () => {
+test("H3 (GPT outside, round 1): another sign-in saved from outside while the exchange runs, issued later, is used and served; the rotation is kept aside (never deleted), said once", async () => {
   const f = await householdFixture();
   const { daemon, codex, gate, rotated } = await renewalRig(f);
   try {
     await waitFor(() => codex.inExchange, 10_000);
-    const outside = storeText({ expiresAt: Date.now() + 9 * DAY, issuedAt: Date.now(), refresh: "refresh-outside-fake" });
+    const outside = storeText({ expiresAt: Date.now() + 9 * DAY, issuedAt: Date.now() + 60_000, refresh: "refresh-outside-fake" });
     writeFileSync(storeFile(f, "k"), outside);
     gate.resolve();
-    await waitFor(() => f.lines.some((line) => line.includes("another sign-in was saved for it outside Household while it was renewed")), 20_000);
+    await waitFor(() => f.lines.some((line) => line.includes("Household uses the one issued later (the one saved outside)")), 20_000);
     await waitFor(() => utilitiesGone(f), 10_000);
     expect(readFileSync(storeFile(f, "k"), "utf8")).toBe(outside);
-    expect(readFileSync(storeFile(f, "k", ".household-candidate", "auth.json"), "utf8")).toBe(rotated);
-    expect(f.lines.filter((line) => line.includes("unusable") || line.includes("discarded"))).toEqual([]);
+    expect(readFileSync(storeFile(f, "k", ".household-reserve", "auth.json"), "utf8")).toBe(rotated);
+    expect(existsSync(storeFile(f, "k", ".household-candidate"))).toBe(false);
+    expect(f.lines.filter((line) => line.includes("unusable") || line.includes("discarded") || line.includes("can't confirm"))).toEqual([]);
     expect(f.lines.join("\n")).not.toContain("refresh-rotated-fake");
   } finally { gate.resolve(); await daemon.stop(); }
 }, 60_000);

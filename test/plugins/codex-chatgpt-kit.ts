@@ -157,7 +157,7 @@ export class FakeStore implements PluginSigninStore {
   constructor(key: string, text: string | undefined, account = ACCOUNT) { this.key = key; this.account = account; if (text !== undefined) this.text = text; }
 
   current(): boolean { return this.life; }
-  withheld() { return !this.life ? undefined : this.heldBoth ? "diverged" as const : this.verdict ? "foreign" as const : this.candidateText !== undefined ? "pending" as const : this.withheldAs; }
+  withheld() { return !this.life ? undefined : this.heldBoth || this.keptState === "failed" ? "diverged" as const : this.verdict ? "foreign" as const : this.candidateText !== undefined ? "pending" as const : this.withheldAs; }
   /** The live copy a contested candidate waits beside (round 1). */
   outside?: string;
   heldBoth = false;
@@ -215,10 +215,31 @@ export class FakeStore implements PluginSigninStore {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || verified.account !== this.account) throw new Error("not promoted");
     if (this.outside !== undefined && verified.outside !== "unverified") throw new Error("contested: not promoted");
     this.text = this.candidateText; this.candidateText = undefined; this.rev++; this.promoted++;
+    if (this.keptState === "used") { delete this.keptState; delete this.kept; }
   }
   async keepOutside(d: string, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || this.outside === undefined) throw new Error("not set aside");
     this.text = this.outside; this.candidateText = undefined; delete this.outside; this.rev++;
+  }
+  /** The copy kept aside by a contest decided by issuance (round 1), and its state. */
+  kept?: string;
+  keptState?: "ready" | "used" | "failed";
+  chosen?: "outside" | "candidate";
+  async choose(d: string, pick: "outside" | "candidate", lease: Lease) {
+    if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || this.outside === undefined) throw new Error("not decided");
+    if (this.keptState === "ready" || this.keptState === "failed") throw new Error("keeps another copy aside");
+    if (pick === "candidate") { this.kept = this.outside; this.text = this.candidateText; } else { this.kept = this.candidateText; this.text = this.outside; }
+    this.keptState = "ready"; this.chosen = pick; this.candidateText = undefined; delete this.outside; this.rev++;
+  }
+  async reserve() { return this.keptState; }
+  async fallBack(lease: Lease) {
+    if (!this.holds(lease) || this.keptState !== "ready" || this.kept === undefined) return false;
+    this.text = this.kept; this.keptState = "used"; this.rev++;
+    return true;
+  }
+  async reserveFailed(lease: Lease) {
+    if (!this.holds(lease) || this.keptState !== "used") throw new Error("nothing fallen back to");
+    this.keptState = "failed"; this.rev++;
   }
   async holdBoth(d: string, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d) throw new Error("not held");

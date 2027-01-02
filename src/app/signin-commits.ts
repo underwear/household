@@ -401,6 +401,8 @@ export class SigninCommits {
     const account = key.marker.slice(facts.marker.prefix.length);
     // A stage left is unresolved evidence, unless it is proven empty (a completed add's folder whose cleanup failed: #6).
     if ((await folder.kind([STAGE])) !== "absent" && !(await this.emptyStage(def, key.key))) return "incomplete";
+    // The copy kept aside refused too after the chosen one was (round 1): held back until signed in again.
+    if ((await this.keys.reserveOf(def, folder)) === "failed") return "diverged";
     if ((await folder.kind([CANDIDATE])) !== "absent") {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";

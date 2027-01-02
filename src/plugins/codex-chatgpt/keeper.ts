@@ -184,6 +184,18 @@ export async function vmCleanup(vm: PluginUtilityVm, lease: Lease, folder: strin
   try { return (await vm.exec(["rm", "-rf", folder], undefined, 10_000, lease)).ok; } catch { return false; }
 }
 
+/**
+ * Which of two stores of `account` had its tokens issued later, by their own claims: the access tokens' `iat` when both
+ * have one, else their `exp`; undefined when either isn't a store of that account, or they are equal.
+ */
+export function issuedLater(outside: string, candidate: string, account: string): "outside" | "candidate" | undefined {
+  const a = storeOfAccountId(outside, account), b = storeOfAccountId(candidate, account);
+  if (!a || !b) return undefined;
+  const [x, y] = a.issuedAt !== undefined && b.issuedAt !== undefined ? [a.issuedAt, b.issuedAt] : [a.expiresAt, b.expiresAt];
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x === y) return undefined;
+  return x > y ? "outside" : "candidate";
+}
+
 // ---- the keepers and the worker -----------------------------------------------------------------------------------------
 
 /** How a renewal or verification ended. */
@@ -414,7 +426,14 @@ export class ChatgptKeeper {
       }
       if (withheld === "foreign") { this.ended(gen, ref, `ChatGPT sign-in '${name}' was renewed for another account: it is kept aside and never used; sign in again (${again})`); return; }
       if (withheld === "incomplete") { this.ended(gen, ref, `ChatGPT sign-in '${name}': a crash or an older release left its sign-in data unfinished; its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`); return; }
-      if (withheld === "diverged") { this.ended(gen, ref, `ChatGPT sign-in '${name}': another sign-in was saved for it outside Household while it was renewed, and Household can't confirm which of the two still works: both are kept, and its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`); return; }
+      if (withheld === "diverged") {
+        // The two copies refused in turn (round 1's fallback), or two it couldn't tell apart: each said as it is.
+        const refused = (await store.reserve().catch(() => undefined)) === "failed";
+        this.ended(gen, ref, refused
+          ? `ChatGPT sign-in '${name}': ChatGPT refused its sign-in and then the other sign-in Household kept aside for it; its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`
+          : `ChatGPT sign-in '${name}': another sign-in was saved for it outside Household while it was renewed, and Household can't confirm which of the two still works: both are kept, and its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`);
+        return;
+      }
       if (withheld !== undefined) { this.ended(gen, ref, `ChatGPT sign-in '${name}': its sign-in data doesn't match the key; its bots get no answers from ChatGPT until it is signed in again (${again})`); return; }
       const read = await store.read("auth.json");
       if (gen.stopped) return;
@@ -708,6 +727,18 @@ export class ChatgptKeeper {
     if (outcome.readBack === undefined) {
       // Its key removed meanwhile (its life revoked while the run is on): nothing to say of a rotation it can't keep.
       if (!this.leaseMayWrite(store, lease) && this.revoked(store)) return { outcome: "gone" };
+      // Refused for certain (the exchange completed, nothing rotated): a copy kept aside by a contest takes its place once
+      // and is renewed next; the one fallen back to refused too holds the key back (round 1).
+      if (!outcome.uncertain && this.leaseMayWrite(store, lease)) {
+        const kept = await store.reserve().catch(() => undefined);
+        if (kept === "ready" && (await store.fallBack(lease).catch(() => false))) {
+          this.log("warn", `ChatGPT sign-in '${ref.key}': its renewal was refused; Household switched to the other sign-in it kept aside and renews that one now`);
+          return { outcome: "changed" };
+        }
+        if (kept === "used") {
+          try { await store.reserveFailed(lease); return { outcome: "held" }; } catch { /* said as a failure below */ }
+        }
+      }
       return { outcome: "failed", usable: usable(), ...(outcome.uncertain ? { why: "uncertain" as const } : {}) };
     }
     // The old refresh token is spent from here: the rotated store goes into quarantine at once, the same bytes tried
@@ -733,12 +764,9 @@ export class ChatgptKeeper {
         return { outcome: "changed" };
       }
       if (wrote === "contested") {
-        // Another sign-in (a refresh token of its own) saved from outside while it exchanged: both kept. ChatGPT's check is
-        // by the tokens' own claims, which can't tell which of the two still works: held back, said once by the next look
-        // (its `diverged` words), checked again at the next start.
-        const digest = digestOf(text);
-        try { await store.holdBoth(digest, lease); } catch { return { outcome: store.current() ? "pending" : "gone" }; }
-        return { outcome: "held" };
+        // Another sign-in (a refresh token of its own) saved from outside while it exchanged: decided by issuance (`contest`).
+        const outside = (await store.candidate().catch(() => undefined))?.outside;
+        return this.contest(ref, store, lease, { text, digest: digestOf(text) }, outside);
       }
       if (wrote === "conflict") {
         // H-A: its store turned into no sign-in of the key (half a file, another account's) while it exchanged: the
@@ -774,6 +802,24 @@ export class ChatgptKeeper {
   }
 
   /**
+   * A contested candidate (round 1: another sign-in beside it with a refresh token of its own). ChatGPT's check reads only
+   * the claims, which can't tell which still works, so the copy whose tokens were issued later is used, by the two
+   * files' own claims (never this computer's clock), and the other kept aside for one fallback (never deleted); claims
+   * that can't be read or are equal hold both (`diverged`). One line says which.
+   */
+  private async contest(ref: KeyRef, store: PluginSigninStore, lease: Lease, candidate: { text: string; digest: string }, outside: string | undefined): Promise<Result> {
+    const pick = outside === undefined ? undefined : issuedLater(outside, candidate.text, store.account);
+    try {
+      if (pick === undefined) { await store.holdBoth(candidate.digest, lease); return { outcome: "held" }; }
+      await store.choose(candidate.digest, pick, lease);
+    } catch {
+      return { outcome: store.current() ? "pending" : "gone" };
+    }
+    this.log("info", `ChatGPT sign-in '${ref.key}': another sign-in was saved for it outside Household; Household uses the one issued later (${pick === "outside" ? "the one saved outside" : "its own renewal"}) and keeps the other aside in case that one is refused`);
+    return { outcome: "changed" };
+  }
+
+  /**
    * A candidate left waiting (a cut renewal), decided by its claims under a verify-only lease: no VM, no command. None
    * readable while the key is still pending is a check that couldn't decide (it backs off: Opus M1).
    */
@@ -788,11 +834,10 @@ export class ChatgptKeeper {
     const lease = store.verifyLease(`check of ChatGPT sign-in ${ref.key}`);
     if (!lease) return { outcome: store.current() ? "failed" : "gone" };
     try {
-      // Contested by another sign-in beside it (round 1): no check here can tell which still works (claims only): held.
+      // Contested by another sign-in beside it (round 1): decided by issuance (`contest`).
       if (candidate.outside !== undefined) {
         this.mark(ref, candidate.outside);
-        try { await store.holdBoth(candidate.digest, lease); } catch { return { outcome: store.current() ? "pending" : "gone" }; }
-        return { outcome: "held" };
+        return await this.contest(ref, store, lease, candidate, candidate.outside);
       }
       return await this.decide(store, lease, candidate.text, candidate.digest, false);
     } finally { lease.end(); }
