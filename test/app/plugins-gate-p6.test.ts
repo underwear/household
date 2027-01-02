@@ -450,7 +450,9 @@ test("A held scout's restart is told even when the reload that started it fails 
       if (!failed && g.runtime.containers.get(VM(run))?.state === "running") { failed = true; throw new Error("inventory unreadable"); }
       return await refresh();
     };
-    await g.turn("codex-chatgpt", true);
+    // The enable's own reload may be the one that fails: then its answer says so (an internal error), nothing else.
+    const enabled = await g.turn("codex-chatgpt", true).then(() => "ok", (error: unknown) => String(error));
+    expect(enabled === "ok" || enabled.includes("turning codex-chatgpt on answered 500")).toBe(true);
     await waitFor(() => failed, 15_000);
     // A later reload (the one after a failure, or the owner's) adopts it as it runs, and tells what its restart lost.
     await g.reload();
