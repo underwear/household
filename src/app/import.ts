@@ -3,7 +3,7 @@ import type { Household } from "../core/household";
 import { z } from "zod";
 import { HostHomeStorage } from "../infra/home-storage";
 import { houseSkillsRoot } from "../infra/house-skills";
-import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { statfsSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { installKeyFile, installKeyProblem } from "../infra/secrets";
@@ -29,6 +29,7 @@ import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import { dropStaging, newStaging, readImportIdentity, writeImportIdentity, type BackupLock, type ImportPhase } from "../infra/backup-lock";
 import { holdFileLock } from "../infra/file-lock";
+import { syncFile, syncFolder, writeNewSynced } from "../infra/durable-files";
 import { approvalRunFile } from "../infra/approval-store";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { createHash, randomBytes } from "node:crypto";
@@ -640,6 +641,9 @@ async function importHeld(
       mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
       copyFileSync(database, paths.database);
       chmodSync(paths.database, 0o600);
+      // On disk before it is recorded written (Opus m4): a crash never leaves an empty database with the lock cleared.
+      syncFile(paths.database);
+      syncFolder(paths.stateDir);
       done("written", paths.database);
       restored.push("database");
       log(`database: ${paths.database} (schema ${schema})`);
@@ -648,13 +652,15 @@ async function importHeld(
       rmSync(approvalRunFile(paths.stateDir), { force: true });
       if (ca.length > 0) {
         mkdirSync(paths.tlsDir, { mode: 0o700 });
-        for (const name of ca) writeFileSync(join(paths.tlsDir, name), readFileSync(join(tls.dir, name)), { mode: 0o600, flag: "wx" });
+        for (const name of ca) writeNewSynced(join(paths.tlsDir, name), readFileSync(join(tls.dir, name)));
+        syncFolder(paths.tlsDir);
         done("written", paths.tlsDir);
         restored.push("tls"); // the same CA: pets keep trusting it
         log(`tls: ${paths.tlsDir}`);
       }
       if (key) {
-        writeFileSync(installKeyFile(paths.stateDir), readFileSync(key), { mode: 0o600, flag: "wx" });
+        writeNewSynced(installKeyFile(paths.stateDir), readFileSync(key));
+        syncFolder(paths.stateDir);
         done("written", installKeyFile(paths.stateDir));
         restored.push("install key");
         log(`${BACKUP.installKey}: this install's key`);

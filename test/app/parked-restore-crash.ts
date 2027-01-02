@@ -1,5 +1,5 @@
 // Restores a parked entry and dies (exit 9) at a chosen point, or meets an injected failure (backup-hardening.test.ts):
-// - `write`: at the first write of a restored file's bytes;
+// - `write`: at the first write of a restored file's bytes (staged);
 // - `first-key`: right after the first key's folder is renamed into place (the entry's others not yet);
 // - `published`: every key in place, as the journal would say so;
 // - `completed`: the journal says so, at the first change of the parked data (the entry's drop);
@@ -22,10 +22,10 @@ const real = { ...fs };
 const journal = (path: fs.PathLike) => basename(String(path)).includes(".restoring.json");
 mock.module("node:fs", () => ({
   ...real,
-  // A file opened outside the state dir (the sign-in store's): its first write dies.
+  // A file a restore stages (in the sign-in store): its first write dies.
   openSync: (path: fs.PathLike, flags?: fs.OpenMode, permissions?: fs.Mode) => {
     const fd = real.openSync(path, flags ?? "r", permissions);
-    if (mode === "write" && !String(path).startsWith(stateDir!)) outside.add(fd);
+    if (mode === "write" && /\.restoring(\/|$)/.test(String(path))) outside.add(fd);
     if (real.lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) folders.add(fd);
     return fd;
   },

@@ -129,6 +129,7 @@ export function replaceConfigWhole(path: string, bytes: Uint8Array | undefined):
   bumpConfigCount(path);
   if (bytes === undefined) {
     rmSync(real, { force: true });
+    syncedAfter(real);
     return;
   }
   const temporary = join(dirname(real), `.${basename(real)}.${randomBytes(6).toString("hex")}.tmp`);
@@ -140,6 +141,15 @@ export function replaceConfigWhole(path: string, bytes: Uint8Array | undefined):
     rmSync(temporary, { force: true });
     throw error;
   }
-  // The rename on disk too; published already, so a folder that can't be synced now is left as it is.
-  try { syncFolder(dirname(real)); } catch { /* published */ }
+  syncedAfter(real);
+}
+
+/**
+ * The config's folder synced after its rename or removal: one that cannot be synced at all is nothing to do; one that
+ * fails now is said (M11), the change in place already (never taken as not made).
+ */
+function syncedAfter(real: string): void {
+  try { syncFolder(dirname(real)); } catch (error) {
+    throw new HouseholdError(`${real} was written, but its folder could not be synced to disk (${(error as NodeJS.ErrnoException).code ?? "error"}): the change is in place, but a power cut could still undo it; check the disk`);
+  }
 }

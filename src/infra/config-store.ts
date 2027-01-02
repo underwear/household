@@ -293,6 +293,7 @@ export class ConfigStore {
   /** One more write of the file, counted before it is made (under the config's lock): an id given before is stale either way. */
   private async countWrite(): Promise<number> {
     const count = nextConfigCount(this.path, await this.writeCount());
+    // Its folder is the config's: the config's own write syncs it right after, and says a failure then.
     await writeWhole(this.countFile, `${count}\n`);
     return count;
   }
@@ -1179,7 +1180,8 @@ export class ConfigStore {
       parseHousehold(doc.toJS(), this.path, this.kinds(), this.schemas);
       ticket?.publish();
       await this.countWrite();
-      await writeWhole(this.path, doc.toString());
+      const unsynced = await writeWhole(this.path, doc.toString());
+      if (unsynced) throw notSynced(this.path, unsynced);
       return changed ? "changed" : "unchanged";
     }));
   }
@@ -1237,11 +1239,12 @@ export class ConfigStore {
         options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
         ticket?.publish();
         const count = await this.countWrite();
-        await writeWhole(this.path, text, options.publishing);
+        const unsynced = await writeWhole(this.path, text, options.publishing);
         this.noted(written, text, count);
         // Written for good (no rollback after this): the caller may record that it was.
         options.afterWrite?.();
         for (const listener of this.written) { try { listener(written); } catch { /* derived state; the next write or reload redoes it */ } }
+        if (unsynced) throw notSynced(this.path, unsynced);
         return written;
       });
     });
@@ -1327,10 +1330,11 @@ export class ConfigStore {
     for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
     ticket?.publish();
     const count = await this.countWrite();
-    await writeWhole(this.path, text, () => { for (const publishing of session.publishing) publishing(); });
+    const unsynced = await writeWhole(this.path, text, () => { for (const publishing of session.publishing) publishing(); });
     this.noted(session.household, text, count);
     for (const after of session.after) after();
     for (const listener of this.written) { try { listener(session.household); } catch { /* derived state */ } }
+    if (unsynced) throw notSynced(this.path, unsynced);
     return value;
   }
 
@@ -1373,11 +1377,12 @@ function knownHouse(household: Household, name: string): House {
 /**
  * Writes the file whole: a temp file next to the real one (a symlinked config stays a symlink), mode 600 always
  * (it holds the keys and bot tokens), synced to disk, renamed over it, so a reader sees the old file or the new one,
- * never half of it, and a power loss never leaves an empty or partial file under its name (H11); the folder is synced
- * after, so the rename is on disk too. `beforeRename`: called once the temp file is written, right before the rename
+ * never half of it, and a crash never leaves an empty or partial file under its name (H11; on macOS a plain fsync,
+ * not F_FULLFSYNC: a power cut can still lose it from the drive's cache); the folder is synced after, so the rename is
+ * on disk too (a failure there resolves to its code). `beforeRename`: called once the temp file is written, right before the rename
  * that can publish it (a failure before it left the file as it was).
  */
-async function writeWhole(path: string, text: string, beforeRename?: () => void): Promise<void> {
+async function writeWhole(path: string, text: string, beforeRename?: () => void): Promise<string | undefined> {
   const real = await realpath(path).catch(() => path);
   const temp = join(dirname(real), `.${basename(real)}.${randomBytes(6).toString("hex")}.tmp`);
   try {
@@ -1395,18 +1400,28 @@ async function writeWhole(path: string, text: string, beforeRename?: () => void)
     await rm(temp, { force: true });
     throw error;
   }
-  await syncFolderAfter(dirname(real));
+  return syncFolderAfter(dirname(real));
 }
 
+/** What a file system answers when it cannot sync a folder at all: taken as nothing to do. */
+const SYNC_UNSUPPORTED = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
+
 /**
- * Syncs `folder` after a rename in it published a write: on a file system that can't, or one that fails now, the write
- * is published already (its caller goes on as it is), so nothing is thrown.
+ * Syncs `folder` after a rename in it published a write. The write is published already, so nothing is thrown here:
+ * resolves to the error code of a sync that failed (M11: its caller finishes the change, then says so), none when it
+ * was synced or the file system can't sync a folder at all.
  */
-async function syncFolderAfter(folder: string): Promise<void> {
+async function syncFolderAfter(folder: string): Promise<string | undefined> {
   let handle;
-  try { handle = await open(folder, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0)); } catch { return; }
-  try { await handle.sync(); } catch { /* published already; a folder that can't be synced is left */ } finally { await handle.close(); }
+  try { handle = await open(folder, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0)); } catch (error) { return (error as NodeJS.ErrnoException).code ?? "error"; }
+  try { await handle.sync(); return undefined; } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "error";
+    return SYNC_UNSUPPORTED.has(code) ? undefined : code;
+  } finally { await handle.close(); }
 }
+
+/** A write published whose folder could not be synced (M11): said once the change is done, never taken as not made. */
+const notSynced = (path: string, code: string) => new HouseholdError(`${path} was saved, but its folder could not be synced to disk (${code}): the change is in place, but a power cut could still undo it; check the disk`);
 
 /**
  * A pet's fields as written: a title or emoji of only spaces, or no aliases, is none (the key goes); an emoji fully

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { linkSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { OwnerError } from "../core/errors";
 
@@ -106,8 +106,9 @@ export const temporaryOf = (path: string, kind: "new" | "tmp" | "aside") => join
 export function createWhole(path: string, text: string): boolean {
   const temporary = temporaryOf(path, "new");
   try {
-    writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+    writeSynced(temporary, text);
     linkSync(temporary, path);
+    syncFolderQuietly(dirname(path));
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
@@ -124,12 +125,33 @@ const LEFTOVER_MS = 60_000;
 export function writeWhole(path: string, text: string | Uint8Array): void {
   const temporary = temporaryOf(path, "tmp");
   try {
-    writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+    writeSynced(temporary, text);
     renameSync(temporary, path);
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;
   }
+  syncFolderQuietly(dirname(path));
+}
+
+/**
+ * New file `path` (exclusive, 600) with `text`, synced before it is closed: what a lock, a restore's record or the
+ * config's count holds is on disk before it takes its name (Opus m4).
+ */
+function writeSynced(path: string, text: string | Uint8Array): void {
+  const fd = openSync(path, "wx", 0o600);
+  try {
+    const bytes = typeof text === "string" ? Buffer.from(text, "utf8") : text;
+    for (let done = 0; done < bytes.length;) done += writeSync(fd, bytes, done, bytes.length - done);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Its folder synced after a rename or link published it, as far as it can be: the record is in place already. */
+function syncFolderQuietly(dir: string): void {
+  try { const fd = openSync(dir, "r"); try { fsyncSync(fd); } finally { closeSync(fd); } } catch { /* in place; a folder that can't be synced is left */ }
 }
 
 /**

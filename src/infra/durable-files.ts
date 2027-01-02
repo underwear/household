@@ -1,9 +1,11 @@
 import { closeSync, constants, fchmodSync, fsyncSync, linkSync, openSync, unlinkSync, writeSync } from "node:fs";
 
 /*
- * Writes that are on disk before anyone takes them as done (H11: a crash or a power loss leaves the old file or the new
- * one, never an empty or partial one under the name). A file's bytes are synced before it is published under its name;
- * the folder it was published in is synced after, since syncing a file does not persist its name (fsync(2)).
+ * Writes that are on disk before anyone takes them as done (H11: a crash leaves the old file or the new one, never an
+ * empty or partial one under the name). A file's bytes are synced before it is published under its name; the folder it
+ * was published in is synced after, since syncing a file does not persist its name (fsync(2)). On macOS these are plain
+ * fsync(2), not F_FULLFSYNC: they survive a crash of Household or the system, not necessarily a power cut (the drive may
+ * still hold them in its cache), as SQLite's default does.
  */
 
 /** What a file system answers when it cannot sync a folder at all: taken as nothing to do. */
@@ -19,6 +21,12 @@ export function syncFolder(dir: string): void {
   } finally {
     closeSync(fd);
   }
+}
+
+/** Syncs file `path` (written already, by a copy) to disk. */
+export function syncFile(path: string): void {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 /**
