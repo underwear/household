@@ -1,6 +1,8 @@
 import { call } from "./api";
 import type { ScoutAgent as ScoutHarness, ScoutImage, ScoutLimits } from "../src/core/scouts";
 export type { ScoutHarness, ScoutLimits };
+/** A setting as its page reads it: with its revision in the config, which a save gives back. */
+export type Revised<T> = T & { revision?: string };
 
 /** A run as the owner's views show it. Never returned through a harness tool. */
 export interface ScoutRunView {
@@ -75,10 +77,17 @@ export const scoutApi = {
   runs: (h: string) => call<ScoutRunView[]>("GET", `${base(h)}/scout-runs`),
   start: (h: string, value: ScoutStart) => call<{ id: string; status: string; place?: string; secrets?: NonNullable<ScoutRunView["secretHosts"]> }>("POST", `${base(h)}/scout-runs`, value),
   stop: (h: string, id: string) => call<void>("DELETE", `${base(h)}/scout-runs/${encodeURIComponent(id)}`),
-  agent: (h: string) => call<ScoutHarness | null>("GET", `${base(h)}/scout-agent`),
-  limits: (h: string) => call<ScoutLimits>("GET", `${base(h)}/scout-limits`),
-  setHarness: (h: string, value: ScoutHarness) => call<ScoutHarness>("PUT", `${base(h)}/scout-agent`, value),
-  setLimits: (h: string, value: ScoutLimits) => call<ScoutLimits>("PUT", `${base(h)}/scout-limits`, value),
+  agent: (h: string) => call<Revised<ScoutHarness> | null>("GET", `${base(h)}/scout-agent`),
+  limits: (h: string) => call<Revised<ScoutLimits>>("GET", `${base(h)}/scout-limits`),
+  /** `revision`: of the harness as the page showed it ("none": it showed none); a save over a change made since is refused. */
+  setHarness: (h: string, value: ScoutHarness, revision?: string) => call<Revised<ScoutHarness>>("PUT", `${base(h)}/scout-agent`, revision === undefined ? value : { ...value, revision }),
+  /**
+   * Size and harness saved together, each over its revision as the dialog opened on it: one changed since refuses both
+   * (409, in words), nothing saved.
+   */
+  saveSettings: (h: string, value: { limits: ScoutLimits; limitsRevision?: string; agent?: ScoutHarness; agentRevision?: string }) =>
+    call<{ limits: Revised<ScoutLimits>; agent: Revised<ScoutHarness> | null }>("PUT", `${base(h)}/scout-settings`, value),
+  setLimits: (h: string, value: ScoutLimits, revision?: string) => call<Revised<ScoutLimits>>("PUT", `${base(h)}/scout-limits`, revision === undefined ? value : { ...value, revision }),
   places: (h: string, pet: string) => call<ScoutPlace[]>("GET", `${base(h)}/scout-places?pet=${encodeURIComponent(pet)}`),
   legacy: () => call<OldScoutsView>("GET", "/api/scouts-legacy"),
   dismissLegacy: () => call<void>("POST", "/api/scouts-legacy/dismiss"),

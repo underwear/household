@@ -12,7 +12,8 @@ import { say, sayJson } from "./print";
  */
 
 export const INBOX_USAGE = `  house inbox ls <workspace>     its inboxes: id, name, kind, what it watches, bots, and how its last check went
-  house inbox show <workspace> <id>  one, as JSON: the fields add and set take (credentials left empty)
+  house inbox show <workspace> <id>  one, as JSON: the fields add and set take (credentials left empty), and its
+                                 revision
   house inbox add <workspace> [<file>]
                                  a new one from JSON, from the file or stdin: {"source": {"kind": "rss", "url": "…"},
                                  "channel": "<chat>", "bots": ["<bot>"]}, and any other field of the admin's form
@@ -20,7 +21,8 @@ export const INBOX_USAGE = `  house inbox ls <workspace>     its inboxes: id, na
                                  ("RSS feed 1"), and its id made from it
   house inbox set <workspace> <id> [<file>]
                                  change it from JSON (as show prints it); a password, token or header value left
-                                 empty stays as saved
+                                 empty stays as saved; with show's revision in it, refused if the inbox changed
+                                 since (or Household restarted)
   house inbox pause <workspace> <id>   stop checking and delivering it, once applied; its settings stay
   house inbox resume <workspace> <id>  check it again (its address is checked again first)
   house inbox rm <workspace> <id>   remove it; its history stays
@@ -68,11 +70,13 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
   if (verb === "show" && house && id && args.length === 3) {
     const found = (await api<InboxView[]>(paths, "GET", inboxes(house))).find((view) => view.inbox.name === id);
     if (!found) throw new HouseholdError(`workspace '${house}' has no inbox '${id}': house inbox ls ${house}`);
-    sayJson(shown(found.inbox));
+    // With its revision: `set` gives it back, refused once the inbox changed since.
+    sayJson({ ...shown(found.inbox), ...(found.revision === undefined ? {} : { revision: found.revision }) });
     return true;
   }
   if (verb === "add" && house && args.length <= 3) {
-    const fields = await form(id);
+    // Another inbox's revision (a copy of what show printed) names nothing here.
+    const { revision: _revision, ...fields } = await form(id);
     const before = new Set((await api<InboxView[]>(paths, "GET", inboxes(house))).map((view) => view.inbox.name));
     const answer = await api<WriteView>(paths, "POST", inboxes(house), sent(fields));
     // Its name and id as made, when none were given (by its kind): read back as the admin shows them.

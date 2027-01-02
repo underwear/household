@@ -41,6 +41,42 @@ async function daemon(answers: Record<string, { status?: number; body: unknown }
 }
 
 
+test("features and scout settings are saved over what was read, by its revision: the features' from the workspace's view; the size's and harness's from theirs (\"none\": no harness yet)", async () => {
+  const { paths, calls } = await daemon({
+    "GET /api/houses/work": { body: { features: { scouts: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, parts: { features: "0123456789abcdef", sideworkerProfiles: "none" } } },
+    "GET /api/houses/work/scout-limits": { body: { cpus: 2, memoryMiB: 2048, revision: "fedcba9876543210" } },
+    "GET /api/houses/work/scout-agent": { body: null },
+    "PUT /api/houses/work/scout-settings": { body: { limits: { cpus: 4, memoryMiB: 2048, revision: "1111111111111111" }, agent: { agent: "claude-code-tmux", key: "claude", revision: "2222222222222222" } } },
+  });
+  await runScouts(paths, "features", ["work", "scouts=on"], {});
+  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, revision: "0123456789abcdef" } });
+  calls.length = 0;
+  await runScouts(paths, "scout", ["settings", "work"], { cpus: "4", agent: "claude-code-tmux", key: "claude", json: true });
+  // One save: a change made since to either refuses both.
+  expect(calls.slice(2)).toEqual([
+    { method: "PUT", path: "/api/houses/work/scout-settings", body: { limits: { cpus: 4, memoryMiB: 2048 }, limitsRevision: "fedcba9876543210", agent: { agent: "claude-code-tmux", key: "claude" }, agentRevision: "none" } },
+  ]);
+  // `scout ls --json` shows them as before revisions (those are for a save).
+  calls.length = 0;
+  const listing = await daemon({ "GET /api/houses/work/scout-runs": { body: [] }, "GET /api/houses/work/scout-limits": { body: { cpus: 2, memoryMiB: 2048, revision: "fedcba9876543210" } }, "GET /api/houses/work/scout-agent": { body: { agent: "claude-code-tmux", key: "claude", revision: "2222222222222222" } }, "GET /api/scouts-legacy": { body: { workspaces: [], vmKeys: [], hiddenSecrets: [], notice: null } } });
+  await runScouts(listing.paths, "scout", ["ls", "work"], { json: true });
+  expect(JSON.parse(listing.said.join("\n"))).toEqual({ agent: { agent: "claude-code-tmux", key: "claude" }, limits: { cpus: 2, memoryMiB: 2048 }, runs: [] });
+});
+
+test("scout settings against an older Household (no revisions): each saved by its own route as before, nothing it would refuse sent (Opus minor 1)", async () => {
+  const { paths, calls } = await daemon({
+    "GET /api/houses/work/scout-limits": { body: { cpus: 2, memoryMiB: 2048 } },
+    "GET /api/houses/work/scout-agent": { body: null },
+    "PUT /api/houses/work/scout-limits": { body: { cpus: 4, memoryMiB: 2048 } },
+    "PUT /api/houses/work/scout-agent": { body: { agent: "claude-code-tmux", key: "claude" } },
+  });
+  await runScouts(paths, "scout", ["settings", "work"], { cpus: "4", agent: "claude-code-tmux", key: "claude", json: true });
+  expect(calls.slice(2)).toEqual([
+    { method: "PUT", path: "/api/houses/work/scout-limits", body: { cpus: 4, memoryMiB: 2048 } },
+    { method: "PUT", path: "/api/houses/work/scout-agent", body: { agent: "claude-code-tmux", key: "claude" } },
+  ]);
+});
+
 test("features: one changes, only it is sent (the route keeps the others as written), the preview settings stay", async () => {
   const { paths, calls, said } = await daemon({ "GET /api/houses/work": { body: { features: { scouts: false, preview: false, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } } });
   await runScouts(paths, "features", ["work", "scouts=on"], {});

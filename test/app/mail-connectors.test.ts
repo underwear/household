@@ -1,4 +1,6 @@
 import { ConnectorWrites, type ConnectorWriteApproval } from "../../src/app/connector-writes";
+import { connectorAccessRoutes } from "../../src/app/connectors";
+import type { ConnectorWritePolicy } from "../../src/core/connector-write-policy";
 import { expect, test } from "bun:test";
 import { MailConnectors, type MailApproval } from "../../src/app/mail-connectors";
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
@@ -506,4 +508,50 @@ test("N1, M6: every write (a new connection, an access edit, its settings saved 
   const raw = unmarked(s.store, "mail", ["alice"]);
   expect(() => s.service.setHouses([s.house])).toThrow("Household was about to store the bots or access of a mail connection in its list (an entry names bots); nothing was written");
   expect(s.store.get("house.connectors.mail.v1")).toBe(raw);
+});
+
+test("a mail connection saved from a stale form (a bot taken off it since) is refused in words: the bot gets no access back; the list's revision saves (Opus M2, GPT)", async () => {
+  const s = setup(), id = await s.connect("approval", { pets: ["alice", "bob"] });
+  const opened = s.service.list("home").connections[0]!;
+  expect(opened.accessRevision).toMatch(/^[0-9a-f]{16}$/);
+  const keep = { imap: { ...endpoint, password: "" }, smtp: { ...endpoint, port: 1025, password: "" } };
+  // Another tab takes bob off.
+  await s.service.save("home", { ...config(), ...keep, pets: ["alice"] }, id, opened.accessRevision);
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice"]);
+  // The first form, still showing bob, changes the title only.
+  await expect(s.service.save("home", { ...config(), ...keep, title: "Renamed", pets: ["alice", "bob"] }, id, opened.accessRevision)).rejects.toThrow("This connection's bots or access changed since you looked");
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice"]);
+  expect(s.service.list("home").connections[0]!.title).toBe("Mail");
+  await s.service.save("home", { ...config(), ...keep, title: "Renamed", pets: ["alice"] }, id, s.service.list("home").connections[0]!.accessRevision);
+  expect(s.service.list("home").connections[0]!.title).toBe("Renamed");
+  // Through the route: the revision beside the settings, 409 once stale.
+  const routes = mailConnectorRoutes(s.service);
+  const put = (body: unknown) => routes(new Request(`http://x/api/houses/home/connectors/mail/${id}`, { method: "PUT", body: JSON.stringify(body) }));
+  await expect(put({ ...config(), ...keep, pets: ["alice", "bob"], accessRevision: opened.accessRevision })).rejects.toThrow("changed since you looked");
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice"]);
+});
+
+test("a mail save from a stale form can't turn a grant back on (mailbox changes turned off since), and an access change can't go to another mailbox than the one shown under the same id (GPT r2 H1)", async () => {
+  const s = setup();
+  const id = await s.connect("auto", { writePolicy: "auto", allowManage: true });
+  const keep = { imap: { ...endpoint, password: "" }, smtp: { ...endpoint, port: 1025, password: "" } };
+  const opened = s.service.list("home").connections[0]!;
+  expect(opened.allowManage).toBe(true);
+  // Another tab turns mailbox changes off (the bots and the access kept).
+  await s.service.save("home", { ...config("auto"), ...keep, writePolicy: "auto", allowManage: false }, id, opened.accessRevision);
+  expect(s.service.list("home").connections[0]!.allowManage).toBe(false);
+  // The first form, still showing them on, changes only its title: refused, they stay off.
+  await expect(s.service.save("home", { ...config("auto"), ...keep, writePolicy: "auto", allowManage: true, title: "Renamed" }, id, opened.accessRevision)).rejects.toThrow("changed since you looked");
+  expect(s.service.list("home").connections[0]!).toMatchObject({ allowManage: false, title: "Mail" });
+  // The generic access route, for the mailbox it was read for: the same id holding another mailbox now is refused.
+  const routes = mailConnectorRoutes(s.service);
+  const shown = routes.summary("home").accounts[0]!;
+  expect(shown.accessRevision).toBe(s.service.list("home").connections[0]!.accessRevision);
+  await s.service.save("home", { ...config("auto"), email: "other@example.test", imap: { ...endpoint, username: "other@example.test" }, smtp: { ...endpoint, port: 1025, username: "other@example.test" }, writePolicy: "auto", allowManage: false }, id);
+  const access = connectorAccessRoutes([{ provider: "mail", label: "Email", routes, access: (house: string, at: string, pets: string[], policy?: ConnectorWritePolicy) => s.service.setAccess(house, at, pets, policy) } as never], s.bindings as never);
+  const patch = (body: unknown) => access(new Request(`http://x/api/houses/home/connectors/mail/${id}/access`, { method: "PATCH", body: JSON.stringify(body) }));
+  await expect(patch({ pets: ["alice", "bob"], accessRevision: shown.accessRevision })).rejects.toThrow("changed since you looked");
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice"]);
+  expect((await patch({ pets: ["alice", "bob"], accessRevision: routes.summary("home").accounts[0]!.accessRevision }))!.status).toBe(200);
+  expect(s.bindings.bots("mail", "home", id)).toEqual(["alice", "bob"]);
 });

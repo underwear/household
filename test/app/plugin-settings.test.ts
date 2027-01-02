@@ -287,3 +287,19 @@ describe("house plugin settings and set", () => {
     expect(readFileSync(configFile, "utf8")).toBe(before);
   });
 });
+
+test("settings replaced whole from a stale view are refused with a revision: a setting another client added since is never dropped; a save without one is as before (GPT coverage)", async () => {
+  const { call, config } = setup();
+  await config.load();
+  const shown = await call<PluginSettingsView>("GET", "/api/plugins/tuned/settings");
+  expect(shown.body.revision).toMatch(/^[0-9a-f]{16}$/);
+  // Another client merges a setting in.
+  const other = await call<PluginSettingsView>("PUT", "/api/plugins/tuned/settings", { settings: { verbose: true }, merge: true, revision: shown.body.revision });
+  expect(other.status).toBe(200);
+  // The first view replaces them all from what it showed: refused, `verbose` kept.
+  const stale = await call<{ error: string }>("PUT", "/api/plugins/tuned/settings", { settings: { level: 3, tone: "calm" }, revision: shown.body.revision });
+  expect(stale.status).toBe(409);
+  expect(stale.body.error).toContain("The settings of plugin 'tuned' changed since you looked");
+  expect((await call<PluginSettingsView>("GET", "/api/plugins/tuned/settings")).body.written).toMatchObject({ verbose: true, level: 2 });
+  expect((await call("PUT", "/api/plugins/tuned/settings", { settings: { level: 3, tone: "calm", verbose: true }, revision: other.body.revision })).status).toBe(200);
+});

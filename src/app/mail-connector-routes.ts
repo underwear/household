@@ -18,7 +18,7 @@ export function mailConnectorRoutes(connectors: MailConnectors) {
   const summary = (house: string): ConnectorSummary => ({
     // plugin-ids: the core-side connector kind of Email connections, not plugin Mail (it reads mailboxes as inboxes only)
     kind: "mail", label: "Email", ready: true, connect: "form",
-    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.email, bots: c.pets, access: mailWritePolicy(c), needsReconnect: false })),
+    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.email, bots: c.pets, access: mailWritePolicy(c), ...(c.accessRevision ? { accessRevision: c.accessRevision } : {}), needsReconnect: false })),
   });
   return Object.assign(tabled(MAIL_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const match = /^\/api\/houses\/([^/]+)\/connectors\/mail(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(new URL(request.url).pathname);
@@ -35,7 +35,13 @@ export function mailConnectorRoutes(connectors: MailConnectors) {
     }
     // An email waiting for approval is decided where every approval is (`/api/approvals`), never here.
     if (action && !target && action !== "test") {
-      if (request.method === "PUT") return json(await connectors.save(house, await body(), decodeURIComponent(action)));
+      if (request.method === "PUT") {
+        // Its bots and access as the form was shown them (`accessRevision`), beside its settings.
+        const given: unknown = await body();
+        const { accessRevision: seen, ...input } = given !== null && typeof given === "object" && !Array.isArray(given) ? given as Record<string, unknown> : {};
+        if (seen !== undefined && typeof seen !== "string") throw new HouseholdError("accessRevision: the one listed with the connection");
+        return json(await connectors.save(house, given !== null && typeof given === "object" && !Array.isArray(given) ? input : given, decodeURIComponent(action), seen));
+      }
       if (request.method === "DELETE") { connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
     return new Response(null, { status: 405 });

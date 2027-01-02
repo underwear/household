@@ -24,7 +24,7 @@ function setup(volumes: Volume[] = [], protectedDirs: string[] = [], failWrite?:
     current: async () => house,
     volumes: () => (house.volumes ?? []).map(volume => ({ ...volume, house: "work" })),
     // As the config store does: the caller's last check runs inside the write.
-    write: async (house, name, volume, expected, verify) => { verify?.(); if (failWrite) throw failWrite; written.push([house, name, volume, expected]); },
+    write: async (house, name, volume, expected, verify, accepted) => { verify?.(); if (failWrite) throw failWrite; await accepted?.(); written.push([house, name, volume, expected]); },
     affected: async (_house, bots) => house.pets.filter(p => bots.includes(p.name) || (p.sideworker && bots.includes(p.sideworker.parent))).map(p => p.name),
     prepareRestart: async (_house, pet) => { prepared.push(pet); return () => { released.push(pet); }; },
     choose: async (_house, _pet, shown, signal) => { card = shown; return new Promise(resolve => { decide = resolve; signal.addEventListener("abort", () => resolve(undefined), { once: true }); }); },
@@ -345,4 +345,21 @@ test("its bot removed while its folder is still being looked at (forget, or a re
     expect(await next).toMatchObject({ status: "pending" });
     s.decide("deny"); await s.requests.idle();
   }
+});
+
+test("a share refused at its write (a bot replaced while the card waited) makes no folder: a new one is made only once the write is accepted (GPT r2 M1)", async () => {
+  const folder = join(await realpath(tempDir()), "new", "photos");
+  let helper = "first";
+  const s = setup([], [], undefined, (_house, bots) => Object.fromEntries(bots.map((bot) => [bot, bot === "helper" ? helper : "sibling-1"])));
+  await s.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", bots: ["sibling", "helper"], reason: "Share the photos" });
+  helper = "second";
+  s.decide("approve"); await s.requests.idle();
+  expect(s.written).toEqual([]);
+  expect(existsSync(join(folder, ".."))).toBe(false);
+  // Accepted: made then.
+  const t = setup();
+  await t.requests.request("work", "sibling", { name: "photos", path: folder, access: "read", bots: ["sibling"], reason: "Share the photos" });
+  t.decide("approve"); await t.requests.idle();
+  expect(t.written).toHaveLength(1);
+  expect(existsSync(folder)).toBe(true);
 });

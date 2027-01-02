@@ -23,6 +23,8 @@ export interface WhatsAppConnectionView {
   account?: string;
   writePolicy: ConnectorWritePolicy;
   pets: string[];
+  /** The revision of its bots and access as listed (`GET …/connectors/whatsapp`): its settings' save gives it back. */
+  accessRevision?: string;
   connectedAt: string;
   /** WhatsApp unlinked this device: pair again. */
   needsReconnect: boolean;

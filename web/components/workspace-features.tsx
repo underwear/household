@@ -23,7 +23,8 @@ type Notify = (text: string, warning?: boolean) => void;
 
 /** Saves a workspace's features and preview settings together (one endpoint): what the form changed, the rest as saved. */
 async function saveFeatures(house: WorkspaceView, next: { features?: WorkspaceFeatures; preview?: PreviewSettings }, refresh: () => Promise<void>, notify: Notify, done: string) {
-  const warning = await written(api.setWorkspaceFeatures(house.name, { features: next.features ?? houseFeatures(house), preview: next.preview ?? previewSettings(house) }));
+  // Over the switches and links as this page showed them: a change made since is refused, in words.
+  const warning = await written(api.setWorkspaceFeatures(house.name, { features: next.features ?? houseFeatures(house), preview: next.preview ?? previewSettings(house) }, house.parts?.features));
   await refresh();
   notify(warning ?? done, warning !== undefined);
 }

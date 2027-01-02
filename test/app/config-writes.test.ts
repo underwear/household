@@ -8,7 +8,8 @@ import { runPlugins } from "../../src/cli/plugins";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { canonicalConfigPath } from "../../src/infra/config-count";
 import { ConfigStore, type WriteGate } from "../../src/infra/config-store";
-import { UnknownOutcome } from "../../src/infra/control-socket";
+import { serveControl, UnknownOutcome } from "../../src/infra/control-socket";
+import type { ApiCall } from "../../src/app/daemon";
 import { holdInstanceLock, type InstanceLock } from "../../src/infra/instance-lock";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { restoreMarkerFile } from "../../src/infra/restore-marker";
@@ -449,6 +450,35 @@ test("offline `plugin disable` reads the plugins' records only when it can tell 
   expect(houses(paths)).toBe(CONFIG);
 }, 30_000);
 
+test("volume set through a running Household: sent with the revision of the volume it answered with, only when that volume holds what the question was asked on; one changed there since is refused, nothing sent", async () => {
+  const { paths, store } = household();
+  const folder = tempDir();
+  mkdirSync(join(folder, "data"));
+  await store().putVolume("work", "data", { path: join(folder, "data"), access: "read", bots: [] }, { create: true });
+  const view = (bots: string[]) => ({ volumes: [{ name: "data", path: join(folder, "data"), access: "read", bots, note: null, target: "/volumes/data", present: true, problem: null, revision: "0123456789abcdef" }], homes: [] });
+  let shown = view([]);
+  const control = await serveControl(paths.socket, { "/api": async (body) => ((body as ApiCall).method === "GET" ? { status: 200, body: shown } : { status: 500, body: null }) });
+  try {
+    const sent: Routed[] = [];
+    const edit = async <T,>(plan: EditPlan<T>) => {
+      if (typeof plan.daemon === "string") throw new Error(plan.daemon);
+      return { via: "daemon" as const, value: await plan.daemon(async (call) => { sent.push(call); return { house: { name: "work", pets: [], channels: [] } }; }) };
+    };
+    await runVolumes(paths, store(DENY_WRITES), edit, async () => {}, ["set", "work", "data"], { note: "mine" });
+    expect(sent).toEqual([{ method: "PUT", path: "/api/houses/work/volumes/data", body: { path: join(folder, "data"), access: "read", bots: [], note: "mine", revision: "0123456789abcdef" }, expects: "house", of: "work" }]);
+    // The running Household's volume holds another bot now (a save there since this command read the file): refused.
+    shown = view(["sibling"]);
+    expect((await failsAsync(() => runVolumes(paths, store(DENY_WRITES), edit, async () => {}, ["set", "work", "data"], { note: "mine" }))).message).toContain("volume 'work/data' changed while you were answering");
+    expect(sent).toHaveLength(1);
+    // Household not answering the read (starting, stopping): said as that, never as a change made meanwhile.
+    await control.stop();
+    const silent = await failsAsync(() => runVolumes(paths, store(DENY_WRITES), edit, async () => {}, ["set", "work", "data"], { note: "mine" }));
+    expect(silent.message).toContain("does not answer");
+    expect(silent.message).not.toContain("changed while you were answering");
+    expect(sent).toHaveLength(1);
+  } finally { await control.stop(); }
+});
+
 test("volume set: the volume as shown is the one changed: changed meanwhile (between the question and the lock), refused, nothing written over", async () => {
   const { paths, store } = household();
   const folder = tempDir();
@@ -464,4 +494,30 @@ test("volume set: the volume as shown is the one changed: changed meanwhile (bet
   expect(houses(paths)).not.toBe(before);
   expect(houses(paths)).toContain("changed meanwhile");
   expect(houses(paths)).not.toContain("mine");
+});
+
+test("volume set with Household stopped, against another command's change from another state folder after its read: refused by the write itself, under the file's lock; the removed bot gets nothing back (GPT r2 H3)", async () => {
+  const configDir = tempDir();
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: configDir, HOUSEHOLD_STATE_DIR: tempDir() });
+  const other = resolvePaths({ HOUSEHOLD_CONFIG_DIR: configDir, HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, "houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {}\n      helper: {}\n");
+  const store = (gate?: WriteGate) => new ConfigStore(paths.configFile, knownChannelKinds, [], undefined, undefined, undefined, gate);
+  const folder = tempDir();
+  await store().putVolume("work", "data", { path: folder, access: "read", bots: ["sibling", "helper"] }, { create: true });
+  // This command's write, held at its entry (after its own read and check) while a command of another state folder
+  // (its own lock, the same file) takes helper off.
+  const edit = async <T,>(plan: EditPlan<T>) => editOrRoute({ paths, store: (gate) => {
+    const held = store(gate);
+    const put = held.putVolume.bind(held);
+    held.putVolume = async (...args: Parameters<typeof held.putVolume>) => {
+      await editOrRoute({ paths: other, store: (otherGate) => store(otherGate) }, { daemon: "unused", here: async (theirs) => { await theirs.putVolume("work", "data", { path: folder, access: "read", bots: ["sibling"] }); } });
+      return put(...args);
+    };
+    return held;
+  } }, plan);
+  const refused = await failsAsync(() => runVolumes(paths, store(DENY_WRITES), edit, async () => {}, ["set", "work", "data"], { note: "mine" }));
+  expect(refused.message).toContain("The volume changed");
+  const written = readFileSync(paths.configFile, "utf8");
+  expect(written).not.toContain("mine");
+  expect((await store().load()).houses[0]!.volumes).toEqual([{ name: "data", path: folder, access: "read", bots: ["sibling"] }]);
 });

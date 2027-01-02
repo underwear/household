@@ -7,14 +7,14 @@ import { expectedMissesOf, knownAgents, type HarnessMap } from "../app/agents";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-logs";
 import type { ChatWatchStartView, ChatWatchView, HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
-import type { WriteView } from "../app/web-views";
+import type { WorkspaceBudgetView, WriteView } from "../app/web-views";
 import { credentialDates } from "../core/credentials";
 import { accountsLine, outcomeLines, type AccountsOutcome, type WorkspaceAccountsView } from "../core/secret-sources";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../plugins/memory/api-types.ts";
 import type { CronJob, CronView } from "../plugins/cron/api-types.ts";
 import { storageRows, type MetricSample } from "../core/metrics";
-import { petResources, type PetResources, type WorkspaceBudget } from "../core/resources";
+import { petResources, type PetResources } from "../core/resources";
 import { pausedWords } from "../core/resource-state";
 import { callControl } from "../infra/control-socket";
 import type { EditPlan } from "../app/config-writes";
@@ -337,10 +337,11 @@ async function budget(paths: Paths, house: string, values: Pick<MoreValues, "cpu
   const cpus = values.cpus === undefined ? undefined : number("--cpus", values.cpus);
   const gib = values.memory === undefined ? undefined : number("--memory", values.memory);
   if (gib !== undefined && (gib < 0.5 || !Number.isInteger(gib * 8))) throw new UsageError("--memory is at least 0.5 GiB, in 0.125 steps");
-  let view = await api<WorkspaceBudget>(paths, "GET", at);
+  let view = await api<WorkspaceBudgetView>(paths, "GET", at);
   if (cpus !== undefined || gib !== undefined) {
-    await api(paths, "PUT", at, { cpus: cpus ?? view.total.cpus, memoryMiB: gib === undefined ? view.total.memoryMiB : gib * 1024 });
-    view = await api<WorkspaceBudget>(paths, "GET", at);
+    // Over the budget as read: one changed since is refused, in words, never written over with the other value read.
+    await api(paths, "PUT", at, { cpus: cpus ?? view.total.cpus, memoryMiB: gib === undefined ? view.total.memoryMiB : gib * 1024, ...(view.revision === undefined ? {} : { revision: view.revision }) });
+    view = await api<WorkspaceBudgetView>(paths, "GET", at);
     say(`workspace '${house}' budget set to ${sized(view.total)}`);
   }
   for (const [label, value] of [["budget", view.total], ["bots", view.reserved], ["sideworkers and scouts", view.helpers], ["free", view.available]] as const) say(`${label.padEnd(23)} ${sized(value)}`);

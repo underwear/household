@@ -20,7 +20,7 @@ export const WHATSAPP_CONNECTOR_ROUTES: readonly RouteEntry[] = [
 export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
   const summary = (house: string): ConnectorSummary => ({
     kind: "whatsapp", label: "WhatsApp", ready: true, connect: "admin",
-    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.name === c.phone ? c.phone : `${c.name} (${c.phone})`, bots: c.pets, access: c.writePolicy, needsReconnect: c.needsReconnect })),
+    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.name === c.phone ? c.phone : `${c.name} (${c.phone})`, bots: c.pets, access: c.writePolicy, ...(c.accessRevision ? { accessRevision: c.accessRevision } : {}), needsReconnect: c.needsReconnect })),
   });
   return Object.assign(tabled(WHATSAPP_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url), match = /^\/api\/houses\/([^/]+)\/connectors\/whatsapp(?:\/([^/]+))?$/.exec(url.pathname);
@@ -37,7 +37,13 @@ export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
       connectors.cancel(house, parsed.data.id, binding); return json({ ok: true });
     }
     if (action && !["pair", "poll", "cancel"].includes(action)) {
-      if (request.method === "PATCH") return json(connectors.setAccess(house, decodeURIComponent(action), await body(request)));
+      if (request.method === "PATCH") {
+        // Its bots and access as the settings were shown them (`accessRevision`), beside what changes.
+        const given: unknown = await body(request);
+        const { accessRevision: seen, ...input } = given !== null && typeof given === "object" && !Array.isArray(given) ? given as Record<string, unknown> : {};
+        if (seen !== undefined && typeof seen !== "string") throw new HouseholdError("accessRevision: the one listed with the connection");
+        return json(connectors.setAccess(house, decodeURIComponent(action), given !== null && typeof given === "object" && !Array.isArray(given) ? input : given, seen));
+      }
       if (request.method === "DELETE") { await connectors.disconnect(house, decodeURIComponent(action)); return json({ ok: true }); }
     }
     return new Response(null, { status: 405 });
