@@ -515,6 +515,13 @@ button.setup-head:hover .setup-name { color: var(--ink); }
 .connector-notice { display: flex; align-items: baseline; gap: var(--space-2); font: 400 var(--text-sm)/1.45 var(--font-sans); color: var(--muted); }
 .connector-notice > .dot { translate: 0 -1px; }
 
+/* What a routine needs, on one line of its row: the fix under it, a click away. */
+.attention { min-width: 0; }
+.attention > summary { display: flex; align-items: flex-start; gap: var(--space-1); min-width: 0; list-style: none; cursor: pointer; overflow-wrap: anywhere; }
+.attention .field-help-chevron { flex: none; margin-top: 0.2em; }
+.attention > summary::-webkit-details-marker { display: none; }
+.attention[open] .field-help-chevron { transform: rotate(90deg); }
+.attention > p { margin: var(--space-1) 0 0 calc(14px + var(--space-1)); overflow-wrap: anywhere; }
 /* A scout's report in its dialog: as written (plain) or its channel's markup, read like a message. */
 .scout-report { max-width: 72ch; font: 400 var(--text-base)/1.6 var(--font-sans); overflow-wrap: anywhere; }
 .scout-report a { text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 3px; }
