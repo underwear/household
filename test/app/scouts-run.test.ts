@@ -829,8 +829,8 @@ test("a run's VM may be booted once (QA M2, review 1): from its published launch
 function restartable(extra: Partial<ScoutDeps> = {}) {
   let f: ReturnType<typeof fixture> | undefined;
   f = fixture({ extra: { launch: async () => { const placed = placedScout(f!.scouts, f!.config); if (placed) f!.scouts.vmMade("work", placed.name); }, ...extra } });
-  /** Held with its bot, then started again: the plane says so the moment it starts; the daemon tells after the reload. */
-  const restart = async (id: string, told = true) => { f!.scouts.vmStartedAgain("work", id); if (told) f!.scouts.restartTold("work", id); await settle(); };
+  /** Held with its bot (the plane says so once its stop is confirmed), then started again; the daemon tells after the reload. */
+  const restart = async (id: string, told = true) => { f!.scouts.vmStopped("work", id); f!.scouts.vmStartedAgain("work", id); if (told) f!.scouts.restartTold("work", id); await settle(); };
   const requests = (id: string) => f!.scouts.status(parent, id).secret_requests;
   return { ...f, restart, requests };
 }
@@ -896,7 +896,8 @@ test("a restart's names are masked by the run's values wherever they go (review 
   await f.restart(id);
   const said = [...f.sent.slice(sent).map((each) => each.text), ...notices, ...f.logs.slice(logs)];
   expect(said.join("\n")).not.toContain("samplecode");
-  expect(f.sent.slice(sent).map((each) => each.text)).toEqual([GONE("token, [masked]_pin")]);
+  // A masked name is not offered to be asked for again (its real one is refused): said so.
+  expect(f.sent.slice(sent).map((each) => each.text)).toEqual(["Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: token, [masked]_pin. If you still need it, ask for it again with secret_ask (token); else go on without it, or finish as blocked. [masked]_pin can't be asked for again under its name, which holds a value you were given: go on without it, or finish as blocked."]);
   expect(f.logs.slice(logs)).toEqual([`scout work/${id}: its VM started again after a hold; the values it was given are gone: token, [masked]_pin`]);
   // The run's values stay known across the hold: still masked, still refused.
   expect(f.scouts.redact("work", id, "samplecode")).toBe("[masked]");
@@ -904,7 +905,64 @@ test("a restart's names are masked by the run's values wherever they go (review 
   await f.scouts.stop();
 });
 
-test("a restart is recorded when its VM starts and told after the reload (review m2): a secret given into the new VM meanwhile is not called gone", async () => {
+test("review R1: every log line of a write completing after the hold, for a name holding a value given since, is masked", async () => {
+  let release!: () => void;
+  const f = restartable({ secret: async (_r, key) => { if (key === "samplecode_pin") await new Promise<void>((resolve) => { release = resolve; }); } });
+  const { id } = await f.scouts.spawn(parent, { task: "Sign in", network: "open" }); await settle();
+  const self = { house: "work", pet: id };
+  await f.scouts.askSecret(self, "samplecode_pin");
+  await f.scouts.askSecret(self, "token");
+  await f.scouts.giveSecret(parent, id, "token", "samplecode"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  // Its write held until after the hold.
+  await f.scouts.giveSecret(parent, id, "samplecode_pin", "9911"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  const logs = f.logs.length;
+  await f.restart(id);
+  release(); await settle();
+  const lines = f.logs.slice(logs);
+  expect(lines).toEqual([
+    `scout work/${id}: its VM started again after a hold; the values it was given are gone: [masked]_pin, token`,
+    `scout work/${id}: secret [masked]_pin: written into its VM before a hold stopped it, so it is not there`,
+  ]);
+  expect(JSON.stringify(f.logs)).not.toContain("samplecode");
+  await f.scouts.stop();
+});
+
+test("review R2: a restart's note stays until each of its scout and its thread has taken it, each told once; a failure never escapes", async () => {
+  let failSend = 1, failNotice = 0;
+  const notices: string[] = [];
+  const f = restartable({
+    send: (_h, pet, text) => { if (failSend > 0 && text.includes("is gone")) { failSend--; throw new Error("message store unavailable"); } f.sent.push({ pet, text }); },
+    notice: async (_r, text) => { if (failNotice > 0 && text.includes("gone from its VM")) { failNotice--; throw new Error("chat unavailable"); } notices.push(text); },
+  });
+  const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open", values: { city: "Andorra" } }); await settle();
+  const told = () => f.sent.filter((each) => each.pet === id && each.text.includes("is gone")).length;
+  const shown = () => notices.filter((text) => text.includes("gone from its VM")).length;
+  f.scouts.vmStopped("work", id); f.scouts.vmStartedAgain("work", id);
+  // The scout's message fails (its thread's notice goes): nothing escapes, the scout is told by the next reload.
+  expect(() => f.scouts.restartTold("work", id)).not.toThrow(); await settle();
+  expect([told(), shown()]).toEqual([0, 1]);
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([1, 1]);
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([1, 1]);
+  // The other way round: the thread's notice fails, the scout's message goes; each told once.
+  await f.scouts.askSecret({ house: "work", pet: id }, "token");
+  await f.scouts.giveSecret(parent, id, "token", "sample-1"); await settle();
+  f.cards.at(-1)!.resolve("yes"); await settle();
+  failNotice = 1;
+  f.scouts.vmStopped("work", id); f.scouts.vmStartedAgain("work", id);
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([2, 1]);
+  f.scouts.restartTold("work", id); await settle();
+  f.scouts.restartTold("work", id); await settle();
+  expect([told(), shown()]).toEqual([2, 2]);
+  expect(f.logs.filter((line) => line.includes("the next reload tries again"))).toHaveLength(2);
+  await f.scouts.stop();
+});
+
+test("a hold's loss is recorded at its confirmed stop and told once its VM has started again, after the reload (review m2, R5): a secret given into the VM started again meanwhile, even before the plane says so, is not called gone", async () => {
   const f = restartable();
   const { id } = await f.scouts.spawn(parent, { task: "Buy", network: "open" }); await settle();
   const self = { house: "work", pet: id };
@@ -915,8 +973,13 @@ test("a restart is recorded when its VM starts and told after the reload (review
   // Its card open over the restart: answered after its VM started again, before the reload ends.
   await f.scouts.giveSecret(parent, id, "card_pin", "4321"); await settle();
   const sent = f.sent.length;
-  f.scouts.vmStartedAgain("work", id);
+  f.scouts.vmStopped("work", id);
+  // Stopped, not started again yet: nothing told.
+  f.scouts.restartTold("work", id); await settle();
+  expect(f.sent.slice(sent).filter((each) => each.pet === id)).toEqual([]);
+  // Its VM runs again (its agent still being set up, the plane not told yet): the Allow's value goes into it, and stays.
   f.cards.at(-1)!.resolve("yes"); await settle();
+  f.scouts.vmStartedAgain("work", id);
   f.scouts.restartTold("work", id); await settle();
   expect(f.delivered.map((each) => each.key)).toEqual(["passport_number", "card_pin"]);
   expect(f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text)).toEqual(["Household: secret card_pin was given by parent. Read /run/household/secrets/card_pin.", GONE("passport_number")]);
@@ -943,7 +1006,7 @@ test("a value written into the VM as it was before it started again is not there
   const told = f.sent.slice(sent).filter((each) => each.pet === id).map((each) => each.text);
   expect(told).toEqual([GONE("token")]);
   expect(f.requests(id)).toEqual([{ key: "token", status: "lost" }]);
-  expect(f.logs.at(-1)).toBe(`scout work/${id}: secret token: written into its VM before it started again, so it is not there`);
+  expect(f.logs.at(-1)).toBe(`scout work/${id}: secret token: written into its VM before a hold stopped it, so it is not there`);
   expect(await f.scouts.askSecret(self, "token")).toEqual({ key: "token", status: "pending" });
   await f.scouts.stop();
 });

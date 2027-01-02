@@ -2190,15 +2190,17 @@ VM-booting keeper for `SourceValues`' suites.
   its end removes it), so a run never goes on in a blank VM without its values and session; a running or paused one is
   adopted as ever, and one this process stopped and kept itself (`keptStopped`: its bot unavailable, say) starts again
   with its bot, as `docs/bots.md` promises. Its in-memory values do not survive that stop, so the resume is made
-  honest. The plane reports such a start the moment it succeeds (`PetPlane.onScoutStartedAgain` →
-  `Scouts.vmStartedAgain`, whatever becomes of the reload), which records what it lost: the names of the data in its
-  memory since its last boot, and each secret given or on its way (its delivery uncertain), moved to `lost` (kept in
-  the run's history) as a new instance of the request, so a card, an escalation or its timer of the old one decides
-  nothing, and a write that completes for the boot before it is never called given (`boots`). The daemon tells it
-  after every reload, for every placed scout (`restartTold`), so a reload that failed after the start loses none of
-  it: the scout and its thread, by name only, masked by the run's values (a name asked for is refused when it holds
-  one). `secret_ask` asks for a lost one again; a loss that could not be written is said so, and written first by
-  the next `secret_ask`. After every await of its start past its launch, readiness included, a run ended or lost stops
+  honest. The plane reports the hold's stop once it is confirmed (`PetPlane.onStoppedKept` → `Scouts.vmStopped`),
+  which records what it lost: a new boot (a write begun before completes as not there, never given), the names of the
+  data in its memory since the last one, and each secret given or on its way (its delivery uncertain), moved to
+  `lost` (kept in the run's history) as a new instance of the request. A card, an escalation, its timer, its reservation
+  or a failure of the old instance decides nothing of the one asked again; a value written after the stop goes into
+  the VM started again and stays. The plane reports the start the moment it succeeds (`onScoutStartedAgain`), and
+  the daemon tells it after every reload, for every placed scout (`restartTold`, never a reload's failure): the scout
+  and its thread, each until it has taken it and then never again, by name only, masked by the run's values (so is
+  every log line of a run, `logRun`; a name asked for is refused when it holds one, and one that does is not offered
+  to be asked again). `secret_ask` asks for a lost one again; a loss that could not be written is said so, and written
+  first by the next `secret_ask`. After every await of its start past its launch, readiness included, a run ended or lost stops
   there (`gone`), so no late line covers why it ended; an ended run's launch card takes no edit but `markEnded`'s own,
   and `markEnded` clears `lost`, `cardsFinal` and `makeable` for every path that ends a run. A scout whose
   placement failed is not in the reload's adoption pass (`Delivery.adopt`): it has no screen, so no "waiting in the
