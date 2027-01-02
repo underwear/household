@@ -375,9 +375,8 @@ async function importHeld(
     const carriesFiles = (id: string) => manifest.format === BACKUP.format
       ? manifest.data.some((row) => row.id === id && row.files.length > 0)
       : contributors.some((each) => each.id === id && each.data.kind === "files" && each.data.legacy === true && lstatSync(join(root, each.folder), { throwIfNoEntry: false })?.isDirectory() === true);
-    const holders = [...new Set([...(manifest.pluginsHoldingSecrets ?? []), ...carriedHolders(contributors, carriesFiles)])].sort();
-    const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id));
-    if (holding) log(holding);
+    /** This Household's contributors whose data the archive's carried parked data holds (their indexes, checked below: M9). */
+    const parkedData = new Set<string>();
     const config = entry(BACKUP.config);
     const database = entry(BACKUP.database);
     // A database's side files in the archive would be read as its own by the first open (a rollback journal applied to
@@ -520,11 +519,16 @@ async function importHeld(
       if (manifest.parked.length) mkdirSync(join(staging, "parked-in"));
       for (const restore of manifest.parked) {
         const dir = join(staging, "parked-in", restore);
-        copyParked(entry(`${BACKUP.parked}/${restore}`, "dir"), dir, `the backup's ${BACKUP.parked}/${restore}`, skipped(`${BACKUP.parked}/${restore}`));
+        const carriedIndex = copyParked(entry(`${BACKUP.parked}/${restore}`, "dir"), dir, `the backup's ${BACKUP.parked}/${restore}`, skipped(`${BACKUP.parked}/${restore}`));
+        for (const each of carriedIndex.entries) if (each.data && each.files.length) parkedData.add(each.data.id);
         // The same folder there already (the same backup restored again): decided now, so the commit only copies.
         carried.push({ restore, dir, already: parkedAlready(paths.stateDir, restore, dir) });
       }
     }
+    // Whose secrets it may hold, said once its carried parked data is read too (an older archive lists none, or only some).
+    const holders = [...new Set([...(manifest.pluginsHoldingSecrets ?? []), ...carriedHolders(contributors, (id) => carriesFiles(id) || parkedData.has(id))])].sort();
+    const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id));
+    if (holding) log(holding);
     // What it parks, recorded as a reader reads it, now: a name it cannot record refuses here, before any change.
     const parkedAt = now();
     const parkIndex = parking.length ? planParked({ created, household: from.version }, parkedAt.toISOString(), parking) : undefined;

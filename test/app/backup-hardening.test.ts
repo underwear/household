@@ -572,3 +572,32 @@ test("a holder whose lock file was replaced (taken over) neither refreshes nor r
   second.release();
   expect(existsSync(join(dir, "store.lock"))).toBe(false);
 });
+
+// ---- Fix round 1 (GPT M9, Opus m8): an import says whose secrets carried parked data holds --------------------------
+
+test("an older archive whose only sign-in is parked still gets the secret notice at import", async () => {
+  const source = await blank(false);
+  const from = tempDir();
+  mkdirSync(join(from, "one"));
+  writeFileSync(join(from, "one", "auth.json"), CODEX_AUTH);
+  const parking: Parking[] = [{ entry: { name: "codex-chatgpt", label: "Codex subscription", reason: "unknown", data: { id: "codex-chatgpt", version: 1 }, files: ["one/auth.json"] }, from: { dir: from } }];
+  writeParked(source.paths.stateDir, RESTORE, planParked({ created: "2026-12-23T12:00:00.000Z", household: "0.0.0" }, "2026-12-23T12:00:00.000Z", parking), parking);
+  const file = join(tempDir(), "parked-only.tar.gz");
+  await exportHousehold(source.deps, file);
+  const note = "this backup may hold the secrets of plugin ChatGPT sign-in (codex-chatgpt) (a sign-in's tokens, a GitHub App's private key): keep it as safely as the secrets it already holds";
+  expect(source.lines).toContain(note);
+  const dir = tempDir();
+  await unpackFile(file, dir, 1e9);
+  const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+  delete manifest.pluginsHoldingSecrets;
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest));
+  const older = join(tempDir(), "older.tar.gz");
+  await packDir(dir, older);
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  const runtime = new FakeRuntime();
+  runtime.homesDir = homesRoot(paths);
+  runtime.skillsDir = houseSkillsRoot(paths.stateDir);
+  const lines: string[] = [];
+  await importHousehold({ paths, runtime, log: (line) => lines.push(line) }, older);
+  expect(lines).toContain(note);
+});
