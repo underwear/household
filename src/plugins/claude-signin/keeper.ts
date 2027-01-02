@@ -506,7 +506,8 @@ export class ClaudeKeeper {
   }
 
   private async exchange(ref: KeyRef, store: PluginSigninStore, vm: PluginUtilityVm, lease: Lease, signal: AbortSignal): Promise<Outcome> {
-    const read = await store.read("credentials.json");
+    // Read under its lease: the exchange is dispatched only while the file is still this very read (r2 H3).
+    const read = await store.read("credentials.json", lease);
     // No keeper holds the key's life any more (its last bot gone, M2): nothing is dispatched.
     if (signal.aborted) return "stopped";
     const current = read ? parseCredentials(read.text) : undefined;
@@ -534,7 +535,7 @@ export class ClaudeKeeper {
     // The lease's own state decides (core's `leaseState`): `closing` (a disable's or a stop's drain) keeps trying until
     // the host ends the lease, `ended` stops at once, `live` within `KEEP_ROTATED_MS` (H1, M2).
     const keepUntil = this.now() + KEEP_ROTATED_MS;
-    let wrote: void | "redundant" | "contested" | "conflict";
+    let wrote: void | "redundant" | "stale" | "contested" | "conflict";
     for (;;) {
       try { wrote = await store.writeCandidate(text, lease); break; } catch {
         const state = store.leaseState(lease);
@@ -551,6 +552,9 @@ export class ClaudeKeeper {
       this.log("info", `Claude sign-in '${ref.key}': a copy of the same sign-in was saved while it was renewed, with a token at least as fresh; Household kept that copy`);
       return "not-due";
     }
+    // The exchange brought nothing newer than the file it renews (its own refresh token, no fresher access: r2 M6): a failed
+    // renewal, the file kept as it is.
+    if (wrote === "stale") return "failed";
     // A file that is no sign-in of the key any more: the rotation kept beside it for repair (said by the next look).
     if (wrote === "conflict") return "withheld";
     // Another sign-in beside it (a refresh token of its own): both checked with Claude before either goes.
@@ -571,6 +575,8 @@ export class ClaudeKeeper {
    * again at the next start. Never either deleted on local evidence.
    */
   private async contest(ref: KeyRef, store: PluginSigninStore, vm: PluginUtilityVm, lease: Lease, candidate: { text: string; digest: string }, outside: string | undefined): Promise<Outcome> {
+    // The outside copy is always checked first: one that couldn't be read now leaves the decision for its check (r2 M3).
+    if (outside === undefined) return "pending";
     const check = async (text: string | undefined): Promise<boolean> => {
       const stdin = text === undefined ? undefined : forVerification(text);
       if (stdin === undefined) return false;
@@ -631,7 +637,9 @@ export class ClaudeKeeper {
   private async verify(ref: KeyRef, store: PluginSigninStore, signal: AbortSignal): Promise<Outcome> {
     if (!store.current()) return "gone";
     const candidate = await store.candidate();
-    if (!candidate) return "not-due";
+    // None to decide while the key still waits for a check (a contested copy that changed again, say): a check that
+    // couldn't decide, backed off, never looked at again at once (r2 M4); a start decides it anew.
+    if (!candidate) return store.withheld() === "pending" ? "pending" : "not-due";
     if (candidate.verdict === "foreign") return "foreign";
     if (candidate.outside !== undefined) {
       const vm = await this.vm(signal);

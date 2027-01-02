@@ -395,6 +395,56 @@ test("round 1 H2: a renewal whose credentials file turned into no sign-in of the
   expect(r.lines.filter((line) => line.includes("unfinished"))).toHaveLength(1);
 });
 
+test("r2 M3 (GPT): a contested renewal whose outside copy can't be read right now is left for its check: nothing checked, nothing promoted over it", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "contested";
+  r.store.outside = credentialsFile(credentials(r.clock.now + 9 * HOUR));
+  const candidate = r.store.candidate.bind(r.store);
+  let failedReads = 0;
+  r.store.candidate = async () => { if (failedReads++ === 0) throw new Error("EIO"); return candidate(); };
+  let checks = 0;
+  r.script.verifyProfile = () => { checks++; return profileAnswer(ORG); };
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(5_000);
+  await settle();
+  expect([exchanges(r.script).length, failedReads, checks, r.store.promoted, r.store.keptOutside]).toEqual([1, 1, 0, 0, 0]);
+  // Its check later reads both and checks the outside copy first (confirmed: kept).
+  await r.clock.advance(RETRY_MS + 60_000);
+  await settle();
+  expect([r.store.promoted, r.store.keptOutside, checks]).toEqual([0, 1, 1]);
+});
+
+test("r2 M4 (GPT): a check that finds no candidate to decide while the key still waits (a contested copy changed again) backs off, never loops", async () => {
+  const r = rig(30 * 60_000);
+  r.store.candidateText = credentialsFile(credentials(r.clock.now + 8 * HOUR));
+  let reads = 0;
+  // Bounded: a loop (the old behaviour) ends once its life is revoked at the eighth read.
+  r.store.candidate = async () => { if (++reads >= 8) r.store.life = false; return undefined; };
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  for (let i = 0; i < 5; i++) { await r.clock.advance(1_000); await settle(); }
+  expect(reads).toBeLessThanOrEqual(1);
+  expect(r.store.life).toBe(true);
+});
+
+test("r2 M6: a renewal that brings nothing newer (core answers stale) is a failed renewal: nothing promoted, backed off, the current token kept", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "stale";
+  const before = r.store.files["credentials.json"];
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  for (let i = 0; i < 5; i++) { await r.clock.advance(1_000); await settle(); }
+  expect([exchanges(r.script).length, r.store.promoted, r.store.files["credentials.json"] === before]).toEqual([1, 0, true]);
+  expect(r.lines.filter((line) => line.includes("renewal failed"))).toHaveLength(1);
+});
+
 test("a key whose life is gone (removed, signed in again) stays quiet: nothing published, nothing said, nothing scheduled", async () => {
   const r = rig(30 * 60_000);
   const log = outLog();

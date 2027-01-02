@@ -161,8 +161,9 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
    * at its first hold, shared by every hold of the request, a key's and a secret's alike: round 1, GPT M6); calls it off after.
    */
   const held = async (renewals: Promise<void>[], hold: AbortController, budget: { until?: number }) => {
-    budget.until ??= Date.now() + (options.holdMs ?? HOLD_MS);
-    const timer = setTimeout(() => hold.abort(), Math.max(0, budget.until - Date.now()));
+    // A monotonic clock: a wall-clock step never lengthens the bound (r2 M7).
+    budget.until ??= performance.now() + (options.holdMs ?? HOLD_MS);
+    const timer = setTimeout(() => hold.abort(), Math.max(0, budget.until - performance.now()));
     try { await Promise.race([Promise.all(renewals), new Promise<void>((done) => hold.signal.addEventListener("abort", () => done(), { once: true }))]); }
     finally { clearTimeout(timer); hold.abort(); }
   };

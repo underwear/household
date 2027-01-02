@@ -343,7 +343,9 @@ export class SigninCommits {
     const foreign = found.verdict?.candidate === descriptor.candidate;
     // Unchanged since the rotation: pending (or contested, or foreign with its verdict, or kept beside a file that was no
     // sign-in and still is the same bytes): decided at mint.
-    if (live.digest === descriptor.base) return "done";
+    // A conflict's record is looked at whole again even over the very bytes it names (r2 M2: a file moved away and put
+    // back, or repaired to what it was): it is never incomplete for good.
+    if (live.digest === descriptor.base && !descriptor.conflict) return "done";
     if (live.digest === descriptor.candidate && !foreign) { await removeAll(); return "done"; } // already promoted (identical copies)
     if (live.digest === descriptor.candidate) return "done"; // foreign and equal to the live file: kept, withheld
     // A third digest (a conflict's file since repaired included: re-decided at every start until resolved). Decided by what
@@ -363,8 +365,20 @@ export class SigninCommits {
     if (current !== descriptor.account) { await removeAll(); return "done"; }
     const liveCredential = credentialDigest(def.facts, live.text);
     if (foreign) {
-      if (descriptor.baseCredential !== undefined && liveCredential === descriptor.baseCredential) return "done";
-      await removeAll();
+      // The rejected credentials themselves (or the key's own base) rewritten: compared parsed, never by bytes (r2 H4): the
+      // verdict stays, rebased onto the copy, the key ended as before.
+      const candidateCredential = credentialDigest(def.facts, candidate.text);
+      if (liveCredential !== undefined && (liveCredential === candidateCredential || liveCredential === descriptor.baseCredential)) {
+        await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, base: live.digest }));
+        return "done";
+      }
+      // A third credential: a copy whose own file names its account (its metadata is the file) is the key's; any other
+      // copy's identity is uncertain (metadata beside it is the old sign-in's): its organization checked before it is
+      // served, as a contested candidate's outside copy (the rejected candidate itself never passes that check).
+      if (def.facts.meta.file === def.facts.canonical) { await removeAll(); return "done"; }
+      await folder.remove([CANDIDATE, VERDICT]);
+      const { conflict: _c, contested: _d, ...kept } = descriptor;
+      await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...kept, base: live.digest, contested: true }));
       return "done";
     }
     const relation = await this.keys.relation(def, folder, live.text, descriptor.baseCredential, candidate.text, current);

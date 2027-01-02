@@ -783,3 +783,28 @@ test("round 1 (GPT M6): a request waiting for a sign-in's key and for a source's
   }
 });
 
+test("round 2 (GPT M7): the one hold bound is measured on a monotonic clock: a wall clock stepping back never lengthens it", async () => {
+  logs.length = 0;
+  seen.length = 0;
+  const realNow = Date.now;
+  try {
+    at("mixed");
+    delete secrets["key.sub"];
+    delete secrets["secret.work.vault"];
+    coming = (secret) => (secret === "key.sub"
+      ? (secrets["key.sub"] === undefined ? { renewal: new Promise<void>((done) => setTimeout(() => { secrets["key.sub"] = "RENEWED-TOKEN"; const stepped = realNow() - 300; Date.now = () => stepped; done(); }, 250)) } : {})
+      : { renewal: new Promise<void>(() => {}) });
+    const started = performance.now();
+    const response = await call("/v1/messages", { authorization: "Bearer placeholder", "x-api-key": SOURCED });
+    const took = performance.now() - started;
+    expect(response.status).toBe(503);
+    await response.text();
+    expect(took).toBeLessThan(450);
+    expect(seen).toEqual([]);
+  } finally {
+    Date.now = realNow;
+    coming = undefined;
+    delete secrets["key.sub"];
+    at("sibling");
+  }
+});

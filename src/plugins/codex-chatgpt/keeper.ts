@@ -718,7 +718,7 @@ export class ChatgptKeeper {
     const keepUntil = this.now() + KEEP_ROTATED_MS;
     const lost = (): Result => (this.revoked(store) ? { outcome: "gone" } : { outcome: "failed", usable: false, why: "lost" });
     for (;;) {
-      let wrote: void | "redundant" | "contested" | "conflict";
+      let wrote: void | "redundant" | "stale" | "contested" | "conflict";
       try { wrote = await store.writeCandidate(text, lease); } catch {
         const state = (() => { try { return store.leaseState(lease); } catch { return "ended" as const; } })();
         if (state === "ended" || (state === "live" && this.now() >= keepUntil)) return lost();
@@ -726,6 +726,8 @@ export class ChatgptKeeper {
         if (!this.leaseMayWrite(store, lease)) return lost();
         continue;
       }
+      // Nothing newer than the store it renews (its own refresh token, no fresher access: r2 M6): a failed renewal.
+      if (wrote === "stale") return { outcome: "failed", usable: usable() };
       if (wrote === "redundant") {
         // A copy of the same sign-in (its refresh token the rotation's own), saved from outside while it exchanged, with a
         // token at least as fresh: kept; the renewal's result adds nothing (round 1, GPT M3: said at info, once).

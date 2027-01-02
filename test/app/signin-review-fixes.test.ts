@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { checkSignin } from "../../src/core/signin-facts";
 import { SAVE_UNCERTAIN_WORDS } from "../../src/app/signin-commits";
 import { sha256Hex } from "../../src/infra/plain-folder";
-import { attemptsOf, CODE, dispatched, drainLeases, fakeFlow, FIXTURE_FACTS, folderOf, LINK, pair, reconcileLives, rig, signedInKey, type Rig } from "./signin-kit";
+import { attemptsOf, CODE, dispatched, drainLeases, fakeFlow, FIXTURE_FACTS, folderOf, LINK, pair, reconcileLives, rig, signedInKey, type Rig, boundLease } from "./signin-kit";
 
 const tokenOf = (text: string): string => (JSON.parse(text) as { token: string }).token;
 
@@ -103,8 +103,8 @@ test("H10: a promotion whose cleanup fails keeps the key from an exchange until 
   await r.keys.promote(S, "k", life.id, sha256Hex(rotated(1)), { account: "org-a" }, lease);
   lease.end();
   const current = r.lives.of(S, "k")!;
-  expect(r.keys.lease(S, "k", current.id, drainLeases())).toBeUndefined();
-  for (let at = 0; at < 40 && r.keys.lease(S, "k", current.id, drainLeases()) === undefined; at++) await Bun.sleep(100);
+  expect(boundLease(r, "k", current.id, drainLeases())).toBeUndefined();
+  for (let at = 0; at < 40 && boundLease(r, "k", current.id, drainLeases()) === undefined; at++) await Bun.sleep(100);
   // Resolved: a new rotation goes in and is kept.
   r.keys.cut(S, "k");
   const next = dispatched(r, "k", current.id);
@@ -120,7 +120,7 @@ test("H10: a lease ended while its candidate is being written leaves the slot un
   const writing = r.keys.writeCandidate(S, "k", life.id, rotated(1), lease).catch(() => undefined);
   await Bun.sleep(30);
   lease.end();
-  expect(r.keys.lease(S, "k", life.id, drainLeases())).toBeUndefined();
+  expect(boundLease(r, "k", life.id, drainLeases())).toBeUndefined();
   paused.go();
   await writing;
 });
@@ -224,7 +224,7 @@ test("m2, m3, H4: a dispatched lease runs no second exchange; a dispatch taken b
   expect(r.keys.execGuard(lease, ["fixture", "exchange"], false, () => true)).toEqual({ refused: expect.stringContaining("one exchange") });
   lease.end();
   // Taken back: a reservation waiting for the dispatched holder is granted at once (the lease is provisional again).
-  const again = r.keys.lease(S, "k", life.id, drainLeases())! as { ended: boolean };
+  const again = boundLease(r, "k", life.id, drainLeases())! as { ended: boolean };
   const guard = r.keys.execGuard(again, ["fixture", "exchange"], true, () => true) as { still(): boolean; settle(unrun: boolean): void };
   guard.still();
   const reserving = r.keys.reserve(S, "k", "a1", new AbortController().signal);
@@ -234,10 +234,10 @@ test("m2, m3, H4: a dispatched lease runs no second exchange; a dispatch taken b
   expect(again.ended).toBe(true);
   release();
   // The stop.
-  const provisional = r.keys.lease(S, "k", life.id, drainLeases())! as { ended: boolean };
+  const provisional = boundLease(r, "k", life.id, drainLeases())! as { ended: boolean };
   r.keys.close();
   expect(provisional.ended).toBe(true);
-  expect(r.keys.lease(S, "k", life.id, drainLeases())).toBeUndefined();
+  expect(boundLease(r, "k", life.id, drainLeases())).toBeUndefined();
 });
 
 test("permit scope: a commit's permit passes only for its own source's fence", () => {
@@ -271,10 +271,10 @@ test("round 3 #1 (H10): an empty candidate folder a failed cleanup left is remov
   let free = false;
   const waiting = r.keys.whenFree(S, "k", current.id).then(() => { free = true; });
   await Bun.sleep(20);
-  expect([free, r.keys.lease(S, "k", current.id, drainLeases())]).toEqual([false, undefined]);
+  expect([free, boundLease(r, "k", current.id, drainLeases())]).toEqual([false, undefined]);
   await waiting;
   expect(existsSync(join(r.root, "k", ".household-candidate"))).toBe(false);
-  expect(r.keys.lease(S, "k", current.id, drainLeases())).toBeDefined();
+  expect(boundLease(r, "k", current.id, drainLeases())).toBeDefined();
 });
 
 test("round 3 #1 (H10): a suspension arriving at the promotion's final guard is waited for, then the promotion completes", async () => {

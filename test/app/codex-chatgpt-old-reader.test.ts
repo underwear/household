@@ -92,7 +92,8 @@ async function frozenStates(): Promise<Frozen[]> {
     await reconcileLives(r);
     const life = r.lives.of(FACTS.id, "k")!;
     const lease = dispatched(r, "k", life.id);
-    const text = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now(), account: how === "foreign" ? "account-2" : ACCOUNT });
+    // A rotation: its own refresh token (the exchange spent the old one).
+    const text = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now(), account: how === "foreign" ? "account-2" : ACCOUNT, refresh: "refresh-rotated" });
     await r.keys.writeCandidate(FACTS.id, "k", life.id, text, lease);
     if (how === "foreign") await r.keys.reject(FACTS.id, "k", life.id, sha256Hex(text), lease);
     if (how === "promote:descriptor") {

@@ -919,10 +919,15 @@ export interface PluginSigninStore {
    * neither verified (`diverged`: both kept until a start checks them again). Undefined: it is served as its store has it.
    */
   withheld(): "pending" | "foreign" | "mismatch" | "incomplete" | "diverged" | undefined;
-  /** One of its files and the revision it was read under (publish with it); undefined when absent. */
-  read(file: string): Promise<{ text: string; rev: number } | undefined>;
+  /**
+   * One of its files and the revision it was read under (publish with it); undefined when absent. Given its renewal's
+   * provisional `lease`, a read of the canonical file is what that renewal's exchange is built from: a source whose
+   * exchange is not sent the file itself must read it so, and its exchange is dispatched only while the file is still
+   * exactly that read (r2 H3).
+   */
+  read(file: string, lease?: Lease): Promise<{ text: string; rev: number } | undefined>;
   /** `read`'s text at once (for a synchronous view); undefined when absent, unusable or the life gone. */
-  readNow(file: string): string | undefined;
+  readNow(file: string, lease?: Lease): string | undefined;
   /**
    * The rotation waiting in quarantine, if any (`verdict`: a check found it another account's). `outside`: the key's live
    * copy when the candidate is contested by it (another credential than the candidate's and than the one its exchange
@@ -951,9 +956,12 @@ export interface PluginSigninStore {
    * own credential with an access token at least as fresh: kept, nothing written, the rotation set aside; `"contested"`, a
    * third credential: the rotation is written beside it, pending, and both must be verified (`candidate().outside`);
    * `"conflict"`, it is no sign-in of the key (half a file, another account's): the rotation is written beside it and the
-   * key withheld for repair, neither chosen (never promoted).
+   * key withheld for repair, neither chosen (never promoted). `"stale"`: the file unchanged, the rotation carries its own
+   * refresh token and no fresher access token: nothing written (a renewal that brought nothing newer).
+   * Compatibility (fix round 1–2): earlier builds answered only `"changed"` and `"conflict"`; a plugin written for them
+   * treats anything else as a failed renewal.
    */
-  writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "contested" | "conflict">;
+  writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "stale" | "contested" | "conflict">;
   /**
    * The candidate checked as the marker's account: it becomes the canonical file. A contested one only with
    * `outside: "unverified"` (its outside copy checked and not verified).

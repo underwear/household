@@ -42,6 +42,11 @@ interface ExchangeHolder {
   input?: string;
   /** The digest of that input's credential (`SigninFacts.credential`, H-A): the credential the exchange spends. */
   inputCredential?: string;
+  /**
+   * The digest of the canonical file as the renewal read it under this lease to build its exchange (r2 H3: a source
+   * whose exchange's stdin is not that file): at the spawn the file must still be exactly that, or nothing is dispatched.
+   */
+  readFor?: string;
 }
 interface VerifyHolder { kind: "verify"; id: string; lease: LeaseToken; life: string; marker: string; candidate: string; end(): void }
 interface AttemptHolder { kind: "attempt"; id: string; attempt: string }
@@ -335,7 +340,9 @@ export class SigninKeys {
           const def = this.def(source);
           const spec = def?.facts.files.find((each) => each.name === def.facts.canonical);
           try { input = def && spec ? this.folder(def, key).readNow(def.facts.canonical, spec.maxBytes) : undefined; } catch { input = undefined; }
-          if (input === undefined) return false;
+          // Exactly the read its exchange was built from (r2 H3): a file changed since, or none read under the lease, is
+          // nothing dispatched (the renewal looks again).
+          if (input === undefined || holder.readFor === undefined || sha256Hex(input) !== holder.readFor) return false;
         }
         holder.state = "dispatched";
         holder.input = sha256Hex(input);
@@ -380,7 +387,7 @@ export class SigninKeys {
   }
 
   /** File `file` of key `key` under life `life`: its text and the revision it was read under (rechecked after). */
-  async read(source: string, key: string, life: string, file: string): Promise<{ text: string; rev: number } | undefined> {
+  async read(source: string, key: string, life: string, file: string, lease?: unknown): Promise<{ text: string; rev: number } | undefined> {
     const def = this.need(source);
     const spec = def.facts.files.find((each) => each.name === file);
     if (!spec) throw new HouseholdError(`key '${key}': ${String(file).slice(0, 40)} is not one of its sign-in's files`);
@@ -391,15 +398,27 @@ export class SigninKeys {
     const after = this.alive(source, key, life);
     if (!after) throw new StoreRevoked(key);
     if (after.rev !== rev) throw new StoreBusy(key);
+    if (lease !== undefined && file === def.facts.canonical) this.readUnder(source, key, life, lease, read?.digest);
     return read === undefined ? undefined : { text: read.text, rev };
   }
 
   /** `read`, at once (the key list is built in one go): undefined when nothing usable is there or the life is gone. */
-  readNow(source: string, key: string, life: string, file: string): string | undefined {
+  readNow(source: string, key: string, life: string, file: string, lease?: unknown): string | undefined {
     const def = this.need(source);
     const spec = def.facts.files.find((each) => each.name === file);
     if (!spec || !this.alive(source, key, life)) return undefined;
-    return this.folder(def, key).readNow(file, spec.maxBytes);
+    const text = this.folder(def, key).readNow(file, spec.maxBytes);
+    if (lease !== undefined && file === def.facts.canonical) this.readUnder(source, key, life, lease, text === undefined ? undefined : sha256Hex(text));
+    return text;
+  }
+
+  /** The canonical file read under a provisional exchange lease of life `life`: what its exchange is built from (r2 H3). */
+  private readUnder(source: string, key: string, life: string, lease: unknown, digest: string | undefined): void {
+    const found = lease && typeof lease === "object" ? this.byLease.get(lease) : undefined;
+    const holder = found?.source === source && found.key === key ? found.holder : undefined;
+    if (holder?.kind !== "exchange" || holder.state !== "provisional" || holder.life !== life || this.state(source, key).holder !== holder) return;
+    if (digest === undefined) delete holder.readFor;
+    else holder.readFor = digest;
   }
 
   /**
@@ -447,14 +466,14 @@ export class SigninKeys {
    * file now; the marker's account), the revision moved before it (no value served from here on), then the candidate.
    * The slot stays unavailable to a successor until this write has settled (H10).
    */
-  async writeCandidate(source: string, key: string, life: string, text: string, lease: unknown): Promise<void | "redundant" | "contested" | "conflict"> {
+  async writeCandidate(source: string, key: string, life: string, text: string, lease: unknown): Promise<void | "redundant" | "stale" | "contested" | "conflict"> {
     const def = this.need(source);
     const holder = this.holding(source, key, lease, life);
     if (!holder || holder.kind !== "exchange") throw new HouseholdError(`key '${key}': a candidate is written under the dispatched exchange's lease only`);
     const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
     if (typeof text !== "string" || text.includes("\u0000") || !text.isWellFormed() || new TextEncoder().encode(text).length > spec.maxBytes || spec.check(text) !== undefined) throw new HouseholdError(`key '${key}': that candidate is not its sign-in's file`);
     const guard = () => { if (!this.alive(source, key, life) || this.holding(source, key, lease, life) !== holder) throw new StoreRevoked(key); };
-    return this.issued(source, key, () => this.locked(source, key, async (): Promise<void | "redundant" | "contested" | "conflict"> => {
+    return this.issued(source, key, () => this.locked(source, key, async (): Promise<void | "redundant" | "stale" | "contested" | "conflict"> => {
       await this.seam("candidate:prepare", key);
       guard();
       const folder = this.folder(def, key, guard);
@@ -478,6 +497,12 @@ export class SigninKeys {
       // one with the candidate's own credential, redundant when its access token is at least as fresh (the rotation set
       // aside), else rebased onto; one with a third credential, contested (both kept, both to be verified before either
       // goes); no complete sign-in of the key (half a file, another account's), the rotation kept beside it for repair.
+      // The file it renews unchanged: a rotation that carries that file's own refresh token and no fresher access token
+      // brings nothing newer (r2 M6): nothing written, never promoted over the usable file.
+      if (base !== undefined && (holder.input === undefined || base.digest === holder.input)) {
+        const kept = credentialDigest(def.facts, base.text);
+        if (kept !== undefined && kept === credentialDigest(def.facts, text) && !fresherThan(def.facts, text, base.text)) return "stale";
+      }
       let conflict = base === undefined;
       let contested = false;
       if (base !== undefined && holder.input !== undefined && base.digest !== holder.input) {

@@ -202,7 +202,7 @@ export class FakeStore implements PluginSigninStore {
    * of the same sign-in, nothing written) or `contested` (another sign-in: the candidate written beside it), round 1.
    */
   changedUnder?: { text: string; as: "redundant" | "contested" };
-  async writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "contested" | "conflict"> {
+  async writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "stale" | "contested" | "conflict"> {
     if (!this.holds(lease)) throw new Error("not its lease");
     if (this.failWrites > 0) { this.failWrites--; throw new Error("EIO"); }
     const changed = this.changedUnder;

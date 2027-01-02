@@ -167,7 +167,7 @@ export class FakeStore implements PluginSigninStore {
   current(): boolean { return this.life; }
   withheld() { return !this.life ? undefined : this.heldBoth ? "diverged" as const : this.heldConflict ? "incomplete" as const : this.verdict ? "foreign" as const : this.candidateText !== undefined ? "pending" as const : this.withheldAs; }
   /** What core answers the next candidate write (round 1): a copy beside it `redundant`, `contested` (its `outside`) or a `conflict`. */
-  answer?: "redundant" | "contested" | "conflict";
+  answer?: "redundant" | "stale" | "contested" | "conflict";
   /** The live copy a contested candidate waits beside. */
   outside?: string;
   heldBoth = false;
@@ -192,11 +192,12 @@ export class FakeStore implements PluginSigninStore {
   closing = false;
   leaseState(lease: Lease) { return this.life && this.holds(lease) ? (this.closing ? "closing" as const : "live" as const) : "ended" as const; }
   private holds(lease: Lease) { return this.holder?.lease === lease && !(lease as { ended?: boolean }).ended; }
-  async writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "contested" | "conflict"> {
+  async writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "stale" | "contested" | "conflict"> {
     if (!this.holds(lease)) throw new Error("not its lease");
     const answer = this.answer;
     delete this.answer;
     // The copy saved meanwhile (`outside`, when given) is the file now.
+    if (answer === "stale") return answer;
     if (answer === "redundant") { if (this.outside !== undefined) { this.files["credentials.json"] = this.outside; delete this.outside; this.rev++; } return answer; }
     this.candidateText = text; this.rev++;
     if (answer === "conflict") { this.withheldAs = "incomplete"; this.heldConflict = true; }

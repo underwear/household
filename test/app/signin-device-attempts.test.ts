@@ -455,7 +455,8 @@ const storeAt = (now: number, at: number, expires: number, refresh = "refresh-fa
  */
 async function leftCandidate(old: string, candidateText: string, live: (old: string) => string, facts = CODEX_FACTS, descriptor?: (d: Record<string, unknown>) => Record<string, unknown>) {
   const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
-  const r = rig(undefined, facts, "codex-chatgpt");
+  // The candidate written as the real source writes it; the start reads with `facts`.
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
   const dir = join(r.root, "k"), path = join(dir, "auth.json"), candidate = join(dir, ".household-candidate", "auth.json"), descriptorPath = join(dir, ".household-candidate", "candidate.json");
   mkdirSync(dir, { recursive: true });
   writeFileSync(path, old, { mode: 0o600 });
@@ -655,4 +656,116 @@ test("round 1 (Opus m5): no reminder times for a key held back for anything but 
   check.end();
   const foreign = await timesOf(r.dir);
   expect([foreign.withheld, foreign.times]).toEqual(["foreign", undefined]);
+});
+
+// ---- round 2 (GPT r2) ------------------------------------------------------------------------------------------------
+
+/** A Claude key `k` with pair `files`, its life minted: the rig and the life's id. */
+async function claudeKey(files: Record<string, string>) {
+  const { writeFileSync, mkdirSync } = await import("node:fs");
+  const { FACTS: CLAUDE_FACTS, ORG } = await import("../plugins/claude-signin-kit");
+  const r = rig(undefined, CLAUDE_FACTS, "claude-signin");
+  const dir = join(r.root, "k");
+  mkdirSync(dir, { recursive: true });
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text, { mode: 0o600 });
+  await r.config.addKey("k", { provider: CLAUDE_FACTS.provider, value: `${CLAUDE_FACTS.marker.prefix}${ORG}` });
+  await reconcileLives(r);
+  return { r, id: r.lives.of(CLAUDE_FACTS.id, "k")!.id, dir, facts: CLAUDE_FACTS, org: ORG };
+}
+
+test("r2 H3 (GPT): a Claude exchange is dispatched only while the credentials file is still the read its stdin was built from; one never read under its lease dispatches nothing", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const { credentials, pairFiles } = await import("../plugins/claude-signin-kit");
+  const now = Date.now();
+  const { r, id, dir, facts } = await claudeKey(pairFiles(credentials(now - H)));
+  const lease = r.keys.lease(facts.id, "k", id, drainLeases())! as { end(): void };
+  const guardOf = () => r.keys.execGuard(lease, facts.exchange, true, () => true, "refresh\nscopes\n") as { precheck(): boolean; still(): boolean };
+  // Never read under the lease: nothing dispatched.
+  expect(guardOf().still()).toBe(false);
+  // Read A, then a newer sign-in B saved before the spawn: nothing dispatched (the renewal looks again).
+  await r.keys.read(facts.id, "k", id, "credentials.json", lease);
+  writeFileSync(join(dir, "credentials.json"), pairFiles(credentials(now + 9 * H))["credentials.json"]!);
+  const guard = guardOf();
+  expect(guard.precheck()).toBe(true);
+  expect(guard.still()).toBe(false);
+  expect(r.keys.holderOf(facts.id, "k")).toBe("provisional");
+  // B read under the lease: dispatched, bound to B.
+  await r.keys.read(facts.id, "k", id, "credentials.json", lease);
+  expect(guardOf().still()).toBe(true);
+  expect(r.keys.holderOf(facts.id, "k")).toBe("dispatched");
+  lease.end();
+});
+
+for (const mode of ["rejected rewritten", "third copy"] as const) {
+  test(`r2 H4 (GPT): after a Claude renewal was found another account's, ${mode === "rejected rewritten" ? "the rejected credentials rewritten as the live file keep their verdict: the key stays ended, nothing served" : "a third copy beside old metadata is served only after its organization is checked (contested, the verdict gone)"}`, async () => {
+    const { writeFileSync, existsSync } = await import("node:fs");
+    const { credentials, pairFiles } = await import("../plugins/claude-signin-kit");
+    const { credentialsFile } = await import("../../src/plugins/claude-signin/facts");
+    const { sha256Hex } = await import("../../src/infra/plain-folder");
+    const now = Date.now();
+    const a = pairFiles(credentials(now - H));
+    const { r, id, dir, facts } = await claudeKey(a);
+    const lease = dispatched(r, "k", id);
+    const foreignCreds = credentials(now + 6 * H);
+    const b = credentialsFile(foreignCreds);
+    expect(await r.keys.writeCandidate(facts.id, "k", id, b, lease)).toBeUndefined();
+    await r.keys.reject(facts.id, "k", id, sha256Hex(b), lease);
+    lease.end();
+    expect(r.lives.of(facts.id, "k")!.withheld).toBe("foreign");
+    const live = mode === "rejected rewritten" ? JSON.stringify(JSON.parse(b)) : credentialsFile(credentials(now + 9 * H));
+    writeFileSync(join(dir, "credentials.json"), live);
+    const next = rig(r.dir, facts, "claude-signin");
+    await next.commits.recover(next.def);
+    await reconcileLives(next);
+    const life = next.lives.of(facts.id, "k")!;
+    if (mode === "rejected rewritten") {
+      expect([life.withheld, existsSync(join(dir, ".household-candidate", "verdict.json"))]).toEqual(["foreign", true]);
+    } else {
+      expect([life.withheld, existsSync(join(dir, ".household-candidate", "verdict.json")), (await next.keys.candidate(facts.id, "k", life.id))?.outside === live]).toEqual(["pending", false, true]);
+    }
+    expect(readFileSync(join(dir, "credentials.json"), "utf8")).toBe(live);
+  });
+}
+
+test("r2 M2 (GPT): a rotation kept as a conflict while the live file was moved away is decided again at a start once that very file is back: rebased, pending, never incomplete for good", async () => {
+  const { mkdirSync, writeFileSync, renameSync } = await import("node:fs");
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const dir = join(r.root, "k"), path = join(dir, "auth.json");
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const old = storeAt(now, -24, -8), rotated = storeAt(now, -1, 200, "rotated-fake");
+  writeFileSync(path, old, { mode: 0o600 });
+  await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+  await reconcileLives(r);
+  const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, old);
+  renameSync(path, `${path}.away`);
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, rotated, lease)).toBe("conflict");
+  lease.end();
+  renameSync(`${path}.away`, path);
+  for (let start = 0; start < 2; start++) {
+    const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+    await next.commits.recover(next.def);
+    await reconcileLives(next);
+    expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("pending");
+  }
+  expect(readFileSync(join(dir, ".household-candidate", "auth.json"), "utf8")).toBe(rotated);
+});
+
+test("r2 M6 (GPT): over an unchanged file, a rotation with that file's own refresh token and an older access token brings nothing newer: nothing written, the usable file kept", async () => {
+  const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const dir = join(r.root, "k"), path = join(dir, "auth.json");
+  mkdirSync(dir, { recursive: true });
+  const live = storeText({ expiresAt: Date.now() + H, account: ACCOUNT });
+  writeFileSync(path, live, { mode: 0o600 });
+  await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+  await reconcileLives(r);
+  const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, live);
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, storeText({ expiresAt: Date.now() - H, account: ACCOUNT }), lease)).toBe("stale");
+  lease.end();
+  expect([readFileSync(path, "utf8") === live, existsSync(join(dir, ".household-candidate")), r.lives.of(CODEX_FACTS.id, "k")!.withheld]).toEqual([true, false, undefined]);
+  // A fresher one with the same refresh token (a provider that doesn't rotate it) is an ordinary renewal.
+  const again = dispatched(r, "k", id, live);
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, storeText({ expiresAt: Date.now() + 9 * DAY, account: ACCOUNT }), again)).toBeUndefined();
+  again.end();
 });

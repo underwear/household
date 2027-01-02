@@ -109,7 +109,8 @@ export async function renew(state: SignerState, key: string, stopAt?: "lease" | 
   const lease: Lease | undefined = store.lease(`renewal of key ${key}`);
   if (!lease) { await vm.close(); return "no lease"; }
   if (stopAt === "lease") { lease.end(); await vm.close(); return "cut"; }
-  const read = await store.read("credentials.json");
+  // Read under its lease: what its exchange is built from (r2 H3).
+  const read = await store.read("credentials.json", lease);
   const exchanged = await vm.exec(["fixture", "exchange"], read?.text ?? "", 30_000, lease, { dispatch: true });
   if (exchanged.unrun) { lease.end(); await vm.close(); return "unrun"; }
   if (!exchanged.ok) { lease.end(); await vm.close(); return "failed"; }

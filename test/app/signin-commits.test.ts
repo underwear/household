@@ -340,7 +340,9 @@ test("§3.6 at a start: each state decided under the mutex, idempotent, and what
     { parts: { descriptor: "ok", file: "candidate", canonical: "candidate" }, left: false, state: undefined }, // already promoted
     { parts: { descriptor: "ok", file: "candidate", canonical: "neither" }, left: true, state: "pending" }, // an older release's write: contested (both checked, round 1)
     { parts: { descriptor: "ok", file: "candidate", verdict: true, canonical: "base" }, left: true, state: "foreign" }, // verdict over pending
-    { parts: { descriptor: "ok", file: "candidate", verdict: true, canonical: "neither" }, left: false, state: undefined }, // superseded: verdict goes too
+    // A third copy after a foreign verdict, beside metadata that is the old sign-in's: its identity uncertain, contested
+    // (checked before served), the verdict gone (r2 H4).
+    { parts: { descriptor: "ok", file: "candidate", verdict: true, canonical: "neither" }, left: true, state: "pending" },
     { parts: { file: "candidate" }, left: true, state: "incomplete" }, // a file without a descriptor
     { parts: { descriptor: "malformed", file: "candidate" }, left: true, state: "incomplete" },
     { parts: { descriptor: "ok", file: "other", canonical: "base" }, left: true, state: "incomplete" }, // truncated or foreign staging
