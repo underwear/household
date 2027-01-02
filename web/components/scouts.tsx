@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { gib, type HostCapacity } from "../../src/core/resources";
 import { houseFeatures } from "../../src/core/house-features";
+import { richNodes } from "../../src/core/rich-text";
 import { secretHostsWords } from "../../src/core/scouts";
 import { api, type HarnessView, type WorkspaceView, type KeyView, type SecretView } from "../api";
 import { dataOf, RoutinesSection } from "./routines";
@@ -12,7 +13,7 @@ import { FeatureOff } from "./workspace";
 import { Cell, FormGrid, List, ListRow, Page, Section } from "./layout";
 import { Link } from "./link";
 import { keysFor, useHarnessForm } from "./bots";
-import { SkillPreview } from "./skills";
+import { ChatNodes, householdLines, PlainText } from "./chat-body";
 import { FreeLink } from "./workspace-resources";
 
 type Notify = (text: string, warning?: boolean) => void;
@@ -272,11 +273,22 @@ export function ScoutRuns({ house, pets = [], runs, running = false, refresh, sa
         })}
       </List>
       {report && (
-        <Dialog onClose={() => setReport(undefined)} spec={{ title: "Scout report", confirmLabel: "Done", onConfirm: async () => {}, children: <SkillPreview content={report.report ?? ""} parseFrontmatter={false} /> }} />
+        <Dialog onClose={() => setReport(undefined)} spec={{ title: "Scout report", confirmLabel: "Done", onConfirm: async () => {}, children: <ScoutReport run={report} /> }} />
       )}
       {dialog.element}
     </>
   );
+}
+
+/**
+ * A scout's last message as it is written (`reportFormat`): its channel's reply markup (`html`, Telegram's) drawn from
+ * an allowlist of elements (`richNodes`: no markup from the text, links per `linkAllowed`), its line breaks kept; plain
+ * text (a rich reply, `parent_send`, a finish) exactly as written, nothing read as Markdown or HTML.
+ */
+export function ScoutReport({ run }: { run: Pick<ScoutRunView, "report" | "reportFormat"> }) {
+  const text = run.report ?? "";
+  const nodes = useMemo(() => (run.reportFormat === "html" ? householdLines(richNodes(text)) : undefined), [text, run.reportFormat]);
+  return <div className="scout-report">{nodes ? <ChatNodes nodes={nodes} lines /> : <PlainText text={text} />}</div>;
 }
 
 const agentValue = ({ agent, key, model, mode, reasoningEffort }: ReturnType<typeof useHarnessForm>["value"]): ScoutHarness =>

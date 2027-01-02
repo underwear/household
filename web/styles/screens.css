@@ -515,6 +515,11 @@ button.setup-head:hover .setup-name { color: var(--ink); }
 .connector-notice { display: flex; align-items: baseline; gap: var(--space-2); font: 400 var(--text-sm)/1.45 var(--font-sans); color: var(--muted); }
 .connector-notice > .dot { translate: 0 -1px; }
 
+/* A scout's report in its dialog: as written (plain) or its channel's markup, read like a message. */
+.scout-report { max-width: 72ch; font: 400 var(--text-base)/1.6 var(--font-sans); overflow-wrap: anywhere; }
+.scout-report a { text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 3px; }
+.scout-report a:hover { text-decoration-color: currentColor; }
+
 /* The web chat's message bodies (components/chat-body.tsx). */
 .chat-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-rich { overflow-wrap: anywhere; }
