@@ -287,10 +287,6 @@ export class PluginSignins {
       promote: (digest: string, verified: { account: string; outside?: "unverified" }, lease: Lease) => held(lease, () => keys.promote(source, key, life, digest, verified, lease)),
       keepOutside: (digest: string, lease: Lease) => held(lease, () => keys.keepOutside(source, key, life, digest, lease)),
       holdBoth: (digest: string, lease: Lease) => held(lease, () => keys.holdBoth(source, key, life, digest, lease)),
-      choose: (digest: string, pick: "outside" | "candidate", lease: Lease) => held(lease, () => keys.choose(source, key, life, digest, pick, lease)),
-      reserve: async () => { const found = await on(() => keys.kept(source, key, life)); if (!run.alive()) throw new StoreRevoked(key); return found; },
-      fallBack: (lease: Lease) => held(lease, () => keys.fallBack(source, key, life, lease)),
-      reserveFailed: (lease: Lease) => held(lease, () => keys.reserveFailed(source, key, life, lease)),
       reject: (digest: string, lease: Lease) => held(lease, () => keys.reject(source, key, life, digest, lease)),
       writeMeta: (text: string, lease: Lease) => held(lease, () => keys.writeMeta(source, key, life, text, lease)),
     });

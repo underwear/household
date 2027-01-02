@@ -1901,10 +1901,7 @@ sign-in VM for it). The coordinator is `app/plugin-signins.ts`; its parts:
   redundant when its access token expires no earlier (`fresherThan`: the two files' expiries, never the clock; said at
   info), else rebased onto; a third credential, `contested` (both kept, pending: the keeper verifies both through
   `candidate().outside`, then `keepOutside`, `promote` with `outside: "unverified"`, or `holdBoth` (`diverged`, decided
-  again at every start); a source that can't verify with its provider (ChatGPT) `choose`s the copy issued later by the
-  tokens' own claims, the other kept aside in `.household-reserve/` (never deleted) for one `fallBack` when the copy in use
-  is refused for certain, then `reserveFailed` (`diverged`, kept across restarts); no complete sign-in, `conflict`
-  (incomplete, decided again at a start once it is one). A live install that throws runs the
+  again at every start); no complete sign-in, `conflict` (incomplete, decided again at a start once it is one). A live install that throws runs the
   same undo before its fence goes; an undo that throws too leaves the name `stuck` until a restart.
 - **Saves** (`app/signin-saves.ts`) are the host's, counted through the stop: past its cutoff one not renamed yet is
   refused, one renamed finishes within the write grace. **Attempts** (`app/signin-attempts.ts`) check the link by its pin,

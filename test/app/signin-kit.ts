@@ -199,11 +199,10 @@ export function dispatched(r: Rig, key: string, life: string, stdin?: string) {
 
 /**
  * A contested candidate of key `key` (round 1: beside a copy with a credential of its own) decided as its keeper's check
- * would: `outside`, that copy verified (kept, the candidate set aside); `hold`, neither could be (both kept, `diverged`);
- * `issuance`, ChatGPT's: the copy issued later used, the other kept aside.
+ * would: `outside`, that copy verified (kept, the candidate set aside); `hold`, neither could be (both kept, `diverged`).
  * Resolves whether there was one.
  */
-export async function settleContest(r: Rig, key: string, how: "outside" | "hold" | "issuance"): Promise<boolean> {
+export async function settleContest(r: Rig, key: string, how: "outside" | "hold"): Promise<boolean> {
   const source = r.def.facts.id;
   const life = r.lives.of(source, key);
   if (!life || life.withheld !== "pending") return false;
@@ -213,14 +212,7 @@ export async function settleContest(r: Rig, key: string, how: "outside" | "hold"
   if (!lease) throw new Error("no verify lease for a contested candidate");
   try {
     if (how === "outside") await r.keys.keepOutside(source, key, life.id, candidate.digest, lease);
-    else if (how === "hold") await r.keys.holdBoth(source, key, life.id, candidate.digest, lease);
-    else {
-      // ChatGPT's keeper's decision (round 1): the copy issued later, the other kept aside.
-      const { issuedLater } = await import("../../src/plugins/codex-chatgpt/keeper");
-      const pick = issuedLater(candidate.outside, candidate.text, life.marker.slice(r.def.facts.marker.prefix.length));
-      if (pick === undefined) await r.keys.holdBoth(source, key, life.id, candidate.digest, lease);
-      else await r.keys.choose(source, key, life.id, candidate.digest, pick, lease);
-    }
+    else await r.keys.holdBoth(source, key, life.id, candidate.digest, lease);
   } finally { lease.end(); }
   return true;
 }

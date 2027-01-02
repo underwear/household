@@ -142,8 +142,7 @@ test("every frozen state opened by v0.26.1's and P6.4's readers: never another a
 
 /** v0.26.1's own refresh of key `key`'s store (its host refresher, the host Codex faked): the rotated store, written through its link. */
 async function v0261Rotate(r: Rig, key: string): Promise<string> {
-  // Issued after the downgrade: a minute after the frozen state's own tokens (claims have seconds, the states are set up within one).
-  const rotated = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now() + 60_000, lastRefreshAt: Date.now(), refresh: "refresh-v0261" });
+  const rotated = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now(), lastRefreshAt: Date.now(), refresh: "refresh-v0261" });
   await clearAttempts(r.root);
   await refreshFile(join(r.root, key, "auth.json"), async (home) => { writeFileSync(join(home, "auth.json"), rotated); });
   return rotated;
@@ -151,15 +150,14 @@ async function v0261Rotate(r: Rig, key: string): Promise<string> {
 
 /** P6.4's own renewal write (its writeKeyFile: a temporary file renamed over the store). */
 function p64Rotate(r: Rig, key: string): string {
-  // Issued after the downgrade: a minute after the frozen state's own tokens (claims have seconds, the states are set up within one).
-  const rotated = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now() + 60_000, lastRefreshAt: Date.now(), refresh: "refresh-p64" });
+  const rotated = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now(), lastRefreshAt: Date.now(), refresh: "refresh-p64" });
   const temporary = join(r.root, key, ".auth.json.tmp-p64");
   writeFileSync(temporary, rotated, { mode: 0o600 });
   renameSync(temporary, join(r.root, key, "auth.json"));
   return rotated;
 }
 
-test("re-upgrade after an old reader rotated a frozen state's store in place: its rotation, the newer issuance, is adopted and served; a candidate of this release's beside it is kept aside (never deleted, round 1); a stage undone by what is provably ours", async () => {
+test("re-upgrade after an old reader rotated a frozen state's store in place: its rotation is kept and served; a candidate of this release's beside it is contested, never superseded on local evidence (round 1): both kept, the key held back (ChatGPT's check can't tell which works); a stage undone by what is provably ours", async () => {
   let renewed = 0, contested = 0;
   for (const state of await frozenStates()) {
     if (state.serves === "none") continue; // signed out there: the old reader renews nothing
@@ -171,15 +169,14 @@ test("re-upgrade after an old reader rotated a frozen state's store in place: it
       const next = codexRig(dir);
       await next.commits.recover(next.def);
       await reconcileLives(next);
-      // A contested candidate: ChatGPT's keeper uses the copy issued later (the old reader's, just now).
-      const decided = await settleContest(next, "k", "issuance");
-      if (decided) contested++;
+      const held = await settleContest(next, "k", "hold");
+      if (held) contested++;
       const life = next.lives.of(FACTS.id, "k");
-      expect({ state: state.name, who, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, who, live: "live", withheld: undefined });
+      expect({ state: state.name, who, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, who, live: "live", withheld: held ? "diverged" : undefined });
       expect({ state: state.name, who, canonical: folderOf(next.root, "k")["auth.json"] }).toEqual({ state: state.name, who, canonical: rotated });
-      const left = Object.keys(folderOf(next.root, "k")).filter((name) => name.startsWith(".household-")).sort();
-      expect({ state: state.name, who, left }).toEqual({ state: state.name, who, left: decided ? [".household-reserve/auth.json", ".household-reserve/reserve.json"] : [] });
-      // And the store adopted is what the old reader reads back after a downgrade.
+      const left = Object.keys(folderOf(next.root, "k")).filter((name) => name.startsWith(".household-"));
+      expect({ state: state.name, who, left: held ? left.every((name) => name.startsWith(".household-candidate/")) && left.length > 0 : left.length === 0 }).toEqual({ state: state.name, who, left: true });
+      // And the store kept is what the old reader reads back after a downgrade.
       expect(await readLocalCodexAuth(ACCOUNT, { home: join(next.root, "k") }).then((auth) => auth.accessToken)).toBe(accessOf(rotated));
     }
   }

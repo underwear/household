@@ -10,9 +10,6 @@ import { listPlainFolder, plainEntryKind, readPlainBytes, removePlainEntry, rena
  * - `<root>/<key>/.household-next/`: a save's stage, each file's copy, then `commit.json` (its presence: staged);
  * - `<root>/<key>/.household-candidate/`: a rotation's quarantine, `candidate.json` first, then the candidate, and
  *   `verdict.json` once a check found it another account's;
- * - `<root>/<key>/.household-reserve/`: a copy kept aside when a contested candidate was decided without a provider's
- *   check (ChatGPT's, fix round 1): the copy not chosen, then `reserve.json`; once fallen back to, `reserve.json` alone
- *   (`used`), and `failed` once that copy was refused too;
  * - `<root>/.household-disposal-<op>/`: a key's whole folder moved aside by a reset, removed after (also at a start).
  * Dot names are never a key's (core/names.ts) nor a file's (a store's names start with a letter).
  */
@@ -23,8 +20,6 @@ export const DISPOSAL_PREFIX = ".household-disposal-";
 export const MANIFEST = "commit.json";
 export const DESCRIPTOR = "candidate.json";
 export const VERDICT = "verdict.json";
-export const RESERVE = ".household-reserve";
-export const RESERVE_NOTE = "reserve.json";
 /** The most bytes of a journal file (`commit.json`, `candidate.json`, `verdict.json`). */
 const JOURNAL_MAX = 16_384;
 
@@ -74,16 +69,6 @@ export function parseDescriptor(text: string): CandidateDescriptor | undefined {
     ...(value.conflict ? { conflict: true as const } : {}),
     ...(value.contested ? { contested: true as const } : {}),
   };
-}
-
-/** A reserve's note: the copy kept (its digest) and the account, `used` once fallen back to, `failed` once refused too. */
-export interface ReserveNote { v: 1; copy: string; account: string; used?: true; failed?: true }
-
-export function parseReserveNote(text: string): ReserveNote | undefined {
-  const value = objectOf(text);
-  if (!value || value.v !== 1 || typeof value.copy !== "string" || !SHA.test(value.copy) || typeof value.account !== "string") return undefined;
-  if ((value.used !== undefined && value.used !== true) || (value.failed !== undefined && value.failed !== true)) return undefined;
-  return { v: 1, copy: value.copy, account: value.account, ...(value.used ? { used: true as const } : {}), ...(value.failed ? { failed: true as const } : {}) };
 }
 
 export function parseVerdict(text: string): CandidateVerdict | undefined {

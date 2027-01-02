@@ -696,71 +696,35 @@ test("round 1 (GPT M3): a copy of the same sign-in saved from outside while the 
   expect(r.lines).toEqual(["ChatGPT sign-in 'chatgpt': a copy of the same sign-in was saved while it was renewed, with a token at least as fresh; Household kept that copy"]);
 });
 
-for (const newer of ["outside", "candidate", "equal"] as const) {
-  test(`round 1 rule 3 (ChatGPT): another sign-in saved from outside while the exchange ran (core answers contested): ${newer === "equal" ? "tokens issued at the same time: both kept, the key held back in one message" : `the copy issued later (${newer === "outside" ? "the outside one" : "the renewal's"}) is used, the other kept aside, said once at info`}`, async () => {
-    const r = rig({});
-    const store = new FakeStore("chatgpt", dueStore(r.clock));
-    const rotated = storeText({ expiresAt: r.clock.now + 10 * DAY, issuedAt: r.clock.now - 3_600_000 });
-    const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: newer === "outside" ? r.clock.now : newer === "equal" ? r.clock.now - 3_600_000 : r.clock.now - 2 * 3_600_000, refresh: "refresh-outside" });
-    store.changedUnder = { text: outside, as: "contested" };
-    r.stores.set("chatgpt", store);
-    r.script.rotate = () => rotated;
-    await r.keep();
-    r.commit();
-    await drain(r);
-    expect(store.promoted).toBe(0);
-    if (newer === "equal") {
-      expect([store.heldBoth, store.text, r.log.ended]).toEqual([true, outside, ["chatgpt"]]);
-      expect(r.lines).toHaveLength(1);
-      expect(r.lines[0]).toContain("can't confirm which of the two still works");
-      return;
-    }
-    const used = newer === "outside" ? outside : rotated, aside = newer === "outside" ? rotated : outside;
-    expect([store.heldBoth, store.chosen, store.text === used, store.kept === aside, store.keptState]).toEqual([false, newer, true, true, "ready"]);
-    expect(r.log.published.at(-1)).toMatchObject({ token: accessOf(used), rev: store.rev });
-    expect(r.lines).toEqual([`ChatGPT sign-in 'chatgpt': another sign-in was saved for it outside Household; Household uses the one issued later (${newer === "outside" ? "the one saved outside" : "its own renewal"}) and keeps the other aside in case that one is refused`]);
-  });
-}
+test("round 1 rule 3 (GPT M3): another sign-in saved from outside while the exchange ran (core answers contested): both kept, nothing promoted, the key held back in one message that says so (ChatGPT's check can't tell which works)", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "refresh-outside" });
+  store.changedUnder = { text: outside, as: "contested" };
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect([store.candidateText !== undefined, store.promoted, store.heldBoth, store.text]).toEqual([true, 0, true, outside]);
+  expect(r.log.ended).toEqual(["chatgpt"]);
+  expect(r.lines).toHaveLength(1);
+  expect(r.lines[0]).toContain("another sign-in was saved for it outside Household");
+  expect(r.lines.join(" ")).not.toContain("unusable");
+});
 
-test("round 1 rule 3 (ChatGPT): a contested candidate found at a start is decided by issuance too, never promoted by its claims alone", async () => {
+test("round 1 rule 3: a contested candidate found at a start is held, never promoted by its claims alone", async () => {
   const r = rig({});
   const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "refresh-outside" });
   const store = new FakeStore("chatgpt", outside);
-  const candidate = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now - 60_000, refresh: "rotated-fake" });
-  store.candidateText = candidate;
+  store.candidateText = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "rotated-fake" });
   store.outside = outside;
   r.stores.set("chatgpt", store);
   await r.keep();
   r.commit();
-  for (let i = 0; i < 5 && store.chosen === undefined; i++) { await r.clock.advance(60_000); await drain(r); }
-  expect([store.promoted, store.chosen, store.text === outside, store.kept === candidate]).toEqual([0, "outside", true, true]);
+  for (let i = 0; i < 5 && !store.heldBoth; i++) { await r.clock.advance(60_000); await drain(r); }
+  expect([store.promoted, store.heldBoth, r.log.ended]).toEqual([0, true, ["chatgpt"]]);
 });
-
-for (const second of ["renews", "refused"] as const) {
-  test(`round 1 rule 3 (ChatGPT fallback): the copy in use refused at its next renewal falls back once to the copy kept aside, which ${second === "renews" ? "then renews and is used (nothing kept aside any more)" : "refused too holds the key back in its own words"}`, async () => {
-    const r = rig({});
-    const store = new FakeStore("chatgpt", dueStore(r.clock));
-    const kept = storeText({ expiresAt: r.clock.now + 12 * 3_600_000, issuedAt: r.clock.now - 8 * DAY, refresh: "refresh-kept" });
-    store.kept = kept;
-    store.keptState = "ready";
-    r.stores.set("chatgpt", store);
-    let exchanges = 0;
-    // The first exchange (the copy in use) refused; the second (the kept copy) rotates or is refused too.
-    r.script.rotate = () => (++exchanges === 1 || second === "refused" ? undefined : fresh(r.clock)(""));
-    await r.keep();
-    r.commit();
-    await drain(r);
-    for (let i = 0; i < 5 && exchanges < 2; i++) { await r.clock.advance(60_000); await drain(r); }
-    expect(exchanges).toBe(2);
-    expect(r.lines.filter((line) => line.includes("switched to the other sign-in it kept aside"))).toHaveLength(1);
-    if (second === "renews") {
-      expect([store.promoted, store.keptState, store.withheld()]).toEqual([1, undefined, undefined]);
-    } else {
-      expect([store.promoted, store.keptState, store.withheld(), r.log.ended] as unknown[]).toEqual([0, "failed", "diverged", ["chatgpt"]]);
-      expect(r.lines.filter((line) => line.includes("ChatGPT refused its sign-in and then the other sign-in Household kept aside"))).toHaveLength(1);
-    }
-  });
-}
 
 test("minor 2: the tokens of every store it reads, read back or checks are marked for the log's redaction, the refresh and id tokens too", async () => {
   const r = rig({});

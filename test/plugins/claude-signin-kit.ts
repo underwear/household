@@ -214,10 +214,6 @@ export class FakeStore implements PluginSigninStore {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || this.outside === undefined) throw new Error("not set aside");
     this.files["credentials.json"] = this.outside; this.candidateText = undefined; delete this.outside; this.rev++; this.keptOutside++;
   }
-  async choose(): Promise<void> { throw new Error("Claude's contest is decided by its check"); }
-  async reserve() { return undefined; }
-  async fallBack() { return false; }
-  async reserveFailed(): Promise<void> { throw new Error("nothing kept aside"); }
   async holdBoth(d: string, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d) throw new Error("not held");
     this.heldBoth = true; this.rev++;

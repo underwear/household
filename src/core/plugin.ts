@@ -963,17 +963,6 @@ export interface PluginSigninStore {
   keepOutside(digest: string, lease: Lease): Promise<void>;
   /** A contested candidate neither of whose copies verified (or could be): both kept, the key withheld (`diverged`). */
   holdBoth(digest: string, lease: Lease): Promise<void>;
-  /**
-   * A contested candidate decided without a provider's check (one that can't verify): the copy `pick`ed is used, the other
-   * kept aside (never deleted) for one fallback. Refused while another copy is kept aside already.
-   */
-  choose(digest: string, pick: "outside" | "candidate", lease: Lease): Promise<void>;
-  /** What is kept aside: a copy `ready`, `used` (fallen back to), `failed` (refused too), or none. */
-  reserve(): Promise<"ready" | "used" | "failed" | undefined>;
-  /** The copy in use refused at the provider: the one kept aside takes its place, once. False when there is none. */
-  fallBack(lease: Lease): Promise<boolean>;
-  /** The copy fallen back to refused too: the key withheld (`diverged`) until it is signed in again. */
-  reserveFailed(lease: Lease): Promise<void>;
   /** The candidate found another account's: kept with its verdict, the key ended. */
   reject(digest: string, lease: Lease): Promise<void>;
   /** The metadata file rewritten (never its account). */
