@@ -1154,7 +1154,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", at("/connectors"), async ({ params: [name] }) => {
       if (!findHouse(await config.load(), name!)) throw new NotFoundError("workspace not found");
       // Each account with the revision of its bots and access as shown here: a save of them gives it back.
-      return json((deps.connectorSummaries?.(name!) ?? []).map((summary) => ({ ...summary, accounts: summary.accounts.map((account) => ({ ...account, accessRevision: accessRevision(summary.kind, name!, account) })) })));
+      return json((deps.connectorSummaries?.(name!) ?? []).map((summary) => ({ ...summary, accounts: summary.accounts.map((account) => ({ ...account, accessRevision: account.accessRevision ?? accessRevision(summary.kind, name!, account) })) })));
     }],
     ["GET", at("/resources"), async ({ params: [name] }) => {
       const household = await config.load();

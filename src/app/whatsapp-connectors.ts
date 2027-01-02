@@ -198,7 +198,11 @@ export class WhatsAppConnectors {
   }
 
   /** Each with the revision of its bots and access as listed (its settings' save gives it back: `setAccess`'s `seen`). */
-  list(house: string) { this.house(house); return { connections: this.read().filter(c => c.house === house).map(c => this.view(c)).map((view) => ({ ...view, accessRevision: accessRevision("whatsapp", house, { id: view.id, bots: view.pets, access: view.writePolicy }) })) }; }
+  list(house: string) { this.house(house); return { connections: this.read().filter(c => c.house === house).map(c => ({ ...this.view(c), accessRevision: this.accessRevisionOf(c) })) }; }
+  /** Of its bots and access, the account it is (its number) and its name: what its settings' save replaces. */
+  private accessRevisionOf(c: Connection): string {
+    return accessRevision("whatsapp", c.house, { id: c.id, account: c.jid, bots: this.bots(c), access: this.policy(c) }, { name: c.name ?? null, phone: c.phone });
+  }
 
   begin(house: string, input: unknown, binding: string): WhatsAppPairingView {
     if (this.stopped) throw new HouseholdError("Household is stopping");
@@ -330,7 +334,7 @@ export class WhatsAppConnectors {
     this.house(house);
     const items = this.read(), c = items.find(c => c.house === house && c.id === id);
     if (!c) throw new HouseholdError("Connection not found");
-    if (seen !== undefined && accessRevision("whatsapp", house, { id: c.id, bots: this.bots(c), access: this.policy(c) }) !== seen) throw new ChangedSince(ACCESS_CHANGED);
+    if (seen !== undefined && this.accessRevisionOf(c) !== seen) throw new ChangedSince(ACCESS_CHANGED);
     const pets = this.pets(house, parsed.data.pets, this.bots(c));
     if (parsed.data.name !== undefined) c.name = parsed.data.name;
     this.bindings.choose("whatsapp", house, id, { account: this.accountName(c), accountId: c.jid, names: pets, writePolicy: parsed.data.writePolicy ?? this.policy(c) });

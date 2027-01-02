@@ -126,6 +126,16 @@ export class MailConnectors {
   /** The bots bound to `c` now, each still the bot chosen (its live incarnation): what every call and claim is checked against. */
   private bots(c: Connection) { return this.bindings.bots("mail", c.house, c.id); }
   /** What its owner lets `c`'s bots do: its write policy, sending and mailbox changes (none with no binding). */
+  /**
+   * The revision of a connection as its owner is shown it to change (`accessRevision`): its bots and every grant
+   * (access, sending, mailbox changes), the mailbox it is (its address, its servers and their logins) and its record's
+   * own revision (renewed by every save of it): a save or an access change from a view of anything else is refused.
+   */
+  private accessRevisionOf(c: Connection): string {
+    const grant = this.grantOf(c);
+    const server = (endpoint: Connection["imap"] | undefined) => endpoint && { host: endpoint.host, port: endpoint.port, username: endpoint.username, security: endpoint.security ?? null };
+    return accessRevision("mail", c.house, { id: c.id, account: c.email, bots: this.bots(c), access: grant.writePolicy }, { revision: c.revision, grant, imap: server(c.imap), smtp: server(c.smtp) ?? null });
+  }
   private grantOf(c: Pick<Connection, "house" | "id">): { writePolicy: ConnectorWritePolicy; sendPolicy: MailConnectionInput["sendPolicy"]; allowManage: boolean } {
     return { writePolicy: this.bindings.policy("mail", c.house, c.id), ...mailBindingFields(this.bindings.fields("mail", c.house, c.id)) };
   }
@@ -255,7 +265,7 @@ export class MailConnectors {
     this.house(house);
     const sends = this.records({ house }).reverse().flatMap((r) => mailSendOf(r) ?? []).sort((a, b) => Number(over(a)) - Number(over(b)) || b.createdAt.localeCompare(a.createdAt));
     // Each with the revision of its bots and access as listed (a save of it gives it back: `save`'s `seen`).
-    return { connections: this.connections().filter(c => c.house === house).map(c => this.view(c)).map((view) => ({ ...view, accessRevision: accessRevision("mail", house, { id: view.id, bots: view.pets, access: mailWritePolicy(view) }) })), sends: sends.slice(0, 100) };
+    return { connections: this.connections().filter(c => c.house === house).map(c => ({ ...this.view(c), accessRevision: this.accessRevisionOf(c) })), sends: sends.slice(0, 100) };
   }
   private input(house: string, input: unknown, old?: Connection): MailConnectionInput {
     const parsed = mailConnectionSchema.safeParse(input);
@@ -300,7 +310,7 @@ export class MailConnectors {
     const all = this.connections(), now = old && all.find(c => c.id === old.id && c.house === house);
     config.pets = this.pets(house, stillChosen(config.pets, chosen, pet => this.incarnation({ house, pet })), now && this.bots(now));
     if (old && !all.some(c => c.id === old.id && c.revision === old.revision)) throw new HouseholdError("Connection changed while testing; reopen it");
-    if (seen !== undefined && (!now || accessRevision("mail", house, { id: now.id, bots: this.bots(now), access: mailWritePolicy(this.view(now)) }) !== seen)) throw new ChangedSince(ACCESS_CHANGED);
+    if (seen !== undefined && (!now || this.accessRevisionOf(now) !== seen)) throw new ChangedSince(ACCESS_CHANGED);
     if (!old && all.filter(c => c.house === house).length >= 20) throw new HouseholdError("Maximum 20 mail connections per workspace");
     // Its entry fail-closed with the mark, with no write policy of its own; the bots, sending and mailbox changes chosen
     // go to Household's records alone (N1), first: records that can't take them now refuse the save.

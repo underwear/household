@@ -127,7 +127,9 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
         // The volume as it was shown and asked about, by its name, under the lock: one changed meanwhile is never written
         // over with what was decided from the old one.
         if (JSON.stringify(volumeOf(await store.load(), house!, name!) ?? null) !== JSON.stringify(current)) throw new HouseholdError(`volume '${house}/${name}' changed while you were answering: nothing changed; run it again`);
-        await store.putVolume(house!, name!, fields, path !== current.path ? { accepted: () => ensureFolder(path) } : {});
+        // And again by the write itself, under the file's own lock (another command with another state folder may
+        // have changed it since this one read it).
+        await store.putVolume(house!, name!, fields, { expected: current, ...(path !== current.path ? { accepted: () => ensureFolder(path) } : {}) });
       },
     });
     if (via === "here") await notify();

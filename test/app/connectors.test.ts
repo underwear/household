@@ -406,7 +406,8 @@ test("the one access route: every kind takes its own edit through it; a narrowin
 test("the access route over a stale view: a whole bot list from a page older than a change made since is refused, nothing changed; the summary's revision saves (Opus M2)", async () => {
   let bots = ["sibling", "helper"];
   let policy: ConnectorWritePolicy = "approval";
-  const summary = () => ({ kind: "mail", label: "Email", ready: true, connect: "form" as const, accounts: [{ id: "c1", account: "me", bots, access: policy, needsReconnect: false }] });
+  let identity = "me";
+  const summary = () => ({ kind: "mail", label: "Email", ready: true, connect: "form" as const, accounts: [{ id: "c1", account: identity, bots, access: policy, needsReconnect: false }] });
   const routes = Object.assign(async () => undefined, { summary });
   const found = { provider: "mail", label: "Email", routes, access: (_h: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => { bots = pets; policy = writePolicy ?? policy; return { id, bots }; } };
   const router = connectorAccessRoutes([found as never], {} as never);
@@ -421,5 +422,10 @@ test("the access route over a stale view: a whole bot list from a page older tha
   expect(policy as string).toBe("disabled");
   // The same bots and access in another workspace or connection: another revision.
   expect(accessRevision("mail", "other", summary().accounts[0]!)).not.toBe(accessRevision("mail", "work", summary().accounts[0]!));
+  // Bound to the account it was read for: another account under the same id (connected again as someone else) refuses.
+  const before = accessRevision("mail", "work", summary().accounts[0]!);
+  identity = "someone else";
+  await expect(patch({ pets: ["sibling", "helper"], accessRevision: before })).rejects.toThrow("changed since you looked");
+  expect(bots).toEqual(["sibling"]);
   expect((await patch({ pets: [] }))!.status).toBe(200); // an older client, no revision: as before
 });

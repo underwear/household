@@ -112,12 +112,15 @@ export class MemoryConnectorBindingStore implements ConnectorBindingStore {
 }
 
 /**
- * The revision of a connection's bots and access as a page or command was shown them (`ConnectorAccount.accessRevision`):
- * a save of them gives it back, and is refused once they changed since (a bot taken off it elsewhere never given it
- * back by an older view). Of the kind, workspace and connection too; what it is of is shown anyway (no secret in it).
+ * The revision of a connection's bots and access as a page or command was shown them (`ConnectorAccount.accessRevision`),
+ * and of the account they were shown for (`account`: which one it is; another under the same id is another revision):
+ * a save of them gives it back, and is refused once any of it changed since (a bot taken off it elsewhere never given
+ * it back by an older view, nor a bot given another account than the one shown). Of the kind, workspace and connection
+ * too. `more`: what else the kind's save replaces or binds to (Mail's other grants, its servers' logins, its record's
+ * own revision). A digest, never a key's HMAC: nothing secret goes in, and it holds across a restart.
  */
-export function accessRevision(kind: string, house: string, account: { id: string; bots: readonly string[]; access: ConnectorWritePolicy }): string {
-  return createHash("sha256").update(JSON.stringify([kind, house, account.id, [...account.bots].sort(), account.access])).digest("hex").slice(0, 16);
+export function accessRevision(kind: string, house: string, account: { id: string; account?: string; bots: readonly string[]; access: ConnectorWritePolicy }, more: unknown = null): string {
+  return createHash("sha256").update(JSON.stringify([kind, house, account.id, account.account ?? null, [...account.bots].sort(), account.access, more])).digest("hex").slice(0, 16);
 }
 
 /** The words a save over a connection's bots or access changed since says (`accessRevision`). */

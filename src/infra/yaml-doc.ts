@@ -45,7 +45,14 @@ export function configVersionOf(doc: Document): number {
 export function ownVersion(doc: Document): void {
   const pair = versionPair(doc);
   if (!pair) return;
-  if (isAlias(pair.key)) pair.key = new Scalar("version");
+  if (isAlias(pair.key)) {
+    // The word itself, where the alias stood: its comments and spacing kept.
+    const key = new Scalar("version");
+    key.commentBefore = pair.key.commentBefore;
+    key.comment = pair.key.comment;
+    key.spaceBefore = pair.key.spaceBefore;
+    pair.key = key;
+  }
   unshared(doc, ["version"]);
 }
 

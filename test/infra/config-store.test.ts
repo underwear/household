@@ -1529,3 +1529,40 @@ test("a part's revision is of its identity too: the same inbox, password and all
   expect(config.valueRevision(configParts.resources("work"), { cpus: 2, memoryMiB: 2048 })).not.toBe(config.valueRevision(configParts.resources("lab"), { cpus: 2, memoryMiB: 2048 }));
   expect(new ConfigStore(path, knownChannelKinds, []).partRevision(configParts.inbox("work", "feed"), household)).not.toBe(work);
 });
+
+test("a YAML loop reads as no literal value can: a hand edit writing what a loop once digested as is another revision (GPT r2 H4)", () => {
+  const config = new ConfigStore(join(tempDir(), "household.yaml"), knownChannelKinds, []);
+  const part = configParts.pluginSettings("tuned");
+  const loop: unknown[] = [];
+  loop.push(loop);
+  const looped = config.valueRevision(part, { level: 2, extra: loop });
+  for (const literal of [[{ $loop: 1 }], ["\u0000loop 1\u0000"], [{ "\u0000loop 1\u0000": null }], "[\u0000loop 1\u0000]"]) {
+    expect(config.valueRevision(part, { level: 2, extra: literal })).not.toBe(looped);
+  }
+  const again: unknown[] = [];
+  again.push(again);
+  expect(config.valueRevision(part, { level: 2, extra: again })).toBe(looped);
+});
+
+test("a version key written as an alias is stamped as the word where it stood, its comments kept", async () => {
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, `plugins: {demo: {key: &k version}}\n# the config's version\n*k : 10 # by hand\nhouses:\n  work:\n    network: {allow: []}\n    pets: {}\n    channels: []\n`);
+  const config = new ConfigStore(path, knownChannelKinds, []);
+  expect((await config.migrate()).length).toBeGreaterThan(0);
+  expect(readFileSync(path, "utf8")).toContain(`# the config's version\nversion: ${CONFIG_VERSION} # by hand\n`);
+});
+
+test("in a combined edit, a step's `accepted` runs only once the whole edit is to be written: a later step refusing it leaves nothing made", async () => {
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, "houses:\n  work:\n    network: {allow: []}\n    pets: {}\n    channels: []\n");
+  const config = new ConfigStore(path, knownChannelKinds, []);
+  const made: string[] = [];
+  await expect(config.inOneEdit(async (tx) => {
+    await tx.putVolume("work", "data", { path: "/srv/data", access: "read", bots: [] }, { create: true, accepted: async () => { made.push("data"); } });
+    expect(made).toEqual([]);
+    await tx.putVolume("work", "data", { path: "/srv/data", access: "read", bots: [] }, { create: true }); // exists: refused
+  })).rejects.toThrow("already exists");
+  expect(made).toEqual([]);
+  await config.inOneEdit(async (tx) => { await tx.putVolume("work", "data", { path: "/srv/data", access: "read", bots: [] }, { create: true, accepted: async () => { made.push("data"); } }); });
+  expect(made).toEqual(["data"]);
+});

@@ -28,8 +28,11 @@ export interface VolumeRequestOptions {
   protectedDirs: () => readonly string[];
   /** The isolation predicate at share time (`PetPlane.msbIsolation` with the folder to share); none: not checked. */
   msbShareCheck?: (share: string) => string | undefined;
-  /** Writes the volume (`undefined`: removes it), refused when it is no longer `expected`. */
-  write(house: string, name: string, volume: Volume | undefined, expected: Volume | null, verify?: () => void): Promise<void>;
+  /**
+   * Writes the volume (`undefined`: removes it), refused when it is no longer `expected`. `accepted`: run once the write
+   * passed every check and is to be made, under the config's lock (a new folder made then: a refused one makes none).
+   */
+  write(house: string, name: string, volume: Volume | undefined, expected: Volume | null, verify?: () => void, accepted?: () => Promise<void>): Promise<void>;
   /**
    * The bots' incarnations now (D-39), by name: a share is bound to its bots as it was asked, and refused at its write
    * when one was deleted (and another made under its name) since. None: not bound.
@@ -280,8 +283,9 @@ export class VolumeRequests {
     // Checked again: the folder may have changed in the minutes the card waited (a part of its path made a link).
     const fresh = after && (await inspectFolder(after.path, this.options.protectedDirs(), this.options.msbShareCheck)).path;
     if (after && fresh !== after.path) throw new HouseholdError("the folder is no longer the one that was shown");
-    // Made only for a new folder: an unplugged disk's mount point is not filled with an empty one.
-    if (after && after.path !== snapshot?.path) await ensureFolder(after.path);
+    // Made only for a new folder (an unplugged disk's mount point is not filled with an empty one), and only once the
+    // write is accepted, under the config's lock: one refused (its bots replaced, the volume changed) leaves none.
+    const accepted = after && after.path !== snapshot?.path ? () => ensureFolder(after.path) : undefined;
     const touched = botsTouched(snapshot ? [snapshot] : [], after ? [after] : []);
     const releases: (() => void)[] = [];
     try {
@@ -298,7 +302,7 @@ export class VolumeRequests {
         const replaced = after.bots.filter((bot) => !(bot in asked) || now[bot] !== asked[bot]);
         if (replaced.length) throw new HouseholdError(`${replaced.join(", ")} was deleted (or another bot made under its name) since this was asked: the folder is not shared`);
       } : undefined;
-      await this.options.write(house, name, after, snapshot, verify);
+      await this.options.write(house, name, after, snapshot, verify, accepted);
     } finally {
       for (const release of releases) release();
     }

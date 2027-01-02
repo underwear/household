@@ -495,3 +495,29 @@ test("volume set: the volume as shown is the one changed: changed meanwhile (bet
   expect(houses(paths)).toContain("changed meanwhile");
   expect(houses(paths)).not.toContain("mine");
 });
+
+test("volume set with Household stopped, against another command's change from another state folder after its read: refused by the write itself, under the file's lock; the removed bot gets nothing back (GPT r2 H3)", async () => {
+  const configDir = tempDir();
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: configDir, HOUSEHOLD_STATE_DIR: tempDir() });
+  const other = resolvePaths({ HOUSEHOLD_CONFIG_DIR: configDir, HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, "houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {}\n      helper: {}\n");
+  const store = (gate?: WriteGate) => new ConfigStore(paths.configFile, knownChannelKinds, [], undefined, undefined, undefined, gate);
+  const folder = tempDir();
+  await store().putVolume("work", "data", { path: folder, access: "read", bots: ["sibling", "helper"] }, { create: true });
+  // This command's write, held at its entry (after its own read and check) while a command of another state folder
+  // (its own lock, the same file) takes helper off.
+  const edit = async <T,>(plan: EditPlan<T>) => editOrRoute({ paths, store: (gate) => {
+    const held = store(gate);
+    const put = held.putVolume.bind(held);
+    held.putVolume = async (...args: Parameters<typeof held.putVolume>) => {
+      await editOrRoute({ paths: other, store: (otherGate) => store(otherGate) }, { daemon: "unused", here: async (theirs) => { await theirs.putVolume("work", "data", { path: folder, access: "read", bots: ["sibling"] }); } });
+      return put(...args);
+    };
+    return held;
+  } }, plan);
+  const refused = await failsAsync(() => runVolumes(paths, store(DENY_WRITES), edit, async () => {}, ["set", "work", "data"], { note: "mine" }));
+  expect(refused.message).toContain("The volume changed");
+  const written = readFileSync(paths.configFile, "utf8");
+  expect(written).not.toContain("mine");
+  expect((await store().load()).houses[0]!.volumes).toEqual([{ name: "data", path: folder, access: "read", bots: ["sibling"] }]);
+});

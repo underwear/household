@@ -18,7 +18,7 @@ export function mailConnectorRoutes(connectors: MailConnectors) {
   const summary = (house: string): ConnectorSummary => ({
     // plugin-ids: the core-side connector kind of Email connections, not plugin Mail (it reads mailboxes as inboxes only)
     kind: "mail", label: "Email", ready: true, connect: "form",
-    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.email, bots: c.pets, access: mailWritePolicy(c), needsReconnect: false })),
+    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.email, bots: c.pets, access: mailWritePolicy(c), ...(c.accessRevision ? { accessRevision: c.accessRevision } : {}), needsReconnect: false })),
   });
   return Object.assign(tabled(MAIL_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const match = /^\/api\/houses\/([^/]+)\/connectors\/mail(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(new URL(request.url).pathname);

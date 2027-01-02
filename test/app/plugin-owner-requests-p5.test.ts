@@ -138,7 +138,7 @@ function setup(plugins: BundledPlugin[], options: Options = {}) {
   const volumes = new VolumeRequests({
     protectedDirs: () => [], house: () => world.house(), current: async () => world.house(),
     volumes: () => (world.volumes ?? []).map((volume) => ({ ...volume, house: HOUSE })),
-    write: async (_house, name, volume) => { written.push([name, volume]); },
+    write: async (_house, name, volume, _expected, _verify, accepted) => { await accepted?.(); written.push([name, volume]); },
     affected: async () => [], prepareRestart: async () => () => {},
     choose: (_house, _pet, card, signal) => choose(card, signal),
     notify: (_house, pet, text) => { told.push(`${pet}: ${text}`); }, log: (text) => { lines.push(text); },

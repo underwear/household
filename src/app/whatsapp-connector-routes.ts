@@ -20,7 +20,7 @@ export const WHATSAPP_CONNECTOR_ROUTES: readonly RouteEntry[] = [
 export function whatsappConnectorRoutes(connectors: WhatsAppConnectors) {
   const summary = (house: string): ConnectorSummary => ({
     kind: "whatsapp", label: "WhatsApp", ready: true, connect: "admin",
-    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.name === c.phone ? c.phone : `${c.name} (${c.phone})`, bots: c.pets, access: c.writePolicy, needsReconnect: c.needsReconnect })),
+    accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.name === c.phone ? c.phone : `${c.name} (${c.phone})`, bots: c.pets, access: c.writePolicy, ...(c.accessRevision ? { accessRevision: c.accessRevision } : {}), needsReconnect: c.needsReconnect })),
   });
   return Object.assign(tabled(WHATSAPP_CONNECTOR_ROUTES, async (request: Request): Promise<Response | undefined> => {
     const url = new URL(request.url), match = /^\/api\/houses\/([^/]+)\/connectors\/whatsapp(?:\/([^/]+))?$/.exec(url.pathname);

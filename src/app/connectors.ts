@@ -470,7 +470,8 @@ export function connectorAccessRoutes(connectors: readonly Connector[] | (() => 
     // change: nothing runs between): a change made since (a bot taken off it) is refused, never given back.
     if (seen !== undefined) {
       const shown = found.routes.summary?.(house).accounts.find((account) => account.id === id);
-      if (!shown || accessRevision(kind, house, shown) !== seen) throw new ChangedSince(ACCESS_CHANGED);
+      // A kind's own revision (Mail's: every grant, the account it is) where its summary gives one.
+      if (!shown || (shown.accessRevision ?? accessRevision(kind, house, shown)) !== seen) throw new ChangedSince(ACCESS_CHANGED);
     }
     try {
       return json(found.access ? found.access(house, id, pets, writePolicy) : (() => { throw new ConnectorNotWorking(`${found.label} can't change its bots here`); })());

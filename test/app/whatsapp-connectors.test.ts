@@ -592,3 +592,14 @@ test("WhatsApp settings saved from a stale view (a bot taken off since) are refu
   s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "disabled" }, s.service.list("home").connections[0]!.accessRevision);
   expect(s.service.list("home").connections[0]!.writePolicy).toBe("disabled");
 });
+
+test("WhatsApp settings saved from a form older than a rename are refused: the new name is never put back (GPT r2 M2)", async () => {
+  const s = setup();
+  const { id } = await s.connect();
+  s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "auto", name: "Old" });
+  const opened = s.service.list("home").connections[0]!;
+  s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "auto", name: "New" }, opened.accessRevision);
+  expect(s.service.list("home").connections[0]!.accessRevision).not.toBe(opened.accessRevision);
+  expect(() => s.service.setAccess("home", id, { pets: ["alice"], writePolicy: "approval", name: "Old" }, opened.accessRevision)).toThrow("changed since you looked");
+  expect(s.service.list("home").connections[0]!).toMatchObject({ name: "New", writePolicy: "auto" });
+});

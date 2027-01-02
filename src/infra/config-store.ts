@@ -201,6 +201,8 @@ interface Session {
   /** The config's write count when it began: what each step's household is noted with (its ids good within it). */
   count: number;
   before: ((evidence: ConfigEvidence) => void)[];
+  /** Its steps' `accepted` hooks: run once the whole edit is to be written (none when a later step refused it). */
+  accepted: (() => Promise<void>)[];
   publishing: (() => void)[];
   after: (() => void)[];
   /** What the key guards hold until the whole edit's outcome (`guardKeys`): let go once it is over, however it ended. */
@@ -650,7 +652,7 @@ export class ConfigStore {
       verify?.();
       const h = knownHouse(household, house);
       const current = h.volumes?.find(volume => volume.name === name);
-      if (expected !== undefined && JSON.stringify(current ?? null) !== JSON.stringify(expected)) throw new HouseholdError("The volume changed while awaiting approval");
+      if (expected !== undefined && JSON.stringify(current ?? null) !== JSON.stringify(expected)) throw new HouseholdError(`The volume changed while awaiting approval (or since this command read it): nothing was written`);
       if (create && current) throw new HouseholdError(`volume '${name}' already exists`);
       if (!create && !current) throw new NotFoundError(`unknown volume '${house}/${name}'`);
       const nested = nestingIn(household.houses, house, name, value.path, value.access);
@@ -1281,7 +1283,7 @@ export class ConfigStore {
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const written = this.changed(doc, household, change);
         if (dryRun) return written;
-        await options.accepted?.();
+        if (options.accepted) await options.accepted();
         const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
         // Earlier releases' scout sections the edit left alone keep their text byte for byte (going back to v0.28).
         const text = keepLegacyText(previousText, doc.toString());
@@ -1339,10 +1341,10 @@ export class ConfigStore {
     const doc = session.doc.clone();
     const written = this.changed(doc, session.household, change);
     if (dryRun) return written;
-    await options.accepted?.();
     session.doc = doc;
     session.household = this.noted(written, doc.toString(), session.count);
     if (options.beforeWrite) session.before.push(options.beforeWrite);
+    if (options.accepted) session.accepted.push(options.accepted);
     if (options.publishing) session.publishing.push(options.publishing);
     if (options.afterWrite) session.after.push(options.afterWrite);
     return written;
@@ -1364,7 +1366,7 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const start = doc.toString();
-        const session: Session = { doc, household, count: await this.writeCount(), before: [], publishing: [], after: [], releases: [] };
+        const session: Session = { doc, household, count: await this.writeCount(), before: [], accepted: [], publishing: [], after: [], releases: [] };
         const tx = Object.create(this) as ConfigStore;
         tx.session = session;
         try { return await this.sessionWork(session, tx, work, start, fresh, previousText, ticket); }
@@ -1376,6 +1378,7 @@ export class ConfigStore {
   private async sessionWork<T>(session: Session, tx: ConfigStore, work: (tx: ConfigStore) => Promise<T>, start: string, fresh: boolean, previousText: string, ticket: WriteTicket | undefined): Promise<T> {
     const value = await work(tx);
     if (session.doc.toString() === start && !fresh) return value;
+    for (const accepted of session.accepted) await accepted();
     const text = keepLegacyText(previousText, session.doc.toString());
     for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
     ticket?.publish();
@@ -1589,12 +1592,14 @@ function knownPet(household: Household, house: string, pet: string): House {
 
 /**
  * `value` as JSON would write it (the same text for the same content; what it leaves out it leaves out), with a value
- * inside itself (a YAML alias inside what it names: `&a [*a]`) written as how many levels up it loops, never followed.
+ * inside itself (a YAML alias inside what it names: `&a [*a]`) written as how many levels up it loops, never followed,
+ * in a form no JSON text has (between raw NULs), so no literal value is ever read the same as a loop.
  */
 function digestInput(value: unknown, within: readonly object[] = []): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
   const loop = within.indexOf(value);
-  if (loop >= 0) return `{"$loop":${within.length - loop}}`;
+  // Outside any JSON text (a raw NUL never appears in JSON, where a string writes it escaped): no literal reads as it.
+  if (loop >= 0) return `\u0000loop ${within.length - loop}\u0000`;
   const inside = [...within, value];
   if (Array.isArray(value)) return `[${value.map((item) => (item === undefined || typeof item === "function" || typeof item === "symbol" ? "null" : digestInput(item, inside))).join(",")}]`;
   if (typeof (value as { toJSON?: unknown }).toJSON === "function") return JSON.stringify(value) ?? "null";
