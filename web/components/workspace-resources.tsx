@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { gib, hostRamMiB, RAM_STEP_MIB, workspaceResourcesSchema, type HostCapacity, type PetResources, type ResourceAllocation, type WorkspaceBudget } from "../../src/core/resources";
-import { api, type WorkspaceView } from "../api";
+import { api, type WorkspaceBudgetView, type WorkspaceView } from "../api";
 import { botPath, workspacePath } from "../router";
 import { Dialog } from "./dialog";
 import { StepperField } from "./fields";
@@ -186,8 +186,8 @@ export function ResourcesPage({ house, host, refresh, notify, poll }: {
       )}
       {changing && budget && (
         <CapacityDialog house={house.name} budget={budget} host={host} onClose={() => setChanging(false)}
-          save={async (value) => {
-            const warning = await written(api.setWorkspaceResources(house.name, value));
+          save={async (value, revision) => {
+            const warning = await written(api.setWorkspaceResources(house.name, value, revision));
             await poll();
             await refresh();
             notify(warning ?? `Capacity set to ${resourcesText(value)}`, warning !== undefined);
@@ -213,7 +213,9 @@ export function capacityProblem(budget: Pick<WorkspaceBudget, "total" | "enabled
  * The workspace's total CPU and RAM: up to this machine's, and not below what the server's rule holds it to
  * (`capacityProblem`). The server refuses the same.
  */
-export function CapacityDialog({ house, budget, host, onClose, save }: { house: string; budget: WorkspaceBudget; host: HostCapacity; onClose: () => void; save: (value: PetResources) => Promise<void> }) {
+export function CapacityDialog({ house, budget, host, onClose, save }: { house: string; budget: WorkspaceBudgetView; host: HostCapacity; onClose: () => void; save: (value: PetResources, revision: string | undefined) => Promise<void> }) {
+  // The budget as the dialog opened on it, by revision (the page goes on polling): a save over a change made since is refused.
+  const [seen] = useState(budget.revision);
   // Up to this machine's, in whole steps of RAM; a total beyond it (the 8 vCPU · 8 GiB default on a small host) opens at the host's.
   const maxRam = hostRamMiB(host) / 1024;
   const [cpus, setCpus] = useState(String(Math.min(budget.total.cpus, host.cpus)));
@@ -229,7 +231,7 @@ export function CapacityDialog({ house, budget, host, onClose, save }: { house: 
         if (!workspaceResourcesSchema.safeParse(value).success) throw new Error("Whole CPUs, and RAM from 0.5 GiB in steps of 0.125 GiB.");
         const problem = below("cpus") ?? below("memoryMiB");
         if (problem) throw new Error(problem);
-        await save(value);
+        await save(value, seen);
       },
       children: (
         <>

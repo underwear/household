@@ -118,8 +118,8 @@ export function wireRequests(wiring: RequestWiring) {
     volumes: () => (applied()?.houses ?? []).flatMap(house => (house.volumes ?? []).map(volume => ({ ...volume, house: house.name }))),
     protectedDirs: () => protectedFolders(paths),
     msbShareCheck: (share) => pets.msbShareCheck(share),
-    write: async (house, name, volume, expected, verify) => {
-      if (volume) await config.putVolume(house, name, { path: volume.path, access: volume.access, bots: volume.bots, note: volume.note }, { create: expected === null, expected, ...(verify ? { verify } : {}) });
+    write: async (house, name, volume, expected, verify, accepted) => {
+      if (volume) await config.putVolume(house, name, { path: volume.path, access: volume.access, bots: volume.bots, note: volume.note }, { create: expected === null, expected, ...(verify ? { verify } : {}), ...(accepted ? { accepted } : {}) });
       else await config.removeVolume(house, name, expected ?? undefined);
       await wiring.applyConfig();
     },

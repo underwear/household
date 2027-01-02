@@ -17,7 +17,7 @@ import { cronKit, World } from "../plugins/cron-kit";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { keyKind, knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
@@ -43,7 +43,10 @@ import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { FeatureRegistry, houseFeatures } from "../../src/core/house-features";
-import type { HouseView, KeysView, KeyView, MeView, WriteView } from "../../src/app/web-views";
+import type { HouseView, KeysView, KeyView, MeView, VolumesView, WorkspaceBudgetView, WriteView } from "../../src/app/web-views";
+import type { InboxView } from "../../src/core/house-inboxes";
+import { configParts } from "../../src/core/config-parts";
+import { findHouse } from "../../src/core/household";
 import { ConfigStore, type EditOptions } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
 import { EventLog } from "../../src/infra/event-log";
@@ -331,8 +334,9 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
     name: "work",
     features: { preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false },
     preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" },
-    resources: expect.any(Object),
+    resources: expect.objectContaining({ revision: "none" }),
     sideworkerProfiles: [],
+    parts: { features: expect.stringMatching(/^[0-9a-f]{16}$/), sideworkerProfiles: "none" },
     allow: [
       { host: "github.com", byAgent: false },
       { host: "api.anthropic.com", byAgent: true },
@@ -358,7 +362,7 @@ test("create a house, add and remove hosts, delete it: in household.yaml with it
   await signIn();
   const created = await call("POST", "/api/houses", { name: "lab" });
   expect(created.status).toBe(201);
-  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: false, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
+  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: false, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.objectContaining({ revision: expect.stringMatching(/^[0-9a-f]{16}$/) }), sideworkerProfiles: [], parts: { features: expect.stringMatching(/^[0-9a-f]{16}$/), sideworkerProfiles: "none" }, allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
   // A new workspace: scouts and sideworkers written out off (the owner turns them on); "work", which sets none, reads as ever.
   const after = await store.load();
   expect(after.houses.find((house) => house.name === "lab")!.features).toEqual({ scouts: false, sideworkers: false });
@@ -1526,6 +1530,153 @@ test("workspace resources API reports reservations and validates edits against p
   expect((await call("PUT", path, { cpus: 1, memoryMiB: 4096 })).status).toBe(400);
   expect((await call("PUT", path, { cpus: HOST.cpus + 1, memoryMiB: 4096 })).status).toBe(400);
   expect((await call("GET", "/api/houses/missing/resources")).status).toBe(404);
+});
+
+/** What the owner is told when a save's part changed since the page or command read it (`ChangedSince`). */
+const changedSince = (what: string) => `${what} changed since you looked (another change, or Household restarted): nothing was saved. Look at it again, then make your change.`;
+
+test("a volume saved from a stale view (a bot removed from it since) is refused in words: the bot gets no access back; the revision read now saves, an older client's save without one too", async () => {
+  const { call, signIn, store } = setup(); await signIn();
+  const folder = tempDir();
+  expect((await call("POST", "/api/houses/work/volumes", { name: "photos", path: folder, access: "read", bots: ["sibling"] })).status).toBe(201);
+  const shown = (await (await call("GET", "/api/houses/work/volumes")).json() as VolumesView).volumes[0]!;
+  expect(shown.revision).toMatch(/^[0-9a-f]{16}$/);
+  // Another page (or `house volume set`) takes the bot off it.
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: folder, access: "read", bots: [], revision: shown.revision })).status).toBe(200);
+  // The first page, still showing it with the bot, changes its access: what it sends would give the bot the folder back.
+  const stale = await call("PUT", "/api/houses/work/volumes/photos", { path: folder, access: "write", bots: ["sibling"], revision: shown.revision });
+  expect(stale.status).toBe(409);
+  expect((await stale.json()).error).toBe(changedSince("Volume 'photos'"));
+  expect(findHouse(await store.load(), "work")!.volumes).toEqual([{ name: "photos", path: realpathSync(folder), access: "read", bots: [] }]);
+  const now = (await (await call("GET", "/api/houses/work/volumes")).json() as VolumesView).volumes[0]!;
+  expect(now.revision).not.toBe(shown.revision);
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: folder, access: "write", bots: [], revision: now.revision })).status).toBe(200);
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: folder, access: "read", bots: [] })).status).toBe(200);
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: folder, access: "read", bots: [], revision: "seen" })).status).toBe(400);
+});
+
+test("a workspace's budget, sideworker profiles and features saved from a stale view are refused in words, nothing written; each save gives the revision its view had", async () => {
+  const { call, signIn, store } = setup(); await signIn();
+  const house = async () => (await (await call("GET", "/api/houses/work")).json()) as HouseView;
+  const work = async () => findHouse(await store.load(), "work")!;
+  // The budget: from its page's poll (GET …/resources) and the workspace's view alike.
+  const budget = await (await call("GET", "/api/houses/work/resources")).json() as WorkspaceBudgetView;
+  expect(budget.revision).toBe("none"); // none written yet
+  expect((await house()).resources!.revision).toBe("none");
+  expect((await call("PUT", "/api/houses/work/resources", { cpus: 4, memoryMiB: 4096, revision: budget.revision })).status).toBe(200);
+  const staleBudget = await call("PUT", "/api/houses/work/resources", { cpus: 6, memoryMiB: 8192, revision: budget.revision });
+  expect(staleBudget.status).toBe(409);
+  expect((await staleBudget.json()).error).toBe(changedSince("The budget of workspace 'work'"));
+  expect((await work()).resources).toEqual({ cpus: 4, memoryMiB: 4096 });
+  expect((await call("PUT", "/api/houses/work/resources", { cpus: 6, memoryMiB: 8192, revision: (await house()).resources!.revision })).status).toBe(200);
+  // The sideworker profiles: a stale list would bring a removed profile back.
+  const profile = { name: "claude-review", agent: "claude-code-tmux", key: "claude", model: "sonnet", mode: "auto" };
+  const opened = (await house()).parts!;
+  expect(opened.sideworkerProfiles).toBe("none");
+  expect((await call("PUT", "/api/houses/work/sideworker-profiles", { profiles: [profile], revision: opened.sideworkerProfiles })).status).toBe(200);
+  const staleProfiles = await call("PUT", "/api/houses/work/sideworker-profiles", { profiles: [], revision: opened.sideworkerProfiles });
+  expect(staleProfiles.status).toBe(409);
+  expect((await staleProfiles.json()).error).toBe(changedSince("The sideworker profiles of workspace 'work'"));
+  expect((await work()).sideworkerProfiles).toEqual([profile]);
+  // The features: a stale page would turn back a switch changed since.
+  const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
+  const answer = await (await call("PUT", "/api/houses/work/features", { features: { sideworkers: true }, preview, revision: opened.features })).json() as WriteView;
+  expect(answer.house!.parts!.features).not.toBe(opened.features);
+  const staleFeatures = await call("PUT", "/api/houses/work/features", { features: { sideworkers: false, inboxes: true }, preview, revision: opened.features });
+  expect(staleFeatures.status).toBe(409);
+  expect((await staleFeatures.json()).error).toBe(changedSince("The features of workspace 'work'"));
+  expect((await work()).features).toMatchObject({ sideworkers: true });
+  expect((await work()).features?.inboxes).not.toBe(true);
+  expect((await call("PUT", "/api/houses/work/features", { features: { inboxes: true }, preview, revision: answer.house!.parts!.features })).status).toBe(200);
+});
+
+test("an inbox saved from a stale view (a bot unsubscribed since) is refused in words; its revision is keyed, of this run only", async () => {
+  const { call, signIn, store } = setup(); await signIn();
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  expect((await call("POST", "/api/houses/work/inboxes", body)).status).toBe(201);
+  const shown = ((await (await call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+  expect(shown.revision).toMatch(/^[0-9a-f]{16}$/);
+  expect((await call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], revision: shown.revision })).status).toBe(200);
+  const stale = await call("PUT", "/api/houses/work/inboxes/feed", { ...body, intervalSeconds: 600, revision: shown.revision });
+  expect(stale.status).toBe(409);
+  expect((await stale.json()).error).toBe(changedSince("Inbox 'feed'"));
+  const saved = findHouse(await store.load(), "work")!.inboxes![0]!;
+  expect([saved.pets, saved.intervalSeconds]).toEqual([[], 300]);
+  // Another store (Household restarted) keys its revisions otherwise: one shown before reads as changed.
+  const restarted = new ConfigStore(store["path"], withHttpKinds, reservedEnvOf(claudeAgents()));
+  const now = ((await (await call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!.revision;
+  expect(restarted.partRevision(configParts.inbox("work", "feed"), await restarted.load())).not.toBe(now);
+  expect(store.partRevision(configParts.inbox("work", "feed"), await store.load())).toBe(now!);
+  expect((await call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], revision: 7 })).status).toBe(400);
+});
+
+test("an inbox shown as last applied, while a save waits for its reload, carries a revision the config as written can't match: its form is refused, the bot unsubscribed meanwhile stays off (GPT H1, Opus M1)", async () => {
+  const s = setup(); await s.signIn();
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  expect((await s.call("POST", "/api/houses/work/inboxes", body)).status).toBe(201);
+  let release!: () => void;
+  s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
+  try {
+    const first = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+    expect((await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], revision: first.revision })).status).toBe(200);
+    // Another tab opens the form now: the running inboxes still the old ones (the reload held), the bot still shown.
+    const opened = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+    expect(opened.inbox.pets).toEqual(["sibling"]);
+    const stale = await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: opened.inbox.pets, title: "Feed 2", revision: opened.revision });
+    expect(stale.status).toBe(409);
+    expect(findHouse(await s.store.load(), "work")!.inboxes![0]!).toMatchObject({ pets: [], title: "Feed" });
+  } finally { release(); }
+  // Applied: the list shows what the config holds, and its revision saves.
+  const shownNow = async () => ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+  for (let tries = 0; (await shownNow()).inbox.pets.length > 0; tries++) { if (tries > 100) throw new Error("not applied"); await Bun.sleep(20); }
+  expect((await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], title: "Feed 2", revision: (await shownNow()).revision })).status).toBe(200);
+});
+
+test("a bot's Silent switch pressed on a page older than its removal from the inbox is refused: it is never subscribed again (GPT H2)", async () => {
+  const s = setup(); await s.signIn();
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  expect((await s.call("POST", "/api/houses/work/inboxes", body)).status).toBe(201);
+  const page = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+  // The workspace's page takes it off.
+  expect((await s.call("PUT", "/api/houses/work/inboxes/feed", { ...body, pets: [], revision: page.revision })).status).toBe(200);
+  // The bot's page, still showing it subscribed, turns Silent on (its switch sends subscribed too).
+  const stale = await s.call("PUT", "/api/houses/work/inboxes/feed/subscribers/sibling", { subscribed: true, quiet: true, revision: page.revision });
+  expect(stale.status).toBe(409);
+  expect((await stale.json()).error).toBe(changedSince("Inbox 'feed'"));
+  expect(findHouse(await s.store.load(), "work")!.inboxes![0]!).toMatchObject({ pets: [], quiet: [] });
+  const now = ((await (await s.call("GET", "/api/houses/work/inboxes")).json()) as InboxView[])[0]!;
+  expect(now.inbox.pets).toEqual([]); // applied with the save's answer
+  expect((await s.call("PUT", "/api/houses/work/inboxes/feed/subscribers/sibling", { subscribed: true, quiet: true, revision: now.revision })).status).toBe(200);
+});
+
+test("a volume save refused as changed since makes no folder: a new folder is made only once the save is accepted (GPT M1, Opus m3)", async () => {
+  const { call, signIn } = setup(); await signIn();
+  const folder = tempDir();
+  expect((await call("POST", "/api/houses/work/volumes", { name: "photos", path: folder, access: "read", bots: [] })).status).toBe(201);
+  const shown = (await (await call("GET", "/api/houses/work/volumes")).json() as VolumesView).volumes[0]!;
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: folder, access: "read", bots: [], note: "elsewhere", revision: shown.revision })).status).toBe(200);
+  const moved = join(tempDir(), "new", "nested");
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: moved, access: "read", bots: [], revision: shown.revision })).status).toBe(409);
+  expect(existsSync(join(moved, ".."))).toBe(false);
+  // Accepted: made then.
+  const now = (await (await call("GET", "/api/houses/work/volumes")).json() as VolumesView).volumes[0]!;
+  expect((await call("PUT", "/api/houses/work/volumes/photos", { path: moved, access: "read", bots: [], revision: now.revision })).status).toBe(200);
+  expect(existsSync(moved)).toBe(true);
+  // A new volume refused (its name taken) makes none either.
+  const other = join(tempDir(), "other");
+  expect((await call("POST", "/api/houses/work/volumes", { name: "photos", path: other, access: "read", bots: [] })).status).toBe(400);
+  expect(existsSync(other)).toBe(false);
+});
+
+test("an inbox whose plugin field holds a YAML alias inside itself keeps the list answering, with a revision that guards its edit (GPT M4)", async () => {
+  const config = CONFIG + `    inboxes:\n      - {name: feed, title: Feed, channel: "100200300", pets: [], enabled: false, source: {kind: custom, nested: &a [*a]}}\n`;
+  const s = setup(config); await s.signIn();
+  expect((await s.call("PUT", "/api/timezone", { timezone: "UTC" })).status).toBe(200); // a reload: the inbox as applied
+  const listed = await s.call("GET", "/api/houses/work/inboxes");
+  expect(listed.status).toBe(200);
+  const [view] = (await listed.json()) as InboxView[];
+  expect(view!.revision).toMatch(/^[0-9a-f]{16}$/);
+  expect(view!.revision).toBe(s.store.partRevision(configParts.inbox("work", "feed"), await s.store.load()));
 });
 
 /** The setup's Telegram waits, read from the fake Bot API. */

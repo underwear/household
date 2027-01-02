@@ -142,6 +142,8 @@ export interface InboxView {
    * takes), in the owner's words: not checked; its counts, settings, pause and bots stay.
    */
   status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string; off?: string; unavailable?: string };
+  /** Its revision in the config as the list read it (`GET …/inboxes`): an edit gives it back, refused once it changed since. */
+  revision?: string;
 }
 
 /**

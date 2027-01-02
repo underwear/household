@@ -12,10 +12,14 @@ import type { TelegramRuntime } from "./runtime.ts";
 /** The most a stopped reader keeps its bot for requests not let go yet: Household's own bound for a finishing run (`NET_TIMEOUT_MAX_MS`). */
 export const RELEASE_CAP_MS = 300_000;
 
-/** Resolves once every request of `api` under way now has settled, or at `capMs`, whichever comes first (the cap's timer then gone). */
-export function settledOrCap(api: BotApi, runtime: Pick<TelegramRuntime, "pause">, capMs = RELEASE_CAP_MS): Promise<void> {
+/**
+ * Resolves once every request of `api` under way now has settled, or at `capMs`, whichever comes first (the cap's timer
+ * then gone). `after`: a last request the reader still makes as it ends (a watch's final confirmation), waited for first,
+ * its body read included, then every request under way then; the cap counts from now all the same.
+ */
+export function settledOrCap(api: BotApi, runtime: Pick<TelegramRuntime, "pause">, capMs = RELEASE_CAP_MS, after?: Promise<unknown>): Promise<void> {
   const over = new AbortController();
-  const settled = api.settled();
+  const settled = after === undefined ? api.settled() : after.then(() => api.settled(), () => api.settled());
   void settled.then(() => over.abort());
   return Promise.race([settled, runtime.pause(capMs, over.signal)]).then(() => { over.abort(); }, () => { over.abort(); });
 }

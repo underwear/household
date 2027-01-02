@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ApiCall } from "../../src/app/daemon";
 import { runMore } from "../../src/cli/commands";
+import { runInboxes } from "../../src/cli/inboxes";
 import { metricGap, storageRows, type MetricSample } from "../../src/core/metrics";
 import { serveControl } from "../../src/infra/control-socket";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
@@ -34,6 +35,32 @@ async function daemon(answers: Record<string, { status?: number; body: unknown }
   stops.push(async () => log.mockRestore());
   return { paths, calls, said, dir };
 }
+
+test("workspace budget --cpus: the memory read with it kept, over the budget as read (its revision sent): one changed since is refused by the daemon, in its words", async () => {
+  const budget = { total: { cpus: 8, memoryMiB: 8192 }, reserved: { cpus: 0, memoryMiB: 0 }, helpers: { cpus: 0, memoryMiB: 0 }, available: { cpus: 8, memoryMiB: 8192 }, revision: "0123456789abcdef" };
+  const { paths, calls } = await daemon({ "GET /api/houses/work/resources": { body: budget } });
+  await runMore(paths, "workspace", ["budget", "work"], { cpus: "4" });
+  expect(calls[1]).toEqual({ method: "PUT", path: "/api/houses/work/resources", body: { cpus: 4, memoryMiB: 8192, revision: "0123456789abcdef" } });
+  const stale = await daemon({ "GET /api/houses/work/resources": { body: budget }, "PUT /api/houses/work/resources": { status: 409, body: { error: "The budget of workspace 'work' changed since you looked" } } });
+  await expect(runMore(stale.paths, "workspace", ["budget", "work"], { cpus: "4" })).rejects.toThrow("The budget of workspace 'work' changed since you looked");
+});
+
+test("inbox show prints its revision with the fields set takes; set gives back the revision in the file (refused by the daemon once the inbox changed since); add drops one copied in", async () => {
+  const inbox = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" }, enabled: true, intervalSeconds: 300 };
+  const { paths, calls, said, dir } = await daemon({ "GET /api/houses/work/inboxes": { body: [{ inbox, target: null, urlHidden: false, credentials: {}, status: {}, revision: "0123456789abcdef" }] }, "PUT /api/houses/work/inboxes/feed": { body: {} }, "POST /api/houses/work/inboxes": { body: {} } });
+  await runInboxes(paths, "inbox", ["show", "work", "feed"]);
+  const shown = JSON.parse(said.join("\n"));
+  expect(shown).toMatchObject({ name: "feed", bots: ["sibling"], revision: "0123456789abcdef" });
+  const file = join(dir, "feed.json");
+  writeFileSync(file, JSON.stringify({ ...shown, bots: [] }));
+  await runInboxes(paths, "inbox", ["set", "work", "feed", file]);
+  expect(calls.at(-1)).toMatchObject({ method: "PUT", path: "/api/houses/work/inboxes/feed", body: { name: "feed", pets: [], revision: "0123456789abcdef" } });
+  writeFileSync(file, JSON.stringify({ ...shown, name: "feed-2" }));
+  await runInboxes(paths, "inbox", ["add", "work", file]);
+  const added = calls.find((call) => call.method === "POST")!;
+  expect(added.body).toMatchObject({ name: "feed-2" });
+  expect(added.body).not.toHaveProperty("revision");
+});
 
 test("pet restart, disable and enable go to the web API's routes: the agent saves its work first unless --now, said only while its harness runs", async () => {
   const { paths, calls, said } = await daemon({ "GET /api/houses/work/pets/sibling/harness": { body: { running: true } } });

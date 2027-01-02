@@ -2,7 +2,8 @@ import { z } from "zod";
 import { HouseholdError, OwnerError } from "../core/errors";
 import { runNetworkWords, scoutLimits, type ScoutRun } from "../core/scouts";
 import { scoutAgentSchema, scoutLimitsSchema } from "../infra/config-schema";
-import { ConfigStore, NotFoundError } from "../infra/config-store";
+import { ChangedSince, ConfigStore, NotFoundError, partRevisionSchema } from "../infra/config-store";
+import { configParts } from "../core/config-parts";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogSource, type PetLogView } from "./pet-logs";
 import { ownerRunBot, type Scouts } from "./scouts";
 import type { OldScouts } from "./old-scouts";
@@ -50,6 +51,12 @@ async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
   let raw: unknown; try { raw = await request.json(); } catch { throw new HouseholdError("The body must be JSON"); }
   const value = schema.safeParse(raw); if (!value.success) throw new HouseholdError(z.prettifyError(value.error)); return value.data;
 }
+/** A save's body: its fields as `schema` takes them, and the revision of what it replaces as the owner saw it (`configParts`). */
+async function revised<T>(request: Request, schema: z.ZodType<T>): Promise<{ value: T; revision: string | undefined }> {
+  const { revision, ...fields } = await body(request, z.looseObject({ revision: partRevisionSchema.optional() }));
+  const value = schema.safeParse(fields); if (!value.success) throw new HouseholdError(z.prettifyError(value.error));
+  return { value: value.data, revision };
+}
 const ended = (status: string) => ["done", "failed", "cancelled"].includes(status);
 /** The owner's own start: the same fields as a bot's, and "all-ports" (theirs only). Values come from the owner's files. */
 const ownerStart = z.strictObject({
@@ -67,7 +74,7 @@ const ONE = "[^/]+";
 export const SCOUT_ROUTES: readonly RouteEntry[] = [
   ...([
     ["GET", "scout-runs"], ["POST", "scout-runs"], ["GET", `scout-runs/${ONE}`], ["DELETE", `scout-runs/${ONE}`], ["GET", `scout-runs/${ONE}/logs`], ["GET", `scout-runs/${ONE}/screen`],
-    ["GET", "scout-limits"], ["PUT", "scout-limits"], ["GET", "scout-agent"], ["PUT", "scout-agent"], ["GET", "scout-places"],
+    ["GET", "scout-limits"], ["PUT", "scout-limits"], ["GET", "scout-agent"], ["PUT", "scout-agent"], ["PUT", "scout-settings"], ["GET", "scout-places"],
   ] as const).map(([method, path]) => ({ method, pattern: under(path) })),
   // Global, outside the workspace matcher: earlier releases' scouts across workspaces, and dismissing the notice.
   { method: "GET", pattern: /^\/api\/scouts-legacy$/ }, { method: "POST", pattern: /^\/api\/scouts-legacy\/dismiss$/ },
@@ -83,7 +90,7 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
         if (url.pathname.endsWith("/dismiss")) { deps.oldScouts.dismiss(); return json({ ok: true }); }
         return json(deps.oldScouts.view(await deps.config.load()));
       }
-      const match = /^\/api\/houses\/([^/]+)\/(scout-runs|scout-limits|scout-agent|scout-places)(?:\/([^/]+))?(?:\/(.*))?$/.exec(url.pathname);
+      const match = /^\/api\/houses\/([^/]+)\/(scout-runs|scout-limits|scout-agent|scout-settings|scout-places)(?:\/([^/]+))?(?:\/(.*))?$/.exec(url.pathname);
       if (!match) return undefined;
       const houseName = decodeURIComponent(match[1]!), area = match[2]!, name = match[3] && decodeURIComponent(match[3]), tail = match[4] ?? "";
       const config = await deps.config.load(), house = config.houses.find(h => h.name === houseName);
@@ -129,18 +136,46 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
       }
       if (area === "scout-limits") {
         if (name) return json({ error: "Not found" }, 404);
-        if (request.method === "GET") return json(scoutLimits(house));
-        const value = await body(request, scoutLimitsSchema);
-        await deps.config.setScoutLimits(houseName, value); await deps.apply(); return json(value);
+        // With its revision (a save gives it back, refused once it changed since: `configParts.scoutLimits`), and the new
+        // one after a save.
+        const part = configParts.scoutLimits(houseName);
+        if (request.method === "GET") return json({ ...scoutLimits(house), revision: deps.config.partRevision(part, config) });
+        const { value, revision } = await revised(request, scoutLimitsSchema);
+        const saved = await deps.config.setScoutLimits(houseName, value, { seen: { part, revision } }); await deps.apply();
+        return json({ ...value, revision: deps.config.partRevision(part, saved) });
+      }
+      // Size and harness in one save (the settings dialog's, `house scout settings`'s), each over its revision as read:
+      // one changed since refuses both, nothing written.
+      if (area === "scout-settings") {
+        if (name) return json({ error: "Not found" }, 404);
+        const given = await body(request, z.strictObject({ limits: z.unknown().optional(), limitsRevision: partRevisionSchema.optional(), agent: z.unknown().optional(), agentRevision: partRevisionSchema.optional() }));
+        const parsedLimits = given.limits === undefined ? undefined : scoutLimitsSchema.safeParse(given.limits);
+        const parsedAgent = given.agent === undefined ? undefined : scoutAgentSchema.safeParse(given.agent);
+        if (parsedLimits && !parsedLimits.success) throw new HouseholdError(z.prettifyError(parsedLimits.error));
+        if (parsedAgent && !parsedAgent.success) throw new HouseholdError(z.prettifyError(parsedAgent.error));
+        if (!parsedLimits && !parsedAgent) throw new HouseholdError("Give the scouts' size (limits), their harness (agent), or both");
+        const limitsPart = configParts.scoutLimits(houseName), agentPart = configParts.scoutAgent(houseName);
+        const saved = await deps.config.inOneEdit(async (tx) => {
+          let last = config;
+          if (parsedLimits) last = await tx.setScoutLimits(houseName, parsedLimits.data, { seen: { part: limitsPart, revision: given.limitsRevision } });
+          if (parsedAgent) last = await tx.setScoutAgent(houseName, parsedAgent.data, { seen: { part: agentPart, revision: given.agentRevision } });
+          return last;
+        });
+        await deps.apply();
+        const now = saved.houses.find(h => h.name === houseName)!;
+        return json({ limits: { ...scoutLimits(now), revision: deps.config.partRevision(limitsPart, saved) }, agent: now.scoutAgent ? { ...now.scoutAgent, revision: deps.config.partRevision(agentPart, saved) } : null });
       }
       if (name) return json({ error: "Not found" }, 404);
-      if (request.method === "GET") return json(house.scoutAgent ?? null);
-      const value = await body(request, scoutAgentSchema);
-      await deps.config.setScoutAgent(houseName, value); await deps.apply(); return json(value);
+      // As the size: its revision with it ("none" for a workspace with none: a save gives that back too).
+      const part = configParts.scoutAgent(houseName);
+      if (request.method === "GET") return json(house.scoutAgent ? { ...house.scoutAgent, revision: deps.config.partRevision(part, config) } : null);
+      const { value, revision } = await revised(request, scoutAgentSchema);
+      const saved = await deps.config.setScoutAgent(houseName, value, { seen: { part, revision } }); await deps.apply();
+      return json({ ...value, revision: deps.config.partRevision(part, saved) });
     } catch (error) {
       // Any other error is the API's to answer (`failureAnswer`: a ref, its text masked in the log), never its text here.
       if (!(error instanceof HouseholdError || error instanceof OwnerError)) throw error;
-      return json({ error: error.message }, error instanceof NotFoundError ? 404 : 400);
+      return json({ error: error.message }, error instanceof NotFoundError ? 404 : error instanceof ChangedSince ? 409 : 400);
     }
   });
 }

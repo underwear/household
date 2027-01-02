@@ -36,6 +36,8 @@ export interface MailConnectionView extends Omit<MailConnectionInput, "imap" | "
   connectedAt: string;
   imap: Omit<MailEndpoint, "password">;
   smtp?: Omit<MailEndpoint, "password">;
+  /** The revision of its bots and access as listed (`GET …/connectors/mail`): a save gives it back, refused once they changed since. */
+  accessRevision?: string;
 }
 export interface MailConnectorsView { connections: MailConnectionView[]; sends: MailSendView[] }
 export const mailMessageRef = z.strictObject({ account: z.string().regex(/^[a-f0-9]{64}$/), mailbox: mailFolder, uidValidity: z.string().regex(/^[1-9][0-9]{0,19}$/), uid: z.number().int().min(1).max(4294967295) });

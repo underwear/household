@@ -44,6 +44,8 @@ export interface ConnectorAccount {
   account: string;
   bots: string[];
   access: ConnectorWritePolicy;
+  /** The revision of its bots and access as shown here: a save of them gives it back (refused once they changed since). */
+  accessRevision?: string;
   needsReconnect: boolean;
   /** A plugin's kind's: what a reconnect of it starts from (its reconnect flow's fields). */
   fields?: Record<string, unknown>;

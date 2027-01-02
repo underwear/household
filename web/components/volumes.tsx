@@ -81,7 +81,7 @@ export function VolumesPage({ house, notify }: { house: WorkspaceView; notify: N
           volume={editing.volume}
           taken={(view?.volumes ?? []).map(({ name }) => name)}
           onClose={() => setEditing(undefined)}
-          save={(name, fields) => save(editing.volume ? api.updateVolume(house.name, name, fields) : api.addVolume(house.name, name, fields), editing.volume ? `${name} saved` : `${name} shared at ${volumeTarget(name)}`)}
+          save={(name, fields) => save(editing.volume ? api.updateVolume(house.name, name, fields, editing.volume.revision) : api.addVolume(house.name, name, fields), editing.volume ? `${name} saved` : `${name} shared at ${volumeTarget(name)}`)}
         />
       )}
       {dialog.element}
@@ -257,7 +257,7 @@ export function BotVolumes({ house, pet, notify }: { house: WorkspaceView; pet: 
         ? <>{pet.title} gets <code>{volume.path}</code> at <code>{volume.target}</code>, {ACCESS_WORDS[volume.access].toLowerCase()}. {restart}</>
         : <>{pet.title} no longer sees <code>{volume.target}</code>; the folder and its files stay. {pet.enabled ? restart : ""}</>,
       confirmLabel: pet.enabled ? (on ? "Mount and restart" : "Unmount and restart") : on ? "Mount" : "Unmount",
-      onConfirm: () => save(api.updateVolume(house.name, volume.name, { path: volume.path, access: volume.access, bots: on ? [...volume.bots, pet.name] : volume.bots.filter((bot) => bot !== pet.name), note: volume.note }), on ? `${volume.name} mounted for ${pet.title}` : `${volume.name} unmounted from ${pet.title}`),
+      onConfirm: () => save(api.updateVolume(house.name, volume.name, { path: volume.path, access: volume.access, bots: on ? [...volume.bots, pet.name] : volume.bots.filter((bot) => bot !== pet.name), note: volume.note }, volume.revision), on ? `${volume.name} mounted for ${pet.title}` : `${volume.name} unmounted from ${pet.title}`),
     });
   const volumes = view?.volumes ?? [];
   return (

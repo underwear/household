@@ -1,8 +1,8 @@
 import { createInterface } from "node:readline/promises";
-import type { VolumesView } from "../app/web-views";
+import type { VolumesView, VolumeView } from "../app/web-views";
 import { HouseholdError } from "../core/errors";
 import { findHouse } from "../core/household";
-import { describeFiles, nestingIn, VOLUME_ACCESS, type VolumeAccess } from "../core/volumes";
+import { describeFiles, nestingIn, VOLUME_ACCESS, type Volume, type VolumeAccess } from "../core/volumes";
 import type { ConfigStore } from "../infra/config-store";
 import type { EditPlan } from "../app/config-writes";
 import type { Household } from "../core/household";
@@ -63,6 +63,10 @@ async function confirmFolder(folder: FolderInfo, yes: boolean | undefined): Prom
 /** A change of the config by this command: the daemon's lock first, then the running Household or here (app/config-writes.ts). */
 type Edit = <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>;
 
+/** Whether the running Household's view of a volume holds what `volume` (as read here) does. */
+const sameVolume = (view: VolumeView, volume: Volume) =>
+  view.path === volume.path && view.access === volume.access && JSON.stringify(view.bots) === JSON.stringify(volume.bots) && (view.note ?? undefined) === (volume.note ?? undefined);
+
 /** Volumes as their workspace has them in `household` (none: an unknown workspace). */
 const volumeOf = (household: Household, house: string, name: string) => findHouse(household, house)?.volumes?.find((volume) => volume.name === name);
 
@@ -89,8 +93,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
         // Checked again against the config as it is under the lock: another volume may have come meanwhile.
         const again = nestingIn((await store.load()).houses, house!, name!, folder.path, fields.access);
         if (again) throw new HouseholdError(again);
-        await ensureFolder(folder.path);
-        await store.putVolume(house!, name!, fields, { create: true });
+        await store.putVolume(house!, name!, fields, { create: true, accepted: () => ensureFolder(folder.path) });
       },
     });
     if (via === "here") await notify();
@@ -111,13 +114,22 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
     const note = values.note === undefined ? current.note : values.note || undefined;
     const fields = { path, access, bots: botsOf(values.pets) ?? current.bots, ...(note ? { note } : {}) };
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "PUT", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, body: fields, expects: "house", of: house! }); },
+      daemon: async (send) => {
+        // The volume as it was shown and asked about, by its revision in the running Household: one changed meanwhile
+        // (here, or there before the save) is never written over with what was decided from the old one.
+        const view = await call<VolumesView>(paths, "GET", `/api/houses/${enc(house!)}/volumes`);
+        if (!view) throw new HouseholdError("Household holds its lock but does not answer (it is starting, or stopping): run this again once it is up or stopped (nothing was changed)");
+        const shown = view.volumes.find((volume) => volume.name === name);
+        if (!shown || !sameVolume(shown, current)) throw new HouseholdError(`volume '${house}/${name}' changed while you were answering: nothing changed; run it again`);
+        await send({ method: "PUT", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, body: { ...fields, revision: shown.revision }, expects: "house", of: house! });
+      },
       here: async (store) => {
         // The volume as it was shown and asked about, by its name, under the lock: one changed meanwhile is never written
         // over with what was decided from the old one.
         if (JSON.stringify(volumeOf(await store.load(), house!, name!) ?? null) !== JSON.stringify(current)) throw new HouseholdError(`volume '${house}/${name}' changed while you were answering: nothing changed; run it again`);
-        if (path !== current.path) await ensureFolder(path);
-        await store.putVolume(house!, name!, fields);
+        // And again by the write itself, under the file's own lock (another command with another state folder may
+        // have changed it since this one read it).
+        await store.putVolume(house!, name!, fields, { expected: current, ...(path !== current.path ? { accepted: () => ensureFolder(path) } : {}) });
       },
     });
     if (via === "here") await notify();

@@ -154,7 +154,7 @@ export function WhatsAppSettings({ house, connection: c, options, onClose, saved
     title: `Settings: ${c.name}`,
     body: `${c.phone}${c.account && c.account !== c.name ? ` (${c.account})` : ""}. ${c.chats} chats and ${c.messages} messages kept. Changes apply right away and cancel messages waiting for your approval.`,
     confirmLabel: "Save", busyLabel: "Saving…",
-    onConfirm: async () => { await api.saveWhatsApp(house, c.id, { name: name.trim() || (c.account ?? c.phone), pets, writePolicy: access }); await saved(); },
+    onConfirm: async () => { await api.saveWhatsApp(house, c.id, { name: name.trim() || (c.account ?? c.phone), pets, writePolicy: access }, c.accessRevision); await saved(); },
     children: <Choices name={name} setName={setName} access={access} setAccess={setAccess} pets={pets} setPets={setPets} options={withBound(options, c.pets)} placeholder={c.account ?? c.phone} />,
   }} />;
 }
