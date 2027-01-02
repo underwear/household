@@ -888,33 +888,58 @@ export class Scouts {
   private readonly makeable=new Set<string>();
   /** Runs whose VM a reload made (the daemon says so): their end says it was removed (`closingWords`). */
   private readonly made=new Set<string>();
+  vmMade(house:string,id:string){const r=this.run(house,id);this.makeable.delete(id);if(r&&(!terminal(r.status)||r.cleanupPending))this.made.add(id);}
+  /** By run: how many times its VM started again after a hold (`vmStartedAgain`); a write's outcome is its boot's. */
+  private readonly boots=new Map<string,number>();
+  /** By run: the names of its data in its VM's memory now (delivered at its start, none since it started again). */
+  private readonly present=new Map<string,Set<string>>();
+  /** By request (`run:key`): which instance of it this is; one that was lost is another, later, one (`secret_ask`). */
+  private readonly instances=new Map<string,number>();
+  private instance(id:string,key:string){return this.instances.get(`${id}:${key}`)??0;}
+  /** The instance of run `id`'s request for `key` now: a timer or a card of another one decides nothing. */
+  requestInstance(_house:string,id:string,key:string){return this.instance(id,key);}
+  /** Requests (`run:key`) a restart lost whose `lost` could not be written: `secret_ask` writes it first. */
+  private readonly unrecorded=new Set<string>();
+  /** By run: what a restart lost, until it is told (`restartTold`): the names, and those whose loss was not written. */
+  private readonly restartNotes=new Map<string,{names:string[];unrecorded:string[]}>();
   /**
-   * A reload started the run's VM (the daemon says so): made, the first time. Any later one started it again, which only
-   * one Household stopped and kept itself can be (held with its bot, app/pet-plane.ts `keptStopped`): it booted anew,
-   * so what its memory held is gone (`valuesLost`).
+   * The run's VM started again after a hold (app/pet-plane.ts `keptStopped`: held with its bot), said by the plane the
+   * moment it started, whatever becomes of the reload: it booted anew, so what its memory held
+   * (`/run/household/secrets`) is gone. Recorded now: its data's names, and each secret given (or on its way, its
+   * delivery uncertain) moved to `lost`, a new instance of it (a card or timer of the old one decides nothing) that
+   * `secret_ask` asks for again. Told later (`restartTold`), once delivery to its new session is set up.
    */
-  vmMade(house:string,id:string){
-    const r=this.run(house,id);this.makeable.delete(id);
-    if(!r||(terminal(r.status)&&!r.cleanupPending))return;
-    if(this.made.has(id)&&!terminal(r.status))this.valuesLost(r);
-    this.made.add(id);
+  vmStartedAgain(house:string,id:string){
+    const r=this.run(house,id);if(!r||terminal(r.status))return;
+    this.boots.set(id,(this.boots.get(id)??0)+1);
+    const data=[...(this.present.get(id)??[])];this.present.delete(id);
+    const held=r.secretRequests.filter(q=>q.status==="given"||q.status==="delivering").map(q=>q.key);
+    for(const key of held)this.instances.set(`${id}:${key}`,this.instance(id,key)+1);
+    let unrecorded:string[]=[];
+    if(held.length)try{this.update(r,n=>{for(const q of n.secretRequests)if(q.status==="given"||q.status==="delivering")q.status="lost";});}
+    catch{unrecorded=held;for(const key of held)this.unrecorded.add(`${id}:${key}`);this.log(`scout ${r.house}/${r.id}: its VM started again after a hold, but that its given secrets are gone could not be recorded`);}
+    const names=[...new Set([...data,...held])];
+    if(!names.length)return;
+    const before=this.restartNotes.get(id);
+    this.restartNotes.set(id,{names:[...new Set([...(before?.names??[]),...names])],unrecorded:[...new Set([...(before?.unrecorded??[]),...unrecorded])]});
   }
   /**
-   * A run whose VM started again after a hold: the values it was given (its data, the secrets given mid-errand) were in
-   * its memory (`/run/household/secrets`), so they are gone. The resume stays, as documented, and is made honest: the
-   * scout and its thread (its owner) are told which, by name only; a given secret's request is forgotten, so the scout
-   * can ask for it again (`secret_ask`), as for its data. One that was given nothing is told nothing.
+   * What its VM's restart lost, told once (the daemon asks after every reload, so a reload that failed after the
+   * restart loses none of it): the scout and its thread (its owner), by name only, names masked by the run's values
+   * too. It may ask for each again, except one whose loss could not be written: said so, honestly.
    */
-  private valuesLost(r:ScoutRun){
-    const data=this.delivered.has(r.id)?(this.decisions.get(r.id)?.values??r.values??[]).map(value=>value.name):[];
-    const given=r.secretRequests.filter(q=>q.status==="given").map(q=>q.key);
-    const names=[...new Set([...data,...given])];
-    if(!names.length)return;
-    if(given.length)try{this.update(r,n=>{n.secretRequests=n.secretRequests.filter(q=>q.status!=="given");});}catch{this.log(`scout ${r.house}/${r.id}: its given secrets could not be forgotten after its VM started again`);}
-    const list=names.join(", ");
+  restartTold(house:string,id:string){
+    const note=this.restartNotes.get(id);if(!note)return;
+    this.restartNotes.delete(id);
+    const r=this.run(house,id);if(!r||terminal(r.status))return;
+    const words=(names:readonly string[])=>this.redact(r.house,r.id,names.join(", "));
+    const stuck=note.unrecorded.filter(key=>this.unrecorded.has(`${id}:${key}`)),askable=note.names.filter(name=>!stuck.includes(name));
+    const list=words(note.names);
     this.log(`scout ${r.house}/${r.id}: its VM started again after a hold; the values it was given are gone: ${list}`);
-    this.deps.send(r.house,r.id,`Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: ${list}. If you still need one, ask for it again with secret_ask; else go on without it, or finish as blocked.`);
-    void this.deps.notice(r,`${this.name(r)} started again after it was held. The values it was given are gone from its VM: ${list}. It was told, and may ask for them again.`,"notice").catch(()=>this.log(`scout ${r.house}/${r.id}: that its values are gone was not shown in its thread`));
+    const again=askable.length?` If you still need ${askable.length===1?"it":"one"}, ask for it again with secret_ask (${words(askable)}); else go on without it, or finish as blocked.`:"";
+    const unwritten=stuck.length?` Household could not record that ${words(stuck)} ${stuck.length===1?"is":"are"} gone: asking for ${stuck.length===1?"it":"them"} again may not work; then go on without ${stuck.length===1?"it":"them"}, or finish as blocked.`:"";
+    this.deps.send(r.house,r.id,`Household: your VM was stopped while you could not run, and has started again. What was in /run/household/secrets is gone: ${list}.${again}${unwritten}`);
+    void this.deps.notice(r,`${this.name(r)} started again after it was held. The values it was given are gone from its VM: ${list}. ${stuck.length?`It was told, and may ask for them again, but Household could not record that ${words(stuck)} ${stuck.length===1?"is":"are"} gone.`:"It was told, and may ask for them again."}`,"notice").catch(()=>this.log(`scout ${r.house}/${r.id}: that its values are gone was not shown in its thread`));
   }
   /** Runs whose VM a later reload could not make: never given their task, ending (`lateFailure`). */
   private readonly lost=new Set<string>();
@@ -1089,7 +1114,7 @@ export class Scouts {
       if(this.gone(r))return;
       if(why){await this.changed(r,why);return;}
     }
-    this.values.delete(r.id);this.delivered.add(r.id);
+    this.values.delete(r.id);this.delivered.add(r.id);this.present.set(r.id,new Set(Object.keys(values)));
     const took=since(this.now()-r.startedAt!);
     this.card(r,`✅ Working on it · ready in ${took}`);
     await this.deps.notice(r,`${this.name(r)} is ready (${took}) and starts on the task.`,"notice").catch(()=>{});
@@ -1208,15 +1233,27 @@ export class Scouts {
    * hears of it.
    */
   async askSecret(c:PetIdentity,key:unknown) {
-    const r=this.self(c),k=secretKey(key);let request=r.secretRequests.find(q=>q.key===k);
-    if(!request){
+    const r=this.self(c),k=secretKey(key);
+    // Its name is shown and kept (cards, status, the restart's note): never one holding a value the run was given.
+    if(this.redact(r.house,r.id,k)!==k)throw new HouseholdError("key must not contain a value this run was given: name the secret for what it is");
+    // Lost with its VM's restart, that loss not written then: written now, before it is asked again.
+    if(this.unrecorded.has(`${r.id}:${k}`)){
+      try{this.update(r,n=>{for(const q of n.secretRequests)if(q.key===k&&(q.status==="given"||q.status==="delivering"))q.status="lost";});}
+      catch{throw new HouseholdError(`Household could not record that secret ${k} is gone from your VM, so it cannot be asked for again now: go on without it, or finish as blocked`);}
+      this.unrecorded.delete(`${r.id}:${k}`);
+    }
+    let request=r.secretRequests.find(q=>q.key===k);
+    // Lost with its VM's restart: asked again, as a new request (its instance is a new one already).
+    if(request?.status==="lost"){this.moveSecret(r,k,["lost"],"pending");request=undefined;if(r.byOwner)await this.askOwner(r,k);else this.askParent(r,k);}
+    else if(!request){
       if(r.secretRequests.length>=16)throw new HouseholdError("Secret request limit reached");
       request={key:k,status:"pending"};const asked=request;this.update(r,n=>{n.secretRequests.push({...asked});});
       if(r.byOwner)await this.askOwner(r,k);
-      else this.toParent(r,`Household: scout ${r.id} asks you for secret ${k}. You decide: scout_secret if the task needs it and you have the value (your human confirms), scout_secret_escalate if you do not have it or are not sure (your human supplies it or refuses), scout_secret_refuse if the scout can do without. This is an internal notice, not a message from your human.`);
+      else this.askParent(r,k);
     }
     return {...(r.secretRequests.find(q=>q.key===k)??request)};
   }
+  private askParent(r:ScoutRun,k:string){this.toParent(r,`Household: scout ${r.id} asks you for secret ${k}. You decide: scout_secret if the task needs it and you have the value (your human confirms), scout_secret_escalate if you do not have it or are not sure (your human supplies it or refuses), scout_secret_refuse if the scout can do without. This is an internal notice, not a message from your human.`);}
   /** Who asks the owner for an owner's run's secret (`ScoutSecretRequests`): set once, where both are made. */
   private ownerAsks?:(scout:PetIdentity,key:string)=>Promise<void>;
   onOwnerAsk(ask:(scout:PetIdentity,key:string)=>Promise<void>){this.ownerAsks=ask;}
@@ -1231,7 +1268,7 @@ export class Scouts {
   async giveSecret(c:PetIdentity,id:string,key:unknown,value:unknown) {
     const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new HouseholdError("Scout has ended");
     if(!this.decidable(r,k))throw new HouseholdError("No pending request with that key");
-    const v=runValues({[k]:value})[k]!, card=`${id}:${k}`;
+    const v=runValues({[k]:value})[k]!, card=`${id}:${k}`, at=this.instance(r.id,k);
     if(this.secretCards.has(card))throw new HouseholdError("An owner decision is already pending for this secret");
     this.secretCards.add(card);
     void (async()=>{
@@ -1240,7 +1277,7 @@ export class Scouts {
         const answer=await this.ask(r,{house:r.house,pet:r.id},cardText({title:`${html(this.title(r))} gives ${html(this.name(r))} a secret`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside this scout's VM for this run (in its memory, never saved).`}),"Allow","Deny",10*60_000,undefined,"Allowed.","Denied.",true); // answered, it still says which scout gets which secret
         let outcome;
         // A failed delivery leaves the request to be decided again (`deliver`): its pet hears so, nothing is refused.
-        try{outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"confirmed");}
+        try{outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"confirmed",at);}
         catch{this.log(`scout ${r.house}/${r.id}: secret ${k} could not be delivered`);this.toParent(r,`Household: scout ${r.id}'s secret ${k} could not be delivered. Decide again: scout_secret gives it again, scout_secret_refuse refuses it. This is an internal notice, not a message from your human.`);return;}
         if(outcome==="stale")continue;
         if(outcome==="given")this.deps.send(r.house,r.id,`Household: secret ${k} was given by ${r.parent}. Read /run/household/secrets/${k}.`);
@@ -1255,18 +1292,19 @@ export class Scouts {
     const r=this.parent(c,id),k=secretKey(key);if(terminal(r.status))throw new HouseholdError("Scout has ended");
     if(!this.decidable(r,k))throw new HouseholdError("No pending request with that key");
     if(this.secretCards.has(`${id}:${k}`))throw new HouseholdError("An owner decision is already pending for this secret");
-    return {run:r,key:k,pet:this.title(r),scout:this.name(r)};
+    return {run:r,key:k,pet:this.title(r),scout:this.name(r),at:this.instance(r.id,k)};
   }
   /** The owner's answer to an escalated request: the value they typed, given only on their Allow. */
   /** `here`: puts its card where the owner typed the value (a private place, `ScoutSecretRequests`); else the run's private place. */
-  async ownerSecret(c:PetIdentity,key:unknown,value:unknown,signal?:AbortSignal,here?:(card:OwnerCard<Decision>,signal:AbortSignal)=>Promise<Decision|undefined>) {
-    const r=this.self(c),k=secretKey(key),v=runValues({[k]:value})[k]!;
+  /** `at`: the instance of the request the owner was asked for (`requestInstance`); another one now decides nothing. */
+  async ownerSecret(c:PetIdentity,key:unknown,value:unknown,signal?:AbortSignal,here?:(card:OwnerCard<Decision>,signal:AbortSignal)=>Promise<Decision|undefined>,asked?:number) {
+    const r=this.self(c),k=secretKey(key),v=runValues({[k]:value})[k]!,at=asked??this.instance(r.id,k);
     for(;;){
       const seen=this.uncertainty(r,k);
       let outcome;
       try{
         const answer=await this.ask(r,c,cardText({title:`Give ${html(this.name(r))} a secret for this run?`,facts:[`Secret: <code>${k}</code>`],note:`${this.uncertainNote(r,k)}The value will be inside its VM and is not saved among the workspace's secrets.`}),"Allow","Deny",10*60_000,signal,"Allowed.","Denied.",true,undefined,true,here); // where the owner typed it: privately; answered, it still says which scout gets which secret
-        outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied");
+        outcome=await this.answer(r,k,seen,answer==="yes"?{value:v}:answer,"supplied",at);
       }
       catch(error){
         // Its card could not be shown, or the delivery failed: nothing is sent again by itself. The owner's own run has no
@@ -1282,6 +1320,7 @@ export class Scouts {
       if(outcome==="stale"&&signal?.aborted)return {status:"undecided"};
       if(outcome==="stale")continue;
       if(outcome==="given"){this.deps.send(r.house,r.id,`Household: your human supplied secret ${k}. Read /run/household/secrets/${k}.`);return {status:"given"};}
+      if(outcome==="lost")return {status:"lost"};
       if(outcome==="refused")this.deps.send(r.house,r.id,`Household: secret ${k} was refused by your human. Go on without it, or finish as blocked.`);
       return {status:outcome==="gone"?"refused":outcome};
     }
@@ -1290,9 +1329,11 @@ export class Scouts {
    * An escalated request the owner let expire (`expired`): no decision under way on it now. Called from a timer, so
    * it never throws: what fails is logged, and the request stays as it was.
    */
-  secretUnanswered(c:PetIdentity,key:string) {
+  secretUnanswered(c:PetIdentity,key:string,at?:number) {
     const r=this.run(c.house,c.pet);
     if(!r||terminal(r.status))return;
+    // The expiry of an earlier instance of it (lost with its VM's restart, asked again since): it decides nothing.
+    if(at!==undefined&&at!==this.instance(r.id,key))return;
     try{this.decidedNow(r,key,()=>{if(this.waiting(r,key))this.expired(r,key,"supplied");});}
     catch{this.log(`scout ${r.house}/${r.id}: secret ${key}: its expired escalation could not be handled; the request stays as it was`);}
   }
@@ -1306,7 +1347,7 @@ export class Scouts {
    */
   private decidable(r:ScoutRun,key:string){return !!this.waiting(r,key)&&!this.secretDecisions.has(`${r.id}:${key}`);}
   /** The run's request for `key`, if it is in one of `from`, moved to `to`: written first (`update`). */
-  private moveSecret(r:ScoutRun,key:string,from:readonly string[],to:"pending"|"delivering"|"given"|"refused"){this.update(r,n=>{for(const q of n.secretRequests)if(q.key===key&&from.includes(q.status))q.status=to;});}
+  private moveSecret(r:ScoutRun,key:string,from:readonly string[],to:"pending"|"delivering"|"given"|"refused"|"lost"){this.update(r,n=>{for(const q of n.secretRequests)if(q.key===key&&from.includes(q.status))q.status=to;});}
   /** A refusal of a request that waits for a decision; only under its reservation (`decided`, `decidedNow`). */
   private decideSecret(r:ScoutRun,key:string){this.moveSecret(r,key,["pending","delivering"],"refused");}
   /**
@@ -1338,9 +1379,10 @@ export class Scouts {
    * for a decision (a refusal meanwhile wins); an expiry as `expired` decides it; "stale" when a delivery became
    * uncertain after the card opened, so the answer is not used and the owner decides again; else delivered or refused.
    */
-  private answer(r:ScoutRun,key:string,seen:number,answer:{value:string}|"no"|"expired",what:"confirmed"|"supplied"):Promise<"gone"|"stale"|"given"|"refused"|"expired"|"undecided">{
+  private answer(r:ScoutRun,key:string,seen:number,answer:{value:string}|"no"|"expired",what:"confirmed"|"supplied",at:number):Promise<"gone"|"stale"|"given"|"refused"|"expired"|"undecided"|"lost">{
     return this.decided(r,key,async()=>{
-      if(terminal(r.status)||!this.waiting(r,key))return "gone";
+      // A card of an earlier instance of the request (lost with its VM's restart since) decides nothing.
+      if(terminal(r.status)||!this.waiting(r,key)||at!==this.instance(r.id,key))return "gone";
       if(answer==="expired")return this.expired(r,key,what);
       if(this.uncertainty(r,key)!==seen){
         this.log(`scout ${r.house}/${r.id}: secret ${key}: an answer from before its delivery became uncertain was not used`);
@@ -1348,7 +1390,7 @@ export class Scouts {
         return "stale";
       }
       if(answer==="no"){if(!this.refused(r,key,"your human refused it"))return "undecided";this.log(`scout ${r.house}/${r.id}: secret ${key} refused by its human`);return "refused";}
-      await this.deliver(r,key,answer.value);return "given";
+      return await this.deliver(r,key,answer.value)?"given":"lost";
     });
   }
   /**
@@ -1387,11 +1429,16 @@ export class Scouts {
    * its pet and the owner's log as waiting for a new decision, never delivered again on its own; a card opened before
    * that is stale (`answer`).
    */
-  private async deliver(r:ScoutRun,key:string,value:string):Promise<void>{
+  private async deliver(r:ScoutRun,key:string,value:string):Promise<boolean>{
+    const boot=this.boots.get(r.id)??0;
     this.moveSecret(r,key,["pending","delivering"],"delivering");
     try{this.secrets.set(r.id,[...(this.secrets.get(r.id)??[]),value]);await this.deps.secret(r,key,value);}
     catch(error){try{this.moveSecret(r,key,["delivering"],"pending");}catch{this.deliveryUnknown(r,key);}throw error;}
+    // Written into the VM as it was before it started again (`vmStartedAgain` lost it, on its way): not there, never
+    // said given; the scout asks for it again.
+    if((this.boots.get(r.id)??0)!==boot){this.log(`scout ${r.house}/${r.id}: secret ${key}: written into its VM before it started again, so it is not there`);return false;}
     try{this.moveSecret(r,key,["delivering"],"given");}catch(error){this.deliveryUnknown(r,key);throw error;}
+    return true;
   }
   /** A request left delivering by a failed write: its pet and the owner's log are told it needs a new decision. */
   private deliveryUnknown(r:ScoutRun,key:string){
@@ -1663,7 +1710,7 @@ export class Scouts {
   /** Runs that ended because their VM was gone (`vm-gone`): their closing notice says so. */
   private readonly vmGone=new Set<string>();
   /** What the service held of a run in memory, beyond its record: its decision, its values, its card. */
-  private forgetRun(id:string){this.privateRuns.delete(id);this.made.delete(id);this.vmGone.delete(id);this.lost.delete(id);this.cardsFinal.delete(id);this.decisions.delete(id);this.values.delete(id);this.cardTexts.delete(id);this.delivered.delete(id);for(const key of this.dropped)if(key.startsWith(`${id}:`))this.dropped.delete(key);}
+  private forgetRun(id:string){this.boots.delete(id);this.present.delete(id);this.restartNotes.delete(id);for(const key of this.instances.keys())if(key.startsWith(`${id}:`))this.instances.delete(key);for(const key of this.unrecorded)if(key.startsWith(`${id}:`))this.unrecorded.delete(key);this.privateRuns.delete(id);this.made.delete(id);this.vmGone.delete(id);this.lost.delete(id);this.cardsFinal.delete(id);this.decisions.delete(id);this.values.delete(id);this.cardTexts.delete(id);this.delivered.delete(id);for(const key of this.dropped)if(key.startsWith(`${id}:`))this.dropped.delete(key);}
   /** Forgets run `id`'s secret values, told to `secretsRetired` first. */
   private retireSecrets(id:string){const values=this.secrets.get(id);if(values)try{this.deps.secretsRetired?.(values);}catch{/* the log's memory: never the run's end */}this.secrets.delete(id);}
 }

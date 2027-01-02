@@ -356,3 +356,35 @@ test("QA m6 review: a scout's last message keeps what it is written in: its chan
   expect(f.scouts.list("work")[0]!.reportFormat).toBeUndefined();
   expect(runView(f.scouts.list("work")[0]!)).not.toHaveProperty("reportFormat");
 });
+test("review M2: an escalation of a request lost with its VM's restart decides nothing of the request asked again: its timer refuses nothing, it holds up no new escalation, and a value typed for it is not taken", async () => {
+  const f = fixture();
+  const token = () => f.scouts.status(caller, self.pet).secret_requests.find((q) => q.key === "token")!.status;
+  const requests = new ScoutSecretRequests(f.scouts, async () => {});
+  const timers: (() => void)[] = [], realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, ms?: number) => { if (ms === 600_000) timers.push(callback); return realSetTimeout(() => {}, 0); }) as typeof setTimeout;
+  try { expect(await requests.escalate(caller, self.pet, "token")).toEqual({ status: "waiting_owner" }); }
+  finally { globalThis.setTimeout = realSetTimeout; }
+  // Its bot gives it while the escalation is open; Allow: given. Then the VM is held and starts again: lost; asked again.
+  await f.scouts.giveSecret(caller, self.pet, "token", "synthetic-1"); f.decide("yes"); await settle(); await settle();
+  expect(token()).toBe("given");
+  f.scouts.vmStartedAgain("work", self.pet);
+  expect(token()).toBe("lost");
+  expect(await f.scouts.askSecret(self, "token")).toEqual({ key: "token", status: "pending" });
+  // A value typed for the old escalation: not taken, nothing delivered, the command still deleted.
+  let removed = false;
+  const notices: string[] = [];
+  expect(await requests.handle({ house: "work", pet: self.pet, text: "/secret synthetic-2", owner: true, remove: async () => { removed = true; }, notice: async (text: string) => { notices.push(text); } } as never)).toBe(true);
+  expect({ removed, notices, delivered: f.delivered }).toEqual({ removed: true, notices: ["No active secret request in this scout topic."], delivered: ["synthetic-1"] });
+  // A new escalation is not held up by the old one, still open.
+  globalThis.setTimeout = ((callback: () => void, ms?: number) => { if (ms === 600_000) timers.push(callback); return realSetTimeout(() => {}, 0); }) as typeof setTimeout;
+  try { expect(await requests.escalate(caller, self.pet, "token")).toEqual({ status: "waiting_owner" }); }
+  finally { globalThis.setTimeout = realSetTimeout; }
+  // The old escalation's expiry (its timer, or its instance's expiry however it comes): nothing.
+  timers[0]!(); await settle();
+  f.scouts.secretUnanswered(self, "token", 0); await settle();
+  expect(token()).toBe("pending");
+  // Its own timer still decides it.
+  timers[1]!(); await settle();
+  expect(token()).toBe("refused");
+  requests.stop();
+});

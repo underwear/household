@@ -540,8 +540,9 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   Chromium's own sandbox on (Playwright's default is off); a launch's own options win. Every way into the package (the
   library, its test runner, its command) launches through those. ESM `import` of `playwright` from the global folder
   was never served (Node's global folders are CommonJS only). **The Chromium sandbox is on**: QA on v0.29.0 saw
-  Chromium start with it inside the scout guest on both harnesses, so the guest kernel gives it what it needs. It adds isolation between pages and the rest of the agent's work inside the guest; the host boundary is still
-  the microVM alone (a renderer escape lands as the agent's user, which the scout's own agent already is, untrusted by
+  Chromium start with it inside the scout guest on both harnesses, so the guest kernel gives it what it needs. It
+  adds isolation between pages and the rest of the agent's work inside the guest; the host boundary is still the
+  microVM alone (a renderer escape lands as the agent's user, which the scout's own agent already is, untrusted by
   design with sudo in its VM, and the proxy and gateway hold for both). Because Household doesn't control the guest
   kernel, a launch the shim made with the sandbox on that fails as the sandbox failing (Chromium's own words in the
   browser logs Playwright's error carries: sandbox, zygote, setuid, namespace; the `<launching>` command line apart) is
@@ -2184,9 +2185,15 @@ VM-booting keeper for `SourceValues`' suites.
   its end removes it), so a run never goes on in a blank VM without its values and session; a running or paused one is
   adopted as ever, and one this process stopped and kept itself (`keptStopped`: its bot unavailable, say) starts again
   with its bot, as `docs/bots.md` promises. Its in-memory values do not survive that stop, so the resume is made
-  honest: the daemon reports each start of a scout's VM (`vmMade`), and any after the first is such a restart
-  (`valuesLost`): the scout and its thread are told which values are gone (its data and the secrets given mid-errand,
-  by name only), and a given secret's request is forgotten so `secret_ask` asks for it again. After every await of its start past its launch, readiness included, a run ended or lost stops
+  honest. The plane reports such a start the moment it succeeds (`PetPlane.onScoutStartedAgain` →
+  `Scouts.vmStartedAgain`, whatever becomes of the reload), which records what it lost: the names of the data in its
+  memory since its last boot, and each secret given or on its way (its delivery uncertain), moved to `lost` (kept in
+  the run's history) as a new instance of the request, so a card, an escalation or its timer of the old one decides
+  nothing, and a write that completes for the boot before it is never called given (`boots`). The daemon tells it
+  after every reload, for every placed scout (`restartTold`), so a reload that failed after the start loses none of
+  it: the scout and its thread, by name only, masked by the run's values (a name asked for is refused when it holds
+  one). `secret_ask` asks for a lost one again; a loss that could not be written is said so, and written first by
+  the next `secret_ask`. After every await of its start past its launch, readiness included, a run ended or lost stops
   there (`gone`), so no late line covers why it ended; an ended run's launch card takes no edit but `markEnded`'s own,
   and `markEnded` clears `lost`, `cardsFinal` and `makeable` for every path that ends a run. A scout whose
   placement failed is not in the reload's adoption pass (`Delivery.adopt`): it has no screen, so no "waiting in the

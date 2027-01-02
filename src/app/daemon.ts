@@ -2550,6 +2550,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   // A scout's VM is made only by its initial placement: a later reload that would make one (gone, or to be replaced)
   // fails it, and its run ends (`ScoutVmGone`), never going on blank.
   pets.onScoutMakeGate((house, pet) => scouts.mayMake(house, pet));
+  // A held scout's VM started again: recorded at once (its memory is new), told after the reload (`restartTold`).
+  pets.onScoutStartedAgain((house, pet) => scouts.vmStartedAgain(house, pet));
   // A VM a backup holds: no lifecycle call for it, its disable and kept stop lapse, an owner's restart refuses.
   pets.onBackupHeld((vm) => holds?.blocksVm(vm) ?? false);
   // Secrets affect gateway substitution immediately. Placeholder env vars refresh at the next VM start.
@@ -3665,6 +3667,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       }
       // A scout whose VM this reload made: what its end says of it (its VM removed, not that it never had one).
       for (const pet of started) if (roleOf(pet) === "scout") scouts.vmMade(pet.house, pet.pet);
+      // What a held scout's restart lost, told once delivery to its new session is set up (`delivery.restarted` above):
+      // asked of every placed scout, so a restart whose reload failed after it is told by the next one.
+      for (const pet of wanted) if (roleOf(pet) === "scout" && still(pet)) scouts.restartTold(pet.house, pet.pet);
       // Not a scout whose placement failed: it is ending, and may have no VM, so no screen to look at for a dialog.
       const kept = wanted.filter((pet) => pet.enabled !== false && !started.includes(pet) && still(pet) && !(roleOf(pet) === "scout" && scoutFailed(pet)));
       await pets.progress.run("checking existing agent dialogs", () => delivery.adopt(kept));

@@ -10,7 +10,10 @@ import { quietly } from './quietly';
  * the owner types the value in the scout's private place (a private chat, else the web chat). It belongs to that one run, never to the house vault or chat journal.
  */
 export class ScoutSecretRequests {
-  private pending = new Map<string,{key:string;expires:number;confirming:boolean;timer:ReturnType<typeof setTimeout>}>();
+  /** By run: the request its owner is asked for now, and which instance of it (`Scouts.requestInstance`). */
+  private pending = new Map<string,{key:string;at:number;expires:number;confirming:boolean;timer:ReturnType<typeof setTimeout>}>();
+  /** Whether `request` is still the instance of its run's request (not lost with a restart and asked again since). */
+  private current(house:string,id:string,request:{key:string;at:number}){return this.scouts.requestInstance(house,id,request.key)===request.at;}
   /** `log`: the owner's log, for what fails in the background (stderr without one; see `quietly`). */
   constructor(private scouts:Scouts,private notice:(c:PetIdentity,text:string)=>Promise<void>,private log?:(line:string)=>void){}
   /**
@@ -20,12 +23,13 @@ export class ScoutSecretRequests {
   async escalate(c:PetIdentity,id:unknown,key:unknown,reason?:unknown){
     if(typeof id!=='string')throw new HouseholdError('id: a scout run you called');
     if(reason!==undefined&&(typeof reason!=='string'||reason.length>300))throw new HouseholdError('reason must be at most 300 characters');
-    const {run,key:k,pet,scout:name}=this.scouts.escalation(c,id,key),scout={house:c.house,pet:run.id};
-    const prior=this.pending.get(run.id);if(prior&&prior.expires>Date.now())return {status:'busy',key:prior.key};
+    const {run,key:k,pet,scout:name,at}=this.scouts.escalation(c,id,key),scout={house:c.house,pet:run.id};
+    // One of an earlier instance of its request (lost with its VM's restart since) holds nothing up.
+    const prior=this.pending.get(run.id);if(prior&&prior.expires>Date.now()&&this.current(c.house,run.id,prior))return {status:'busy',key:prior.key};
     if(prior)clearTimeout(prior.timer);
-    const timer=setTimeout(()=>{const current=this.pending.get(run.id);if(current?.timer!==timer||current.confirming)return;this.pending.delete(run.id);try{this.scouts.secretUnanswered(scout,k);}catch{quietly(this.log,`scout ${run.house}/${run.id}: secret ${k}: its expired escalation could not be handled`);}},600_000);
+    const timer=setTimeout(()=>{const current=this.pending.get(run.id);if(current?.timer!==timer||current.confirming)return;this.pending.delete(run.id);try{this.scouts.secretUnanswered(scout,k,at);}catch{quietly(this.log,`scout ${run.house}/${run.id}: secret ${k}: its expired escalation could not be handled`);}},600_000);
     timer.unref?.();
-    this.pending.set(run.id,{key:k,expires:Date.now()+600_000,confirming:false,timer});
+    this.pending.set(run.id,{key:k,at,expires:Date.now()+600_000,confirming:false,timer});
     try {
       // The bot's reason is its words, never Household's: quoted under "Why", whatever lines it holds.
       const why=typeof reason==='string'&&reason.trim()?{quote:{label:'Why',text:reason.trim()},cut:true as const}:{};
@@ -38,12 +42,12 @@ export class ScoutSecretRequests {
    * scout's private place, as an escalation does, with no bot in between. One at a time per run; expires in 10 minutes.
    */
   async ask(scout:PetIdentity,key:string){
-    const prior=this.pending.get(scout.pet);
-    if(prior&&prior.expires>Date.now())throw new HouseholdError(`your human is already asked for secret ${prior.key}`);
+    const prior=this.pending.get(scout.pet),at=this.scouts.requestInstance(scout.house,scout.pet,key);
+    if(prior&&prior.expires>Date.now()&&this.current(scout.house,scout.pet,prior))throw new HouseholdError(`your human is already asked for secret ${prior.key}`);
     if(prior)clearTimeout(prior.timer);
-    const timer=setTimeout(()=>{const current=this.pending.get(scout.pet);if(current?.timer!==timer||current.confirming)return;this.pending.delete(scout.pet);try{this.scouts.secretUnanswered(scout,key);}catch{quietly(this.log,`scout ${scout.house}/${scout.pet}: secret ${key}: its expired request could not be handled`);}},600_000);
+    const timer=setTimeout(()=>{const current=this.pending.get(scout.pet);if(current?.timer!==timer||current.confirming)return;this.pending.delete(scout.pet);try{this.scouts.secretUnanswered(scout,key,at);}catch{quietly(this.log,`scout ${scout.house}/${scout.pet}: secret ${key}: its expired request could not be handled`);}},600_000);
     timer.unref?.();
-    this.pending.set(scout.pet,{key,expires:Date.now()+600_000,confirming:false,timer});
+    this.pending.set(scout.pet,{key,at,expires:Date.now()+600_000,confirming:false,timer});
     try { await this.notice(scout,cardText({title:`Your scout asks you for a secret`,facts:[`Secret: <code>${html(key)}</code>`],note:"To give it, reply <code>/secret &lt;value&gt;</code> here, in this private chat with it: Household deletes your command and asks you to confirm. The value will be inside this scout's VM, for this run only. To refuse, ignore this: it expires in 10 minutes."})); }
     catch(error) { clearTimeout(timer);this.pending.delete(scout.pet);throw error; }
   }
@@ -52,13 +56,13 @@ export class ScoutSecretRequests {
     if(!input.owner){await input.notice('Only the owner may supply a scout secret.');return true;}
     try {await input.remove();}catch{await input.notice("Could not delete the secret command. Nothing was delivered.");return true;}
     const request=this.pending.get(input.pet),value=unquoted(input.text.replace(/^\s*\/secret(?:@\w+)?\s*/i,''));
-    if(!request||request.expires<Date.now()||request.confirming||input.edited||input.relayed){await input.notice('No active secret request in this scout topic.');return true;}
+    if(!request||request.expires<Date.now()||request.confirming||input.edited||input.relayed||!this.current(input.house,input.pet,request)){await input.notice('No active secret request in this scout topic.');return true;}
     if(!value||value.length>4096||value.includes('\0')){await input.notice('Supply a value of 1–4096 characters.');return true;}
     request.confirming=true;clearTimeout(request.timer);const c={house:input.house,pet:input.pet},controller=new AbortController();const timer=setTimeout(()=>controller.abort(),Math.max(0,request.expires-Date.now()));
     // Do not hold the channel update loop while waiting for its callback.
     // Its Allow/Deny where the owner typed it when only they read there (a private chat, the web chat); else privately.
     const here=input.privately;
-    void this.scouts.ownerSecret(c,request.key,value,controller.signal,here?(card,signal)=>here(card,signal):undefined).catch(()=>input.notice("Secret delivery failed. Nothing was saved to the workspace.")).catch(()=>quietly(this.log,`scout ${c.house}/${c.pet}: secret ${request.key}: the owner could not be told that its delivery failed`)).finally(()=>{clearTimeout(timer);this.pending.delete(c.pet);});
+    void this.scouts.ownerSecret(c,request.key,value,controller.signal,here?(card,signal)=>here(card,signal):undefined,request.at).catch(()=>input.notice("Secret delivery failed. Nothing was saved to the workspace.")).catch(()=>quietly(this.log,`scout ${c.house}/${c.pet}: secret ${request.key}: the owner could not be told that its delivery failed`)).finally(()=>{clearTimeout(timer);this.pending.delete(c.pet);});
     return true;
   }
   stop(){for(const request of this.pending.values())clearTimeout(request.timer);this.pending.clear();}

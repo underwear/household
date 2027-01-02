@@ -261,8 +261,10 @@ export interface ScoutRun {
   /**
    * `delivering`: approved, its value on its way into the VM (written before it goes); `given` once it arrived. One left
    * delivering by a failed write (or a restart) waits for a new decision: it is never delivered again on its own.
+   * `lost`: given (or on its way) when its VM started again after a hold, so gone from its memory; asked for again, it
+   * is pending again.
    */
-  secretRequests: { key: string; status: "pending" | "delivering" | "given" | "refused" }[];
+  secretRequests: { key: string; status: "pending" | "delivering" | "given" | "refused" | "lost" }[];
   files: ScoutFile[]; definition: ScoutRunDefinition; reportText?: string;
   /** What `reportText` is written in: `html` (its channel's reply markup, `ReplyFormat.markup`); none, plain text as written. */
   reportFormat?: "html";

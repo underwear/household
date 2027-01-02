@@ -435,6 +435,36 @@ test("A scout run held with its bot starts again without the values in its memor
   }
 }, 60_000);
 
+test("A held scout's restart is told even when the reload that started it fails after it (review M1): the next reload tells it, once", async () => {
+  const g = await p6Gate();
+  const daemon = await g.start();
+  try {
+    const run = await g.scoutRun({ meter_code: "synthetic-7731" });
+    const gone = "What was in /run/household/secrets is gone: meter_code.";
+    await g.turn("codex-chatgpt", false);
+    await waitFor(() => g.runtime.containers.get(VM(run))?.state === "stopped", 5000);
+    // The reload that starts it again fails once its VM runs (its inventory can't be read after the reconcile).
+    const refresh = g.pets.refreshResources.bind(g.pets);
+    let failed = false;
+    g.pets.refreshResources = async () => {
+      if (!failed && g.runtime.containers.get(VM(run))?.state === "running") { failed = true; throw new Error("inventory unreadable"); }
+      return await refresh();
+    };
+    await g.turn("codex-chatgpt", true);
+    await waitFor(() => failed, 15_000);
+    // A later reload (the one after a failure, or the owner's) adopts it as it runs, and tells what its restart lost.
+    await g.reload();
+    await waitFor(() => g.given(run, gone).length > 0, 15_000);
+    await waitFor(() => g.notices(run).some((text) => text.includes("The values it was given are gone from its VM: meter_code.")), 5000);
+    await g.reload();
+    await Bun.sleep(500);
+    expect(g.given(run, gone)).toHaveLength(1);
+    expect(g.notices(run).filter((text) => text.includes("gone from its VM"))).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
 for (const plugin of ["claude-signin", "codex-chatgpt"] as const) {
   const claude = plugin === "claude-signin";
   const label = claude ? "Claude sign-in" : "ChatGPT sign-in";

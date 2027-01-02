@@ -514,6 +514,12 @@ export class PetPlane {
    */
   private readonly keptStopped = new Set<string>();
   onScoutMakeGate(gate: (house: string, pet: string) => boolean) { this.mayMakeScout = gate; }
+  /**
+   * Told the moment a scout's VM this process stopped and kept itself (held with its bot) has started again, whatever
+   * becomes of the reload after it (app/scouts.ts `Scouts.vmStartedAgain`): its memory is new.
+   */
+  private scoutStartedAgain: (house: string, pet: string) => void = () => {};
+  onScoutStartedAgain(told: (house: string, pet: string) => void) { this.scoutStartedAgain = told; }
 
   /**
    * Whether a backup holds VM `name` (it writes a home or skills being copied, app/backup-holds.ts): no lifecycle call
@@ -889,6 +895,9 @@ export class PetPlane {
         if (!(error instanceof Lapsed)) throw error;
         skipped();
         continue;
+      }
+      if (placed.scout && held) {
+        try { this.scoutStartedAgain(placed.house, placed.pet); } catch { /* the run's own record: never this reload's failure */ }
       }
       moved?.();
       started.push(placed);
