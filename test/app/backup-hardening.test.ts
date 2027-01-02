@@ -601,3 +601,79 @@ test("an older archive whose only sign-in is parked still gets the secret notice
   await importHousehold({ paths, runtime, log: (line) => lines.push(line) }, older);
   expect(lines).toContain(note);
 });
+
+// ---- Final check (M-A and minors 1, 2, 4, 9) -------------------------------------------------------------------------
+
+test("a parked root that is not a folder never stops a start or a change of parked data with a raw error", async () => {
+  const setup = await blank();
+  writeFileSync(join(setup.paths.stateDir, "parked"), "not a folder");
+  await settleParkedRestore(setup.paths.stateDir);
+  expect(await fails(removeParked(setup.paths.stateDir, `${RESTORE}/codex-chatgpt`))).toBe(`no parked entry ${RESTORE}/codex-chatgpt`);
+  expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, `${RESTORE}/codex-chatgpt`, await keysOf(setup.paths.configFile), contributors()))).toBe(`no parked entry ${RESTORE}/codex-chatgpt`);
+});
+
+test("a parked sign-in of another account than its key now names is not offered a restore, anywhere", async () => {
+  const setup = await parkedCodex();
+  await new ConfigStore(setup.paths.configFile, withBundledKinds, []).removeKey("codex");
+  await new ConfigStore(setup.paths.configFile, withBundledKinds, []).addKey("codex", { provider: "openai", value: "codex-chatgpt:another-account" });
+  const keys = await keysOf(setup.paths.configFile);
+  const [view] = listParked(setup.paths.stateDir, contributors(), keys).entries;
+  expect(view).toMatchObject({ restorable: false });
+  expect(view!.why).toStartWith("Codex subscription codex: dedicated authentication does not match its configured account: sign that key in again, or remove the entry");
+  expect(parkedLines(setup.paths.stateDir, contributors(), keys)[0]).not.toContain("put it back with");
+  const said = await fails(exportHousehold(setup.deps, join(tempDir(), "x.tar.gz")));
+  expect(said).toContain("but it can't be put back here: Codex subscription codex: dedicated authentication does not match its configured account");
+  expect(said).not.toContain("house parked restore");
+});
+
+test("a parked sign-in with a file larger than a sign-in keeps is not offered a restore, and an export refuses to carry it, saying how", async () => {
+  const setup = await blank(false);
+  const from = tempDir();
+  mkdirSync(join(from, "one"));
+  writeFileSync(join(from, "one", "auth.json"), `${CODEX_AUTH}${" ".repeat(1_048_577)}`);
+  const parking: Parking[] = [{ entry: { name: "codex-chatgpt", label: "Codex subscription", reason: "unknown", data: { id: "codex-chatgpt", version: 1 }, files: ["one/auth.json"] }, from: { dir: from } }];
+  writeParked(setup.paths.stateDir, RESTORE, planParked({ created: "2026-12-23T12:00:00.000Z", household: "0.0.0" }, "2026-12-23T12:00:00.000Z", parking), parking);
+  await new ConfigStore(setup.paths.configFile, withBundledKinds, []).addKey("one", { provider: "openai", value: "codex-chatgpt:portable-account" });
+  expect(listParked(setup.paths.stateDir, contributors(), await keysOf(setup.paths.configFile)).entries[0]).toMatchObject({ restorable: false, why: expect.stringContaining("is larger than a backup carries") });
+  await new ConfigStore(setup.paths.configFile, withBundledKinds, []).removeKey("one");
+  const file = join(tempDir(), "large.tar.gz");
+  expect(await fails(exportHousehold(setup.deps, file))).toBe(`parked Codex subscription ${RESTORE}/codex-chatgpt holds one/auth.json, larger than a sign-in keeps (1 MiB), so no restore could take it back: remove it (\`house parked remove ${RESTORE}/codex-chatgpt\`), then export`);
+  expect(existsSync(file)).toBe(false);
+});
+
+test("an import removes what a cut-off one left being made beside a key's folder (its tokens), and nothing else hidden there", async () => {
+  const source = await blank();
+  mkdirSync(dirname(source.auth), { recursive: true });
+  writeFileSync(source.auth, CODEX_AUTH);
+  const file = join(tempDir(), "codex.tar.gz");
+  await exportHousehold(source.deps, file);
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  const root = credentialRoot(paths.configFile, codexSubscription);
+  mkdirSync(join(root, ".codex.1a2b3c4d.restoring"), { recursive: true });
+  writeFileSync(join(root, ".codex.1a2b3c4d.restoring", "auth.json"), "a cut-off import's tokens");
+  writeFileSync(join(root, ".codex.notes"), "the owner's");
+  const runtime = new FakeRuntime();
+  runtime.homesDir = homesRoot(paths);
+  runtime.skillsDir = houseSkillsRoot(paths.stateDir);
+  await importHousehold({ paths, runtime, log: () => {} }, file);
+  expect(readdirSync(root).sort()).toEqual([".codex.notes", "codex"]);
+});
+
+test("dropping an entry removes only the folder it moved: an unmarked hidden name like a drop's is left, even where the entry's folder is missing", async () => {
+  const setup = await parkedCodex({ more: true });
+  rmSync(join(setup.restoreDir, "unknown-later.bin"), { recursive: true });
+  mkdirSync(join(setup.restoreDir, ".unknown-later.bin.dropping"));
+  writeFileSync(join(setup.restoreDir, ".unknown-later.bin.dropping", "kept"), "the owner's");
+  await removeParked(setup.paths.stateDir, `${RESTORE}/unknown-later.bin`);
+  expect(readFileSync(join(setup.restoreDir, ".unknown-later.bin.dropping", "kept"), "utf8")).toBe("the owner's");
+  expect(listParked(setup.paths.stateDir, contributors()).entries.map((entry) => entry.id)).toEqual([setup.id]);
+});
+
+test("an abandon removes what the cut-off restore left being made beside a key's folder it was writing", () => {
+  const root = join(tempDir(), "codex-auth");
+  mkdirSync(join(root, ".codex.1a2b3c4d.restoring"), { recursive: true });
+  writeFileSync(join(root, ".codex.1a2b3c4d.restoring", "auth.json"), "tokens");
+  const stateDir = cutOffWith({ moved: [], written: [{ path: join(root, "codex") }] });
+  expect(abandonFails(stateDir)).toBeUndefined();
+  expect(readdirSync(root)).toEqual([]);
+});

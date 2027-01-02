@@ -9,6 +9,7 @@ import { homeRestoresLeft, settleHomeRestores } from "./homes";
 import { instanceId, lineageOf, ownerOf } from "./pet-plane";
 import { basename, dirname, join } from "node:path";
 import { refuseOnRestoreMarker, restoreMarkerProblem } from "./migrate-restore";
+import { sweepStagedBeside } from "./backup-data";
 
 /*
  * What keeps a backup's pause from sticking, and one backup or restore at a time (infra/backup-lock.ts): the lock as
@@ -530,6 +531,8 @@ export function abandonImport(stateDir: string, log: (line: string) => void, { y
     // recorded written or not (a write done but not recorded).
     for (const entry of [...phase.written]) {
       setAside(entry.path);
+      // What its publication left being made beside it (a sign-in's tokens, under a hidden name): removed.
+      sweepStagedBeside(entry.path);
       save({ ...phase, written: phase.written.filter((each) => each !== entry) });
     }
     for (const home of phase.homes) if (home.done) log(`replaced by the restore, cannot be put back: ${home.path}`);

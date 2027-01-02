@@ -22,7 +22,7 @@ import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
 import { carriedHolders, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { readParked } from "../infra/parked-data";
-import { carryParked, parkedCopyOf, parkedLock } from "./parked";
+import { carryParked, oversizedParked, parkedCopyOf, parkedLock } from "./parked";
 import { withFileLock } from "../infra/file-lock";
 import { shownName } from "../core/backup-data";
 import { cleanUpAfter, Freezer, releaseHeld, takeBackupLock } from "./backup-guard";
@@ -213,6 +213,9 @@ async function exportHeld(
         }
         data.push({ id: contributor.id, version: contributor.data.version, label: contributor.data.label, files: files.map((file) => file.path) });
       }
+      // A parked sign-in no restore could take back is refused with the way out, not carried (minor 2).
+      const oversized = oversizedParked(paths.stateDir, contributors);
+      if (oversized) throw new HouseholdError(oversized);
       // Still this export's lock (M8): taken over while the reads above held it up, nothing of it is read as one.
       if (!still()) throw new HouseholdError("the parked data's lock was taken over while this export read the sign-ins (it was held up over 30 s): nothing was written; run the export again");
       // Parked data goes on as it is: never dropped by a backup.

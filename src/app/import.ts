@@ -24,7 +24,7 @@ import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
 import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
-import { assertDataDestination, byTarget, carriedHolders, contributorFiles, dataTarget, filesContributors, publishTarget, readDataFile, type FilesContributor } from "./backup-data";
+import { assertDataDestination, byTarget, carriedHolders, contributorFiles, sweepStagedBeside, dataTarget, filesContributors, publishTarget, readDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import { dropStaging, newStaging, readImportIdentity, writeImportIdentity, type BackupLock, type ImportPhase } from "../infra/backup-lock";
@@ -670,6 +670,8 @@ async function importHeld(
       for (const target of new Set(auth.map(({ target }) => target))) {
         const of = auth.filter((each) => each.target === target);
         const { contributor, folder } = of[0]!;
+        // What a cut-off run left being made beside it goes first (never in anyone's way, tokens in it).
+        sweepStagedBeside(target);
         for (const group of byTarget(of)) publishTarget(folder, group);
         done("written", target);
         for (const { file } of of) {

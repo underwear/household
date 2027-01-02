@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createWhole, sweepTemporaries, temporaryOf, withFileLock } from "../infra/file-lock";
-import { assertDataDestination, byTarget, commitStaged, dataTarget, publishedAlready, readDataFile, stageTarget, type DataContributor, type FilesContributor, type TargetFiles } from "./backup-data";
+import { assertDataDestination, byTarget, commitStaged, dataTarget, MAX_DATA_FILE, publishedAlready, readDataFile, stageTarget, type DataContributor, type FilesContributor, type TargetFiles } from "./backup-data";
 import { z } from "zod";
 import { syncFolder, writeNewSynced } from "../infra/durable-files";
 import type { AgentKey } from "../core/keys";
@@ -29,7 +29,7 @@ const REASONS: Record<ParkedReason, string> = {
  */
 export function parkedLine(dir: string, index: ParkedIndex, entry: ParkedEntry, contributors: readonly DataContributor[], keys?: readonly AgentKey[]): string {
   const whose = entry.data ? ` (${entry.data.id} v${entry.data.version})` : "";
-  const why = entry.data ? notRestorable(entry, contributors, keys, `${basename(dir)}/${entry.name}`) : REASONS[entry.reason];
+  const why = entry.data ? notRestorable(entry, contributors, keys, `${basename(dir)}/${entry.name}`, join(dir, entry.name)) : REASONS[entry.reason];
   const needs = why ?? `Household reads it now: put it back with \`house parked restore ${basename(dir)}/${entry.name}\``;
   return `parked: ${entry.label}${whose}, ${entry.files.length} file(s) from the backup made ${index.archive.created} by Household ${index.archive.household}, in ${join(dir, entry.name)}: ${needs}`;
 }
@@ -215,10 +215,29 @@ export function parkedCopyOf(stateDir: string, id: string, path: string, contrib
   try { restores = readParked(parkedRoot(stateDir)); } catch { return undefined; }
   const found = restores.flatMap((each) => ("problem" in each ? [] : each.index.entries.filter((one) => one.data?.id === id && one.files.includes(path)).map((one) => {
     const entry = `${each.restore}/${one.name}`;
-    const why = notRestorable(one, contributors, keys, entry);
+    const why = notRestorable(one, contributors, keys, entry, join(parkedRoot(stateDir), each.restore, one.name));
     return why ? { entry, why } : { entry };
   })));
   return found.find((each) => !each.why) ?? found[0];
+}
+
+/**
+ * Why an export can't carry the parked data as it is (minor 2): a parked sign-in of one of `contributors` (its data
+ * this Household reads) with a file larger than a sign-in keeps, which no restore could take back. None when it can.
+ */
+export function oversizedParked(stateDir: string, contributors: readonly DataContributor[]): string | undefined {
+  let restores: ParkedRestore[];
+  try { restores = readParked(parkedRoot(stateDir)); } catch { return undefined; }
+  for (const each of restores) {
+    if ("problem" in each) continue;
+    for (const entry of each.index.entries) {
+      const contributor = entry.data && contributors.find((one) => one.id === entry.data!.id);
+      if (!contributor || contributor.data.kind !== "files" || entry.data!.version > contributor.data.version) continue;
+      const large = entry.files.find((path) => (lstatSync(join(parkedRoot(stateDir), each.restore, entry.name, path), { throwIfNoEntry: false })?.size ?? 0) > MAX_DATA_FILE);
+      if (large) return `parked ${entry.label} ${each.restore}/${entry.name} holds ${shownName(large)}, larger than a sign-in keeps (1 MiB), so no restore could take it back: remove it (\`house parked remove ${each.restore}/${entry.name}\`), then export`;
+    }
+  }
+  return undefined;
 }
 
 /** The parked store's lock (`withFileLock`): its routes, and an export's carry of it, take turns. */
@@ -247,7 +266,7 @@ export interface ParkedView {
  * keys: every file of the entry one its contributor keeps for them (a key missing, or of another account, refuses it
  * whole).
  */
-export function notRestorable(entry: ParkedEntry, contributors: readonly DataContributor[], keys?: readonly AgentKey[], id?: string): string | undefined {
+export function notRestorable(entry: ParkedEntry, contributors: readonly DataContributor[], keys?: readonly AgentKey[], id?: string, from?: string): string | undefined {
   if (!entry.data) return entry.name === "volumes" || entry.name === "skills"
     ? "homes and shared skills of bots and workspaces the restored Household does not have: only removed here (or taken by hand)"
     : "nothing in this Household uses it: only removed here";
@@ -264,6 +283,17 @@ export function notRestorable(entry: ParkedEntry, contributors: readonly DataCon
         ? `it holds ${shownName(path)}, not a file ${contributor.data.label} keeps for this Household's keys: ${remove}`
         : `it holds key ${shownName(key)}'s sign-in, and this Household has no such key of that account (an entry is restored whole or not at all): add that key again, or ${remove}`;
     }
+    // `from` (the entry's folder): each file read as the restore reads it (minor 1, 2): of the account its key names now,
+    // a plain file it accepts, at most what a sign-in keeps.
+    if (from !== undefined && contributor.data.kind === "files") {
+      for (const path of entry.files) {
+        const file = declaredFile(contributor.data, path, owned)!;
+        try { readDataFile(contributor as FilesContributor, from, file); } catch (error) {
+          const remove = id === undefined ? "remove the entry" : `remove the entry (\`house parked remove ${id}\`)`;
+          return `${(error as Error).message}: sign that key in again, or ${remove}`;
+        }
+      }
+    }
   }
   return undefined;
 }
@@ -275,7 +305,7 @@ export function listParked(stateDir: string, contributors: readonly DataContribu
   for (const each of readParked(parkedRoot(stateDir))) {
     if ("problem" in each) { unreadable.push(`${each.restore}: ${each.problem}`); continue; }
     for (const entry of each.index.entries) {
-      const why = notRestorable(entry, contributors, keys, `${each.restore}/${entry.name}`);
+      const why = notRestorable(entry, contributors, keys, `${each.restore}/${entry.name}`, join(parkedRoot(stateDir), each.restore, entry.name));
       entries.push({ id: `${each.restore}/${entry.name}`, label: entry.label, reason: entry.reason, ...(entry.data ? { data: entry.data } : {}), files: entry.files.length, archive: each.index.archive, parkedAt: each.index.parkedAt, restorable: !why, ...(why ? { why } : {}) });
     }
   }
@@ -306,20 +336,25 @@ function mark(dir: string, what: Mark): void {
   rmSync(path, { force: true });
   writeNewSynced(path, JSON.stringify(what));
 }
-/** Whether `dir` is a plain folder on `dev` (the folder it is in: a rename made it) holding the mark `what`. */
-function marked(dir: string, what: Mark, dev?: number): boolean {
+/** The mark in `dir`, a plain folder on `dev` (the folder it is in: a rename made it); none when there is none it can read. */
+function markOf(dir: string, dev?: number): Mark | undefined {
   const info = lstatSync(dir, { throwIfNoEntry: false });
-  if (!info?.isDirectory() || (dev !== undefined && info.dev !== dev)) return false;
+  if (!info?.isDirectory() || (dev !== undefined && info.dev !== dev)) return undefined;
   const file = lstatSync(join(dir, MARKER), { throwIfNoEntry: false });
-  if (!file?.isFile() || file.nlink !== 1 || file.size > 4096) return false;
+  if (!file?.isFile() || file.nlink !== 1 || file.size > 4096) return undefined;
   try {
-    const there = JSON.parse(readFileSync(join(dir, MARKER), "utf8")) as Mark;
-    return there.kind === what.kind && there.restore === what.restore && (there.entry ?? null) === (what.entry ?? null);
-  } catch { return false; }
+    const there = JSON.parse(readFileSync(join(dir, MARKER), "utf8")) as Partial<Mark>;
+    return (there.kind === "drop" || there.kind === "park") && typeof there.restore === "string" && (there.entry === undefined || typeof there.entry === "string") ? there as Mark : undefined;
+  } catch { return undefined; }
+}
+/** Whether `dir` is a plain folder on `dev` holding the mark `what`. */
+function marked(dir: string, what: Mark, dev?: number): boolean {
+  const there = markOf(dir, dev);
+  return there !== undefined && there.kind === what.kind && there.restore === what.restore && (there.entry ?? null) === (what.entry ?? null);
 }
 
-/** The hidden name an entry's folder takes while it is dropped: never listed, never carried, never another entry's. */
-const droppingName = (name: string) => `.${name}.dropping`;
+/** A hidden name an entry's folder takes while it is dropped: never listed, never carried, never anything there (random). */
+const droppingName = (name: string) => `.${name}.${randomBytes(4).toString("hex")}.dropping`;
 /** The hidden name a whole restore folder takes while it is dropped (its last entry's drop). */
 const droppingFolder = (restore: string) => `.${restore}.${randomBytes(4).toString("hex")}.dropping`;
 
@@ -351,14 +386,16 @@ function dropEntry(dir: string, index: ParkedIndex, entry: ParkedEntry): void {
     rmSync(hidden, { recursive: true, force: true });
     return;
   }
-  const hidden = join(dir, droppingName(entry.name));
+  // Only the folder it moved, under a name of its own, goes (minor 9): never anything by a name alone.
+  let hidden: string | undefined;
   if (lstatSync(join(dir, entry.name), { throwIfNoEntry: false })?.isDirectory()) {
+    hidden = join(dir, droppingName(entry.name));
     mark(join(dir, entry.name), { kind: "drop", restore: basename(dir), entry: entry.name });
     renameSync(join(dir, entry.name), hidden);
     syncFolder(dir);
   }
   writeIndex(dir, { ...index, entries: rest });
-  rmSync(hidden, { recursive: true, force: true });
+  if (hidden) rmSync(hidden, { recursive: true, force: true });
 }
 
 /**
@@ -389,8 +426,11 @@ export function finishDrops(stateDir: string): void {
     // A drop cut off before its rename: the mark goes, the entry stays.
     for (const entry of index.entries) if (marked(join(dir, entry.name), { kind: "drop", restore: each.restore, entry: entry.name })) rmSync(join(dir, entry.name, MARKER), { force: true });
     for (const hidden of readdirSync(dir)) {
-      const name = /^\.(.+)\.dropping$/.exec(hidden)?.[1];
-      if (name === undefined || !marked(join(dir, hidden), { kind: "drop", restore: each.restore, entry: name }, dev)) continue;
+      if (!/^\..+\.dropping$/.test(hidden)) continue;
+      // Whose drop it is, by its mark alone (its name is only where a drop puts it).
+      const there = markOf(join(dir, hidden), dev);
+      const name = there?.kind === "drop" && there.restore === each.restore ? there.entry : undefined;
+      if (name === undefined) continue;
       const listed = index.entries.find((entry) => entry.name === name);
       if (listed && !lstatSync(join(dir, name), { throwIfNoEntry: false })) {
         const rest = index.entries.filter((entry) => entry !== listed);
@@ -454,7 +494,8 @@ function rollBack(steps: readonly JournalStep[]): void {
 
 /** A daemon's start: a parked restore a crash cut off settled (`recoverParkedRestore`), under the parked store's lock; none left, nothing taken. */
 export async function settleParkedRestore(stateDir: string): Promise<void> {
-  if (!lstatSync(journalFile(stateDir), { throwIfNoEntry: false })) return;
+  // A parked root that is not a plain folder is looked at no further (M-A): status, doctor and an export say it.
+  if (!lstatSync(parkedRoot(stateDir), { throwIfNoEntry: false })?.isDirectory() || !lstatSync(journalFile(stateDir), { throwIfNoEntry: false })) return;
   await withFileLock(parkedLock(stateDir), async () => recoverParkedRestore(stateDir), 30_000);
 }
 
@@ -466,7 +507,7 @@ export async function settleParkedRestore(stateDir: string): Promise<void> {
  */
 export function recoverParkedRestore(stateDir: string): void {
   const path = journalFile(stateDir);
-  if (!lstatSync(path, { throwIfNoEntry: false })) return;
+  if (!lstatSync(parkedRoot(stateDir), { throwIfNoEntry: false })?.isDirectory() || !lstatSync(path, { throwIfNoEntry: false })) return;
   let journal: z.infer<typeof journalSchema>;
   try {
     const parsed = journalSchema.safeParse(JSON.parse(readFileSync(path, "utf8")));

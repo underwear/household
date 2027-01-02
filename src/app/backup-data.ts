@@ -200,6 +200,22 @@ export function publishedAlready(root: string, target: TargetFiles): boolean {
   return there.length === expected.length && there.every((name, at) => name === expected[at]);
 }
 
+/**
+ * Removes what a publication of `path` a crash cut off left beside it (`stageTarget`'s hidden `.<name>.<8 hex>.restoring`,
+ * a folder or a file, tokens in it: Opus m6), only under an import's or an abandon's locks (Household stopped): nothing
+ * but a plain folder or file of exactly that form, on the folder's own disk.
+ */
+export function sweepStagedBeside(path: string): void {
+  const dir = dirname(path);
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  if (!info?.isDirectory()) return;
+  const form = new RegExp(`^\\.${basename(path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]{8}\\.restoring$`);
+  for (const name of readdirSync(dir).filter((each) => form.test(each))) {
+    const there = lstatSync(join(dir, name), { throwIfNoEntry: false });
+    if (there && (there.isDirectory() || there.isFile()) && there.dev === info.dev) rmSync(join(dir, name), { recursive: true, force: true });
+  }
+}
+
 /** What a restore published: where, and which entry it is (its device and inode), so an undo removes only that. */
 export interface Published { path: string; dev: number; ino: number }
 
