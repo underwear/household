@@ -272,9 +272,9 @@ test("a parked ChatGPT store restored while Household runs: refused for a key it
   const { daemon } = await start(f);
   const restore = async () => (await f.api("POST", `/api/parked/${id}/restore`, {}))!;
   try {
-    // No such key: not a file it keeps for this Household's keys.
+    // No such key: refused whole, naming the key.
     const absent = await restore();
-    expect([absent.status >= 400, JSON.stringify(absent.body)]).toEqual([true, expect.stringContaining("is not a file it keeps for this Household's keys")]);
+    expect([absent.status >= 400, JSON.stringify(absent.body)]).toEqual([true, expect.stringContaining("holds key chatgpt's sign-in, and this Household has no such key of that account")]);
     // Another account's key of that name: the store is not its (the backup's account check).
     await f.config.addKey("chatgpt", { provider: "openai", value: `${FACTS.marker.prefix}account-2` });
     await f.reload();
