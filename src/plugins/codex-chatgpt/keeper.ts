@@ -254,6 +254,11 @@ export class ChatgptKeeper {
   private readonly asks = new Map<string, Ask>();
   private readonly underway = new Map<string, Promise<Outcome>>();
   private readonly waiting = new Map<string, { promise: Promise<Outcome>; resolve: (outcome: Outcome) => void }>();
+  /**
+   * Outcomes whose keepers' looks ran past their bound (`LOOKED_MS`): the gateway hears `"publishing"` (the token may still
+   * come; each request held already keeps its own bound: P6.8b r4 M1, the same as Claude's keeper).
+   */
+  private readonly lapsed = new WeakSet<Promise<Outcome>>();
   /** Keys' lives whose slot is held by someone else (a sign-in): one waiter each, outside the worker (M1). */
   private readonly waiters = new Set<string>();
   private running: Promise<void> | undefined;
@@ -409,6 +414,7 @@ export class ChatgptKeeper {
       }
       if (withheld === "foreign") { this.ended(gen, ref, `ChatGPT sign-in '${name}' was renewed for another account: it is kept aside and never used; sign in again (${again})`); return; }
       if (withheld === "incomplete") { this.ended(gen, ref, `ChatGPT sign-in '${name}': a crash or an older release left its sign-in data unfinished; its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`); return; }
+      if (withheld === "diverged") { this.ended(gen, ref, `ChatGPT sign-in '${name}': another sign-in was saved for it outside Household while it was renewed, and Household can't confirm which of the two still works: both are kept, and its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`); return; }
       if (withheld !== undefined) { this.ended(gen, ref, `ChatGPT sign-in '${name}': its sign-in data doesn't match the key; its bots get no answers from ChatGPT until it is signed in again (${again})`); return; }
       const read = await store.read("auth.json");
       if (gen.stopped) return;
@@ -470,7 +476,7 @@ export class ChatgptKeeper {
   private renewing(gen: Generation, ref: KeyRef, outcome?: Promise<Outcome>): void {
     const promise = outcome ?? this.underway.get(jobOf(ref)) ?? this.waiting.get(jobOf(ref))?.promise;
     if (!promise || gen.stopped) return;
-    try { gen.out.renewing(ref, promise.then(() => undefined, () => undefined)); } catch { /* ignored */ }
+    try { gen.out.renewing(ref, promise.then(() => (this.lapsed.has(promise) ? "publishing" as const : undefined), () => undefined)); } catch { /* ignored */ }
   }
 
   /** Queues a renewal (joined when one is queued or under way already): its outcome. */
@@ -512,7 +518,11 @@ export class ChatgptKeeper {
         // Its backoff recorded before anyone may ask again; then the keepers told; its words last.
         const say = this.record(ask, result);
         this.underway.delete(job);
-        void this.within(this.tell(ask, result), LOOKED_MS).then(() => { over.resolve(result.outcome); waiting?.resolve(result.outcome); });
+        void this.within(this.tell(ask, result), LOOKED_MS).then((why) => {
+          if (why === "publishing") { this.lapsed.add(over.promise); if (waiting) this.lapsed.add(waiting.promise); }
+          over.resolve(result.outcome);
+          waiting?.resolve(result.outcome);
+        });
         await say?.().catch(() => {});
       }
     })().finally(() => { this.running = undefined; if (this.queue.length) this.pump(); });
@@ -557,26 +567,27 @@ export class ChatgptKeeper {
   }
 
   /**
-   * Settles once `work` has, after `ms` (`ctx.timers`), or once the activation's signal aborts, whichever is first (the
-   * host cancels its timers as a turn-off begins: a read stalled then would otherwise hold it for good); at once when the
-   * activation has ended. Its listener and timer go on every one of these.
+   * Settles once `work` has, after `ms` (`ctx.timers`: then with `"publishing"`, the work still under way), or once the
+   * activation's signal aborts, whichever is first (the host cancels its timers as a turn-off begins: a read stalled then
+   * would otherwise hold it for good); at once when the activation has ended. Its listener and timer go on every one.
    */
-  private within(work: Promise<void>, ms: number): Promise<void> {
+  private within(work: Promise<void>, ms: number): Promise<void | "publishing"> {
     const { signal } = this.deps.ctx;
     return new Promise((resolve) => {
       let cancel: Cancel | undefined;
       let over = false;
-      const done = () => {
+      const done = (why?: "publishing") => {
         if (over) return;
         over = true;
-        signal.removeEventListener("abort", done);
+        signal.removeEventListener("abort", aborted);
         cancel?.();
-        resolve();
+        resolve(why);
       };
+      const aborted = () => done();
       if (signal.aborted) { done(); return; }
-      signal.addEventListener("abort", done, { once: true });
-      try { cancel = this.deps.ctx.timers.timeout(done, ms); } catch { done(); return; }
-      void work.then(done, done);
+      signal.addEventListener("abort", aborted, { once: true });
+      try { cancel = this.deps.ctx.timers.timeout(() => done("publishing"), ms); } catch { done(); return; }
+      void work.then(() => done(), () => done());
     });
   }
 
@@ -707,7 +718,7 @@ export class ChatgptKeeper {
     const keepUntil = this.now() + KEEP_ROTATED_MS;
     const lost = (): Result => (this.revoked(store) ? { outcome: "gone" } : { outcome: "failed", usable: false, why: "lost" });
     for (;;) {
-      let wrote: void | "changed" | "conflict";
+      let wrote: void | "redundant" | "stale" | "contested" | "conflict";
       try { wrote = await store.writeCandidate(text, lease); } catch {
         const state = (() => { try { return store.leaseState(lease); } catch { return "ended" as const; } })();
         if (state === "ended" || (state === "live" && this.now() >= keepUntil)) return lost();
@@ -715,11 +726,21 @@ export class ChatgptKeeper {
         if (!this.leaseMayWrite(store, lease)) return lost();
         continue;
       }
-      if (wrote === "changed") {
-        // H3, H-A: a sign-in of the key's account with another credential, saved from outside while it exchanged, is the
-        // key's now; the renewal's result is discarded. Said which copy was kept (nothing of either in the words).
-        this.log("warn", `ChatGPT sign-in '${ref.key}': another sign-in was saved for it while it was renewed; Household kept that sign-in and discarded the renewal's result`);
+      // Nothing newer than the store it renews (its own refresh token, no fresher access: r2 M6): a failed renewal.
+      if (wrote === "stale") return { outcome: "failed", usable: usable() };
+      if (wrote === "redundant") {
+        // A copy of the same sign-in (its refresh token the rotation's own), saved from outside while it exchanged, with a
+        // token at least as fresh: kept; the renewal's result adds nothing (round 1, GPT M3: said at info, once).
+        this.log("info", `ChatGPT sign-in '${ref.key}': a copy of the same sign-in was saved while it was renewed, with a token at least as fresh; Household kept that copy`);
         return { outcome: "changed" };
+      }
+      if (wrote === "contested") {
+        // Another sign-in (a refresh token of its own) saved from outside while it exchanged: both kept. ChatGPT's check is
+        // by the tokens' own claims, which can't tell which of the two still works: held back, said once by the next look
+        // (its `diverged` words), checked again at the next start.
+        const digest = digestOf(text);
+        try { await store.holdBoth(digest, lease); } catch { return { outcome: store.current() ? "pending" : "gone" }; }
+        return { outcome: "held" };
       }
       if (wrote === "conflict") {
         // H-A: its store turned into no sign-in of the key (half a file, another account's) while it exchanged: the
@@ -768,6 +789,14 @@ export class ChatgptKeeper {
     this.mark(ref, candidate.text, "candidate");
     const lease = store.verifyLease(`check of ChatGPT sign-in ${ref.key}`);
     if (!lease) return { outcome: store.current() ? "failed" : "gone" };
-    try { return await this.decide(store, lease, candidate.text, candidate.digest, false); } finally { lease.end(); }
+    try {
+      // Contested by another sign-in beside it (round 1): no check here can tell which still works (claims only): held.
+      if (candidate.outside !== undefined) {
+        this.mark(ref, candidate.outside);
+        try { await store.holdBoth(candidate.digest, lease); } catch { return { outcome: store.current() ? "pending" : "gone" }; }
+        return { outcome: "held" };
+      }
+      return await this.decide(store, lease, candidate.text, candidate.digest, false);
+    } finally { lease.end(); }
   }
 }

@@ -579,9 +579,9 @@ test("final round (GPT r4 M2): publication reads failing in every keeper after a
   answerClaude(f, claude);
   // Once the renewal's status is asked, every read of the canonical file throws (an injected storage failure).
   const read = SigninKeys.prototype.read;
-  const spy = spyOn(SigninKeys.prototype, "read").mockImplementation(async function (this: InstanceType<typeof SigninKeys>, source: string, key: string, life: string, file: string) {
+  const spy = spyOn(SigninKeys.prototype, "read").mockImplementation(async function (this: InstanceType<typeof SigninKeys>, source: string, key: string, life: string, file: string, lease?: unknown) {
     if (file === "credentials.json" && claude.ran.some((each) => each.command === RENEW_STATUS.join(" "))) throw new Error("injected read failure");
-    return read.call(this, source, key, life, file);
+    return read.call(this, source, key, life, file, lease);
   });
   let stopped = false;
   const daemon = await f.start({ stopLeaseWaitMs: 14_000 });

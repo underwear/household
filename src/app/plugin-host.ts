@@ -4354,7 +4354,7 @@ export class PluginHost {
     return Object.freeze({
       publish: (ref: SourceRef, value: string, expiresAt?: number) => { if (admitted()) out.publish(ref, value, expiresAt); },
       withdraw: (ref: SourceRef) => { if (admitted()) out.withdraw(ref); },
-      renewing: (ref: SourceRef, underway: Promise<void> | undefined) => { if (admitted()) out.renewing(ref, underway); },
+      renewing: (ref: SourceRef, underway: Promise<void | "publishing"> | undefined) => { if (admitted()) out.renewing(ref, underway); },
       ended: (ref: SourceRef) => { if (admitted()) out.ended(ref); },
       committed: out.committed,
       reloaded: out.reloaded,

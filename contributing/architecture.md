@@ -1917,7 +1917,21 @@ sign-in VM for it). The coordinator is `app/plugin-signins.ts`; its parts:
 - **Commit, reset, recovery** (`app/signin-commits.ts`): add only, into an empty key folder, journaled in
   `.household-next/commit.json`; the reset moves the key's folder to `.household-disposal-<op>/` after a conclusive check
   under the config's lock; the start undoes every stage by whole pair (live files removed only while the canonical one
-  is untouched, the journal last) and decides every quarantine, never promoting. A live install that throws runs the
+  is untouched, the journal last) and decides every quarantine, never promoting. A candidate beside a copy that is not
+  its base (written meanwhile, or while Household was stopped) is decided by credential (`SigninKeys.relation`, fix
+  round 1), the same live and at a start, never deleting what may be the only valid credential on local evidence: the
+  copy kept the credential the exchange spent (the descriptor's `baseCredential`, bound at the spawn to the canonical file
+  as it was then, whatever the exchange's stdin: H2; a source not sending the file itself reads it under the provisional
+  lease, `read(file, lease)`, and its exchange is dispatched only while the file is still that read: r2 H3), rebased onto,
+  pending; over an unchanged file, a rotation with its own refresh token and no fresher access token is `stale` (nothing
+  written: r2 M6); it has the candidate's own credential,
+  redundant when its access token expires no earlier (`fresherThan`: the two files' expiries, never the clock; said at
+  info), else rebased onto; a third credential, `contested` (both kept, pending: the keeper verifies both through
+  `candidate().outside`, then `keepOutside`, `promote` with `outside: "unverified"`, or `holdBoth` (`diverged`, decided
+  again at every start); no complete sign-in, `conflict` (incomplete, decided again at every start, also over the very
+  bytes it names: r2 M2). A foreign verdict stays with the rejected credentials rewritten (compared parsed: r2 H4); a third
+  copy after it is the key's only where its own file names the account (ChatGPT), else contested (its organization checked
+  before it is served). A live install that throws runs the
   same undo before its fence goes; an undo that throws too leaves the name `stuck` until a restart.
 - **Saves** (`app/signin-saves.ts`) are the host's, counted through the stop: past its cutoff one not renamed yet is
   refused, one renamed finishes within the write grace. **Attempts** (`app/signin-attempts.ts`) check the link by its pin,
@@ -1952,7 +1966,11 @@ that Claude Code itself still asks that profile path). New sign-ins keep the ema
 shown, kept by renewals, never written by C0), so a downgrade's reminders never say it. Core's refusals of a sign-in VM
 pass through the flow's classification by identity (`PluginHost.coreRefusals`). The gateway binds a request on a stored
 key to the life it was first vetted under (`TokenOutlook.life`, asked again with it after a hold and before forwarding:
-`moved` is 503 `SIGNIN_CHANGED`); a revision within the life (a promotion) is what a hold waits for. v0.26.1's source is
+`moved` is 503 `SIGNIN_CHANGED`); a revision within the life (a promotion) is what a hold waits for. The keeper's wait for
+a renewed token to be live is bounded (10 s, so a stop never waits on it longer); past it the renewal's promise resolves
+`"publishing"` (`SourceOut.renewing`, both keepers): no new request is held for it, and each one held already keeps its
+own 5 s for the token (P6.8b r4 M1), read against the generation the renewal belongs to now (a reload moves it); a
+request has one hold bound in all, whatever it waits for (`mitm-server.ts`'s `held`). v0.26.1's source is
 frozen in `test/fixtures/v0261/`: the old reader of the release gates (`claude-signin-old-reader.test.ts`) and a
 VM-booting keeper for `SourceValues`' suites.
 

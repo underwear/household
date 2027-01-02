@@ -88,9 +88,10 @@ export interface SigninInfo {
 /**
  * Why a stored sign-in's token is served to no one (p68-design.md §3.6, A4): a renewal's result waits to be checked
  * (`pending`), a check found it another account's (`foreign`), its files don't match its key (`mismatch`), a crash left
- * its data unfinished (`incomplete`), or it couldn't be checked as Household started (`stuck`).
+ * its data unfinished (`incomplete`), another copy of it with a sign-in of its own was saved outside Household beside a
+ * renewal's and neither could be confirmed (`diverged`), or it couldn't be checked as Household started (`stuck`).
  */
-export type SigninWithheld = "pending" | "unconfirmed" | "foreign" | "mismatch" | "incomplete" | "stuck";
+export type SigninWithheld = "pending" | "unconfirmed" | "foreign" | "mismatch" | "incomplete" | "diverged" | "stuck";
 
 /** What the owner is told of a withheld sign-in, with its repair (`again`: how to sign key `key` in again). */
 export function withheldWords(state: SigninWithheld, again: string): string {
@@ -103,6 +104,7 @@ export function withheldWords(state: SigninWithheld, again: string): string {
     case "foreign": return `a renewal came back signed in to another account: it is kept aside and never used. Sign in again (${again}), or remove the key`;
     case "mismatch": return `its sign-in data doesn't match the key: sign in again (${again})`;
     case "incomplete": return `a crash left its sign-in data unfinished: sign in again (${again}), or remove the key`;
+    case "diverged": return `another copy of this sign-in was saved outside Household while it renewed it, and Household couldn't confirm which of the two still works: both are kept and neither is used (checked again at the next start). Sign in again to be sure (${again}), or remove the key`;
     case "stuck": return `its sign-in data couldn't be checked as Household started: restart Household to check it again, or sign in again (${again}), or remove the key`;
   }
 }

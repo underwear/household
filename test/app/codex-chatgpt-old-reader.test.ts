@@ -9,7 +9,7 @@ import { storeOf as p64StoreOf } from "../fixtures/p64-codex/auth";
 import { tempDir } from "../helpers";
 import { ACCOUNT, accessOf, storeText } from "../plugins/codex-chatgpt-kit";
 import { CODEX_FACTS as FACTS } from "./codex-source";
-import { dispatched, folderOf, reachedPoint, reconcileLives, releaseConfigLock, rig, type Rig } from "./signin-kit";
+import { dispatched, folderOf, reachedPoint, reconcileLives, releaseConfigLock, rig, settleContest, type Rig } from "./signin-kit";
 
 /*
  * The release gate's old-reader fixtures for ChatGPT sign-ins (P6.9; p68-design.md §8, §7): the states this release
@@ -92,7 +92,8 @@ async function frozenStates(): Promise<Frozen[]> {
     await reconcileLives(r);
     const life = r.lives.of(FACTS.id, "k")!;
     const lease = dispatched(r, "k", life.id);
-    const text = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now(), account: how === "foreign" ? "account-2" : ACCOUNT });
+    // A rotation: its own refresh token (the exchange spent the old one).
+    const text = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now(), account: how === "foreign" ? "account-2" : ACCOUNT, refresh: "refresh-rotated" });
     await r.keys.writeCandidate(FACTS.id, "k", life.id, text, lease);
     if (how === "foreign") await r.keys.reject(FACTS.id, "k", life.id, sha256Hex(text), lease);
     if (how === "promote:descriptor") {
@@ -157,8 +158,8 @@ function p64Rotate(r: Rig, key: string): string {
   return rotated;
 }
 
-test("re-upgrade after an old reader rotated a frozen state's store in place: its rotation is adopted (a candidate superseded, a stage undone by what is provably ours), served, nothing of this release's left", async () => {
-  let renewed = 0;
+test("re-upgrade after an old reader rotated a frozen state's store in place: its rotation is kept and served; a candidate of this release's beside it is contested, never superseded on local evidence (round 1): both kept, the key held back (ChatGPT's check can't tell which works); a stage undone by what is provably ours", async () => {
+  let renewed = 0, contested = 0;
   for (const state of await frozenStates()) {
     if (state.serves === "none") continue; // signed out there: the old reader renews nothing
     for (const who of ["v0261", "p64"] as const) {
@@ -169,15 +170,19 @@ test("re-upgrade after an old reader rotated a frozen state's store in place: it
       const next = codexRig(dir);
       await next.commits.recover(next.def);
       await reconcileLives(next);
+      const held = await settleContest(next, "k", "hold");
+      if (held) contested++;
       const life = next.lives.of(FACTS.id, "k");
-      expect({ state: state.name, who, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, who, live: "live", withheld: undefined });
+      expect({ state: state.name, who, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, who, live: "live", withheld: held ? "diverged" : undefined });
       expect({ state: state.name, who, canonical: folderOf(next.root, "k")["auth.json"] }).toEqual({ state: state.name, who, canonical: rotated });
-      expect({ state: state.name, who, left: Object.keys(folderOf(next.root, "k")).filter((name) => name.startsWith(".household-")) }).toEqual({ state: state.name, who, left: [] });
-      // And the store this release adopted is what the old reader reads back after a downgrade.
+      const left = Object.keys(folderOf(next.root, "k")).filter((name) => name.startsWith(".household-"));
+      expect({ state: state.name, who, left: held ? left.every((name) => name.startsWith(".household-candidate/")) && left.length > 0 : left.length === 0 }).toEqual({ state: state.name, who, left: true });
+      // And the store kept is what the old reader reads back after a downgrade.
       expect(await readLocalCodexAuth(ACCOUNT, { home: join(next.root, "k") }).then((auth) => auth.accessToken)).toBe(accessOf(rotated));
     }
   }
   expect(renewed).toBe(12);
+  expect(contested).toBeGreaterThan(0);
 }, 60_000);
 
 test("a re-sign-in's disposal folder left at the root is removed by this release's start, never read as a key", async () => {

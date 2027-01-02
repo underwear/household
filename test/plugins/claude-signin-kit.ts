@@ -84,8 +84,8 @@ export interface VmScript {
   hold?: Promise<void>;
   /** Whose the renewal's new tokens are (none: status fails). */
   renewStatus: () => string | undefined;
-  /** What a verification's profile request prints (`curlOutput`; none: curl fails). */
-  verifyProfile: () => string | undefined;
+  /** What a verification's profile request prints (`curlOutput`; none: curl fails), for its stdin (the token's header line). */
+  verifyProfile: (stdin?: string) => string | undefined;
   /** Exchanges Claude Code made on its own (an expired access token with a refresh token in reach, as far as fakes go). */
   implicitExchanges: number;
   /** The login: its pane (with the link), what it saves once the code is typed, whose it is. */
@@ -135,7 +135,7 @@ export function fakeVm(script: VmScript): PluginUtilityVm {
         if ((stdin ?? "").includes("sk-ant-ort")) script.implicitExchanges++;
         // The provider answers the request's own token only: one header line, nothing else.
         if (!/^Authorization: Bearer sk-ant-oat[\x21-\x7e]+\n$/.test(stdin ?? "")) return { ok: false, output: "" };
-        const said = script.verifyProfile();
+        const said = script.verifyProfile(stdin);
         return said ? { ok: true, output: said } : { ok: false, output: "" };
       }
       return { ok: false, output: "" };
@@ -152,7 +152,7 @@ export class FakeStore implements PluginSigninStore {
   files: Record<string, string>;
   candidateText?: string;
   verdict = false;
-  withheldAs?: "mismatch" | "incomplete";
+  withheldAs?: "mismatch" | "incomplete" | "diverged";
   life = true;
   holder?: { kind: "exchange" | "verify"; lease: Lease & { ended: boolean } };
   /** Leases refused this many times more (a sign-in's reservation, say). */
@@ -165,12 +165,18 @@ export class FakeStore implements PluginSigninStore {
   constructor(key: string, files: Record<string, string>, account = ORG) { this.key = key; this.account = account; this.files = { ...files }; }
 
   current(): boolean { return this.life; }
-  withheld() { return !this.life ? undefined : this.verdict ? "foreign" as const : this.candidateText !== undefined ? "pending" as const : this.withheldAs; }
+  withheld() { return !this.life ? undefined : this.heldBoth ? "diverged" as const : this.heldConflict ? "incomplete" as const : this.verdict ? "foreign" as const : this.candidateText !== undefined ? "pending" as const : this.withheldAs; }
+  /** What core answers the next candidate write (round 1): a copy beside it `redundant`, `contested` (its `outside`) or a `conflict`. */
+  answer?: "redundant" | "stale" | "contested" | "conflict";
+  /** The live copy a contested candidate waits beside. */
+  outside?: string;
+  heldBoth = false;
+  keptOutside = 0;
   async read(file: string) { if (!this.life) throw new Error("revoked"); const text = this.files[file]; return text === undefined ? undefined : { text, rev: this.rev }; }
   readNow(file: string) { return this.life ? this.files[file] : undefined; }
   async candidate() {
     if (!this.life) throw new Error("revoked");
-    return this.candidateText === undefined ? undefined : { text: this.candidateText, digest: digest(this.candidateText), ...(this.verdict ? { verdict: "foreign" as const } : {}) };
+    return this.candidateText === undefined ? undefined : { text: this.candidateText, digest: digest(this.candidateText), ...(this.verdict ? { verdict: "foreign" as const } : {}), ...(this.outside !== undefined ? { outside: this.outside } : {}) };
   }
   private take(kind: "exchange" | "verify"): Lease | undefined {
     if (!this.life || this.holder) return undefined;
@@ -186,10 +192,32 @@ export class FakeStore implements PluginSigninStore {
   closing = false;
   leaseState(lease: Lease) { return this.life && this.holds(lease) ? (this.closing ? "closing" as const : "live" as const) : "ended" as const; }
   private holds(lease: Lease) { return this.holder?.lease === lease && !(lease as { ended?: boolean }).ended; }
-  async writeCandidate(text: string, lease: Lease) { if (!this.holds(lease)) throw new Error("not its lease"); this.candidateText = text; this.rev++; }
-  async promote(d: string, verified: { account: string }, lease: Lease) {
+  async writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "stale" | "contested" | "conflict"> {
+    if (!this.holds(lease)) throw new Error("not its lease");
+    const answer = this.answer;
+    delete this.answer;
+    // The copy saved meanwhile (`outside`, when given) is the file now.
+    if (answer === "stale") return answer;
+    if (answer === "redundant") { if (this.outside !== undefined) { this.files["credentials.json"] = this.outside; delete this.outside; this.rev++; } return answer; }
+    this.candidateText = text; this.rev++;
+    if (answer === "conflict") { this.withheldAs = "incomplete"; this.heldConflict = true; }
+    if (answer === "contested") { this.outside ??= this.files["credentials.json"]; return answer; }
+    return answer;
+  }
+  /** A conflict's candidate: never pending (withheld for repair). */
+  heldConflict = false;
+  async promote(d: string, verified: { account: string; outside?: "unverified" }, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || verified.account !== this.account) throw new Error("not promoted");
-    this.files["credentials.json"] = this.candidateText; this.candidateText = undefined; this.rev++; this.promoted++;
+    if (this.outside !== undefined && verified.outside !== "unverified") throw new Error("contested: not promoted");
+    this.files["credentials.json"] = this.candidateText; this.candidateText = undefined; delete this.outside; this.rev++; this.promoted++;
+  }
+  async keepOutside(d: string, lease: Lease) {
+    if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || this.outside === undefined) throw new Error("not set aside");
+    this.files["credentials.json"] = this.outside; this.candidateText = undefined; delete this.outside; this.rev++; this.keptOutside++;
+  }
+  async holdBoth(d: string, lease: Lease) {
+    if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d) throw new Error("not held");
+    this.heldBoth = true; this.rev++;
   }
   async reject(d: string, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d) throw new Error("not rejected");

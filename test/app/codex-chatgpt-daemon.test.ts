@@ -346,7 +346,7 @@ for (const fault of ["exchange", "marker", "store"] as const) {
   }, 60_000);
 }
 
-test("H3 (GPT outside): a sign-in saved from outside while the exchange runs is kept; the renewal's result discarded, said which copy was kept", async () => {
+test("H3 (GPT outside, round 1): another sign-in saved from outside while the exchange runs is kept and the rotation kept beside it (contested): the key held back in one message, nothing of either lost", async () => {
   const f = await householdFixture();
   const { daemon, codex, gate, rotated } = await renewalRig(f);
   try {
@@ -354,12 +354,12 @@ test("H3 (GPT outside): a sign-in saved from outside while the exchange runs is 
     const outside = storeText({ expiresAt: Date.now() + 9 * DAY, issuedAt: Date.now(), refresh: "refresh-outside-fake" });
     writeFileSync(storeFile(f, "k"), outside);
     gate.resolve();
-    await waitFor(() => f.lines.some((line) => line.includes("another sign-in was saved for it while it was renewed; Household kept that sign-in and discarded the renewal's result")), 20_000);
+    await waitFor(() => f.lines.some((line) => line.includes("another sign-in was saved for it outside Household while it was renewed")), 20_000);
     await waitFor(() => utilitiesGone(f), 10_000);
     expect(readFileSync(storeFile(f, "k"), "utf8")).toBe(outside);
-    expect(existsSync(storeFile(f, "k", ".household-candidate"))).toBe(false);
+    expect(readFileSync(storeFile(f, "k", ".household-candidate", "auth.json"), "utf8")).toBe(rotated);
+    expect(f.lines.filter((line) => line.includes("unusable") || line.includes("discarded"))).toEqual([]);
     expect(f.lines.join("\n")).not.toContain("refresh-rotated-fake");
-    void rotated;
   } finally { gate.resolve(); await daemon.stop(); }
 }, 60_000);
 

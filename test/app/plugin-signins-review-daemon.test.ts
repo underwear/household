@@ -54,7 +54,7 @@ test("H2: a dispatched rotation's read-back, candidate and promotion go on throu
     const store = ctx.signins!.store(state.refs.get("sub")!.ref);
     const vm = await ctx.agents!.utility("fixture-signin", "renew");
     const lease = store.lease("renewal")!;
-    const read = await store.read("credentials.json");
+    const read = await store.read("credentials.json", lease);
     const exchanged = await vm.exec(["fixture", "exchange"], read!.text, 30_000, lease, { dispatch: true });
     expect(exchanged.ok).toBe(true);
     await f.api("POST", "/api/plugins/signer/disable", {});

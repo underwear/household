@@ -5,7 +5,7 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { SigninAttempts, type CodeFlowCall } from "../../src/app/signin-attempts";
 import { SigninCommits, type CommitConfig } from "../../src/app/signin-commits";
 import { SigninFences } from "../../src/app/signin-fences";
-import { SigninKeys, type SigninStoreDef } from "../../src/app/signin-keys";
+import { SigninKeys, type LeaseToken, type SigninStoreDef } from "../../src/app/signin-keys";
 import { SigninLives } from "../../src/app/signin-lives";
 import { SigninSaves } from "../../src/app/signin-saves";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -192,7 +192,39 @@ export function dispatched(r: Rig, key: string, life: string, stdin?: string) {
   const lease = r.keys.lease(r.def.facts.id, key, life, drainLeases())! as { ended: boolean; end(): void };
   // What it goes out with: given, or (a source whose exchange takes its canonical file by stdin) that file as it is now.
   const sent = stdin ?? (r.def.facts.exchangeStdin === "canonical" ? readFileSync(join(r.root, key, r.def.facts.canonical), "utf8") : undefined);
+  // A source whose exchange is not sent its file reads it under the lease first, as its keeper does (r2 H3).
+  if (r.def.facts.exchangeStdin !== "canonical") r.keys.readNow(r.def.facts.id, key, life, r.def.facts.canonical, lease);
   const guard = r.keys.execGuard(lease, r.def.facts.exchange, true, () => true, sent) as { still(): boolean };
   if (!guard.still()) throw new Error("not dispatched");
+  return lease;
+}
+
+/**
+ * A contested candidate of key `key` (round 1: beside a copy with a credential of its own) decided as its keeper's check
+ * would: `outside`, that copy verified (kept, the candidate set aside); `hold`, neither could be (both kept, `diverged`).
+ * Resolves whether there was one.
+ */
+export async function settleContest(r: Rig, key: string, how: "outside" | "hold"): Promise<boolean> {
+  const source = r.def.facts.id;
+  const life = r.lives.of(source, key);
+  if (!life || life.withheld !== "pending") return false;
+  const candidate = await r.keys.candidate(source, key, life.id);
+  if (candidate?.outside === undefined) return false;
+  const lease = r.keys.verifyLease(source, key, life.id, drainLeases()) as { end(): void } | undefined;
+  if (!lease) throw new Error("no verify lease for a contested candidate");
+  try {
+    if (how === "outside") await r.keys.keepOutside(source, key, life.id, candidate.digest, lease);
+    else await r.keys.holdBoth(source, key, life.id, candidate.digest, lease);
+  } finally { lease.end(); }
+  return true;
+}
+
+/**
+ * Key `key`'s exchange lease, its canonical file read under it as a renewal reads it before its exchange (r2 H3: a source
+ * whose exchange is not sent its file dispatches only over that very read). Undefined when none is to be had.
+ */
+export function boundLease(r: Rig, key: string, life: string, drain: (onEnd: () => void) => { end(): void } | undefined): LeaseToken | undefined {
+  const lease = r.keys.lease(r.def.facts.id, key, life, drain);
+  if (lease !== undefined) r.keys.readNow(r.def.facts.id, key, life, r.def.facts.canonical, lease);
   return lease;
 }

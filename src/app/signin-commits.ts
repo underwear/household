@@ -31,6 +31,7 @@ export const NOT_SAVED_WORDS = (key: string) => `the sign-in of key '${key}' was
 export const LEFT_DATA_WORDS = (key: string) => `key '${key}' still has sign-in data from before: house key rm ${key}`;
 export const heldSaveWords = (key: string) => `key ${key}: a sign-in's save left evidence that can't be checked; the key stays unavailable until it is removed (house key rm ${key}) or signed in again`;
 export const heldCandidateWords = (key: string) => `key ${key}: its sign-in's renewal can't be checked now (its file can't be read); it is kept and the key stays unavailable until a restart reads it`;
+export const redundantCandidateWords = (key: string) => `key ${key}: a renewal's result left from before was the same sign-in as the copy saved outside Household meanwhile, whose token is at least as fresh: that copy is kept and used`;
 export const RESET_REFUSED_WORDS = (key: string) => `key '${key}' changed while it was being signed in again: nothing was changed; sign in again`;
 
 /** household.yaml as a commit edits and checks it. */
@@ -334,33 +335,61 @@ export class SigninCommits {
     }
     if (!candidate) { await removeAll(); return "done"; }
     if (candidate.digest !== descriptor.candidate) return "done"; // malformed evidence: kept, withheld
-    if (descriptor.conflict) return "done"; // kept beside a changed sign-in for repair (H-A): withheld, never decided here
     const spec = def.facts.files.find((file) => file.name === def.facts.canonical)!;
     let live: { text: string; digest: string } | undefined;
     try { live = await folder.read([def.facts.canonical], spec.maxBytes); } catch { return "held"; }
-    if (!live) return "held";
+    // A rotation kept beside a file that is gone (H-A) stays for repair quietly; any other missing file decides nothing.
+    if (!live) return descriptor.conflict ? "done" : "held";
     const foreign = found.verdict?.candidate === descriptor.candidate;
-    if (live.digest === descriptor.base) return "done"; // pending, or foreign with its verdict (even equal to its base): decided at mint
-    if (live.digest === descriptor.candidate && !foreign) { await removeAll(); return "done"; } // already promoted
+    // Unchanged since the rotation: pending (or contested, or foreign with its verdict, or kept beside a file that was no
+    // sign-in and still is the same bytes): decided at mint.
+    // A conflict's record is looked at whole again even over the very bytes it names (r2 M2: a file moved away and put
+    // back, or repaired to what it was): it is never incomplete for good.
+    if (live.digest === descriptor.base && !descriptor.conflict) return "done";
+    if (live.digest === descriptor.candidate && !foreign) { await removeAll(); return "done"; } // already promoted (identical copies)
     if (live.digest === descriptor.candidate) return "done"; // foreign and equal to the live file: kept, withheld
-    // A third digest. Decided by what household.yaml names now (M-A: an older release's re-login may have moved the key
-    // to another account) and by credential, never bytes (H-A):
-    // - a complete sign-in of the key's current account with another credential than the candidate's base, or of another
-    //   account than the candidate was for: a real replacement; the candidate and any verdict go;
-    // - the candidate's own base reformatted (the same credential): the candidate still renews it, its base moved there;
-    // - anything else (half a file, no conclusive read, an older descriptor without its base's credential): both kept,
-    //   the key withheld for repair (`withheld`: incomplete), neither installed.
+    // A third digest (a conflict's file since repaired included: re-decided at every start until resolved). Decided by what
+    // household.yaml names now (M-A: an older release's re-login may have moved the key to another account), then by
+    // credential, never bytes, never deleting what may be the only valid credential on local evidence (round 1):
+    // - a complete sign-in of another account than the candidate was for: the key is another account's now; the candidate
+    //   and any verdict go (it can serve this key no more);
+    // - a foreign candidate: it goes beside a copy of another credential than its base's, else stays as it was;
+    // - the copy kept the credential the exchange spent: the candidate is its successor, rebased onto it (verified, then
+    //   promoted);
+    // - the copy has the candidate's own credential: redundant when its access token is at least as fresh (the candidate
+    //   goes, said once), else rebased onto;
+    // - a third credential: contested, both kept and both verified before either goes;
+    // - anything else (half a file, no conclusive read): both kept, the key withheld for repair, neither installed.
     const current = await this.currentAccount(def, key);
     if (current === undefined || !(await this.keys.completeSignin(def, folder, live.text, current))) return "done";
+    if (current !== descriptor.account) { await removeAll(); return "done"; }
     const liveCredential = credentialDigest(def.facts, live.text);
-    if (def.facts.credential !== undefined && current === descriptor.account) {
-      if (descriptor.baseCredential === undefined || liveCredential === undefined) return "done";
-      if (liveCredential === descriptor.baseCredential) {
-        if (!foreign) await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, base: live.digest }));
+    if (foreign) {
+      // The rejected credentials themselves (or the key's own base) rewritten: compared parsed, never by bytes (r2 H4): the
+      // verdict stays, rebased onto the copy, the key ended as before.
+      const candidateCredential = credentialDigest(def.facts, candidate.text);
+      if (liveCredential !== undefined && (liveCredential === candidateCredential || liveCredential === descriptor.baseCredential)) {
+        await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, base: live.digest }));
         return "done";
       }
+      // A third credential: a copy whose own file names its account (its metadata is the file) is the key's; any other
+      // copy's identity is uncertain (metadata beside it is the old sign-in's): its organization checked before it is
+      // served, as a contested candidate's outside copy (the rejected candidate itself never passes that check).
+      if (def.facts.meta.file === def.facts.canonical) { await removeAll(); return "done"; }
+      await folder.remove([CANDIDATE, VERDICT]);
+      const { conflict: _c, contested: _d, ...kept } = descriptor;
+      await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...kept, base: live.digest, contested: true }));
+      return "done";
     }
-    await removeAll(); // superseded: the candidate and any verdict go
+    const relation = await this.keys.relation(def, folder, live.text, descriptor.baseCredential, candidate.text, current);
+    if (relation === "unusable") return "done";
+    if (relation === "redundant") {
+      await removeAll();
+      this.deps.log.info(redundantCandidateWords(key));
+      return "done";
+    }
+    const { conflict: _conflict, contested: _contested, ...rest } = descriptor;
+    await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...rest, base: live.digest, ...(relation === "contested" ? { contested: true } : {}) }));
     return "done";
   }
 
@@ -375,7 +404,8 @@ export class SigninCommits {
   /**
    * What key `key`'s store says of a life about to be minted for `marker` (§3.6, A4, M1, M2): a stage left (`incomplete`);
    * a candidate whose descriptor names another account than the marker (`mismatch`, its verdict untouched); one with its
-   * verdict (`foreign`, before `pending`); one waiting (`pending`); evidence that can't be decided (`incomplete`); a pair
+   * verdict (`foreign`, before `pending`); one waiting (`pending`, a contested one too: its check verifies both copies);
+   * evidence that can't be decided (`incomplete`); a pair
    * one of whose files is missing or whose metadata names another account (`mismatch`); none for a matching pair or no
    * store at all.
    */
@@ -388,11 +418,13 @@ export class SigninCommits {
     if ((await folder.kind([CANDIDATE])) !== "absent") {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";
-      // A rotation kept beside a sign-in that changed under it (H-A): for repair, never decided by a check.
+      // A rotation kept beside a file that was no sign-in of the key (H-A): for repair, never decided by a check (a start
+      // decides it again once that file is a sign-in).
       if (found.descriptor.conflict) return "incomplete";
       if (found.descriptor.account !== account) return "mismatch";
       // The live file neither the candidate's base nor the candidate (an older release's write left beside it): kept as
-      // it is, for repair (H4), never decided by a check.
+      // it is, for repair (H4), never decided by a check. A contested candidate is pending too: its check verifies both
+      // copies (round 1).
       const canonicalSpec = facts.files.find((file) => file.name === facts.canonical)!;
       const liveNow = await folder.read([facts.canonical], canonicalSpec.maxBytes);
       if (!liveNow || (liveNow.digest !== found.descriptor.base && liveNow.digest !== found.descriptor.candidate)) return "incomplete";

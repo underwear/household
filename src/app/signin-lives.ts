@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
  *   life is ignored, and the gateway's copy of the key is dropped in the same step (`changed`).
  */
 
-export type Withheld = "pending" | "foreign" | "mismatch" | "incomplete";
+export type Withheld = "pending" | "foreign" | "mismatch" | "incomplete" | "diverged";
 
 export interface Life {
   readonly id: string;

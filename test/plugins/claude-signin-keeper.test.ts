@@ -315,6 +315,136 @@ test("a key whose files don't match it (withheld: mismatch) is ended at once and
   expect(r.script.booted).toBe(0);
 });
 
+test("r3 M1: a key kept beside a copy saved outside Household (withheld: diverged) is ended at once in its own words, never a crash's, and never renewed", async () => {
+  const r = rig(30 * 60_000);
+  r.store.withheldAs = "diverged";
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(HOUR);
+  expect(log.ended).toEqual(["sub"]);
+  expect(log.published).toEqual([]);
+  expect(r.script.booted).toBe(0);
+  expect(r.lines.filter((line) => line.includes("another sign-in was saved for it outside Household"))).toHaveLength(1);
+  expect(r.lines.join("\n")).not.toContain("a crash");
+});
+
+for (const mode of ["outside", "candidate", "neither"] as const) {
+  test(`round 1 rule 3: a renewal contested by another sign-in saved meanwhile checks both with Claude: ${mode === "outside" ? "the outside copy verifies: kept (the rotation set aside) and published" : mode === "candidate" ? "only the rotation verifies: promoted over the outside copy" : "neither verifies: both kept, the key held back in its own words"}`, async () => {
+    const r = rig(30 * 60_000);
+    const outside = credentialsFile(credentials(r.clock.now + 9 * HOUR));
+    const outsideAccess = parseCredentials(outside)!.accessToken;
+    r.store.answer = "contested";
+    r.store.outside = outside;
+    r.script.verifyProfile = (stdin) => {
+      const forOutside = (stdin ?? "").includes(outsideAccess);
+      if (mode === "outside") return profileAnswer(ORG);
+      if (mode === "candidate") return forOutside ? curlOutput("{}", 401) : profileAnswer(ORG);
+      return curlOutput("{}", 401);
+    };
+    const log = outLog();
+    const { out, commit } = fakeOut(log);
+    await r.keeper.keep(1, [refOf("sub")], out);
+    commit();
+    for (let i = 0; i < 20 && r.store.keptOutside + r.store.promoted === 0 && !r.store.heldBoth; i++) await r.clock.advance(1_000);
+    await settle();
+    expect(exchanges(r.script)).toHaveLength(1);
+    if (mode === "outside") {
+      expect([r.store.keptOutside, r.store.promoted, r.store.heldBoth]).toEqual([1, 0, false]);
+      expect(log.published.at(-1)?.token).toBe(outsideAccess);
+    } else if (mode === "candidate") {
+      expect([r.store.keptOutside, r.store.promoted, r.store.heldBoth]).toEqual([0, 1, false]);
+      expect(log.published.at(-1)?.token).toBe(parseCredentials(r.store.files["credentials.json"]!)!.accessToken);
+    } else {
+      expect([r.store.keptOutside, r.store.promoted, r.store.heldBoth, log.ended]).toEqual([0, 0, true, ["sub"]]);
+      expect(r.lines.filter((line) => line.includes("neither it nor Household's renewal could be confirmed"))).toHaveLength(1);
+    }
+    // Never a run-out token published for the outside copy or the rotation, nothing of either in the words.
+    expect(r.lines.join("\n")).not.toContain("sk-ant-o");
+  });
+}
+
+test("round 1 rule 2: a renewal whose rotation a copy of the same sign-in saved meanwhile makes redundant: nothing promoted, said once at info, the copy published", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "redundant";
+  const copy = credentialsFile(credentials(r.clock.now + 9 * HOUR));
+  r.store.outside = copy;
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(5_000);
+  await settle();
+  expect([exchanges(r.script).length, r.store.promoted, r.store.candidateText]).toEqual([1, 0, undefined]);
+  expect(r.lines.filter((line) => line.includes("a copy of the same sign-in was saved while it was renewed"))).toHaveLength(1);
+  expect(r.lines.filter((line) => line.includes("renewal failed"))).toEqual([]);
+  expect(log.published.at(-1)?.token).toBe(parseCredentials(copy)!.accessToken);
+});
+
+test("round 1 H2: a renewal whose credentials file turned into no sign-in of the key meanwhile (core answers conflict): nothing promoted, the key held back for repair", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "conflict";
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(5_000);
+  await settle();
+  expect([exchanges(r.script).length, r.store.promoted, log.ended]).toEqual([1, 0, ["sub"]]);
+  expect(r.lines.filter((line) => line.includes("unfinished"))).toHaveLength(1);
+});
+
+test("r2 M3 (GPT): a contested renewal whose outside copy can't be read right now is left for its check: nothing checked, nothing promoted over it", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "contested";
+  r.store.outside = credentialsFile(credentials(r.clock.now + 9 * HOUR));
+  const candidate = r.store.candidate.bind(r.store);
+  let failedReads = 0;
+  r.store.candidate = async () => { if (failedReads++ === 0) throw new Error("EIO"); return candidate(); };
+  let checks = 0;
+  r.script.verifyProfile = () => { checks++; return profileAnswer(ORG); };
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(5_000);
+  await settle();
+  expect([exchanges(r.script).length, failedReads, checks, r.store.promoted, r.store.keptOutside]).toEqual([1, 1, 0, 0, 0]);
+  // Its check later reads both and checks the outside copy first (confirmed: kept).
+  await r.clock.advance(RETRY_MS + 60_000);
+  await settle();
+  expect([r.store.promoted, r.store.keptOutside, checks]).toEqual([0, 1, 1]);
+});
+
+test("r2 M4 (GPT): a check that finds no candidate to decide while the key still waits (a contested copy changed again) backs off, never loops", async () => {
+  const r = rig(30 * 60_000);
+  r.store.candidateText = credentialsFile(credentials(r.clock.now + 8 * HOUR));
+  let reads = 0;
+  // Bounded: a loop (the old behaviour) ends once its life is revoked at the eighth read.
+  r.store.candidate = async () => { if (++reads >= 8) r.store.life = false; return undefined; };
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  for (let i = 0; i < 5; i++) { await r.clock.advance(1_000); await settle(); }
+  expect(reads).toBeLessThanOrEqual(1);
+  expect(r.store.life).toBe(true);
+});
+
+test("r2 M6: a renewal that brings nothing newer (core answers stale) is a failed renewal: nothing promoted, backed off, the current token kept", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "stale";
+  const before = r.store.files["credentials.json"];
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  for (let i = 0; i < 5; i++) { await r.clock.advance(1_000); await settle(); }
+  expect([exchanges(r.script).length, r.store.promoted, r.store.files["credentials.json"] === before]).toEqual([1, 0, true]);
+  expect(r.lines.filter((line) => line.includes("renewal failed"))).toHaveLength(1);
+});
+
 test("a key whose life is gone (removed, signed in again) stays quiet: nothing published, nothing said, nothing scheduled", async () => {
   const r = rig(30 * 60_000);
   const log = outLog();
@@ -349,7 +479,7 @@ test("GPT M1: the gateway's hold on a renewal ends only once the renewed token i
   const r = rig(30 * 60_000);
   const log = outLog();
   const { out, commit } = fakeOut(log);
-  const holds: Promise<void>[] = [];
+  const holds: Promise<void | "publishing">[] = [];
   const renewing = out.renewing;
   out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
   await r.keeper.keep(1, [refOf("sub")], out);
@@ -453,7 +583,7 @@ test("GPT M1: a keeper superseded mid-renewal (a successor in force, a newer one
   r.script.hold = gate.promise;
   const firstLog = outLog();
   const first = fakeOut(firstLog);
-  const holds: Promise<void>[] = [];
+  const holds: Promise<void | "publishing">[] = [];
   const renewing = first.out.renewing;
   first.out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
   await r.keeper.keep(1, [refOf("sub")], first.out);
@@ -573,7 +703,7 @@ async function handover() {
   r.script.hold = gate.promise;
   const firstLog = outLog();
   const first = fakeOut(firstLog);
-  const holds: Promise<void>[] = [];
+  const holds: Promise<void | "publishing">[] = [];
   const renewing = first.out.renewing;
   first.out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
   await r.keeper.keep(1, [refOf("sub")], first.out);
@@ -688,17 +818,48 @@ test("final round: a refused verification slot is said as such ('another check o
   expect(r.store.promoted).toBe(1);
 });
 
+test("P6.8b r4 M1: a hold whose publication reads stall past the keeper's 10 s bound ends saying 'publishing' (the gateway lets each held request wait out its own bound), then the token is published once the reads come back", async () => {
+  const r = rig(30 * 60_000);
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  const holds: Promise<void | "publishing">[] = [];
+  const renewing = out.renewing;
+  out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
+  await r.keeper.keep(1, [refOf("sub")], out);
+  const gate = Promise.withResolvers<void>();
+  const read = r.store.read.bind(r.store);
+  // The canonical file's reads after the promotion stall (a busy disk): the keeper's publication read among them.
+  r.store.read = async (file: string) => { if (r.store.promoted > 0 && file === "credentials.json") await gate.promise; return read(file); };
+  commit();
+  for (let i = 0; i < 50 && holds.length === 0; i++) await r.clock.advance(200);
+  expect(holds).toHaveLength(1);
+  let said: unknown = "waiting";
+  void holds[0]!.then((why) => { said = why; });
+  for (let i = 0; i < 50 && r.store.promoted === 0; i++) await r.clock.advance(200);
+  await settle();
+  expect(said).toBe("waiting");
+  await r.clock.advance(9_000);
+  await settle();
+  expect(said).toBe("waiting");
+  await r.clock.advance(1_500);
+  await settle();
+  expect(said).toBe("publishing");
+  gate.resolve();
+  await settle();
+  expect(log.published.at(-1)?.token).toBe(parseCredentials(r.store.files["credentials.json"]!)!.accessToken);
+});
+
 test("final round: a wait that times out leaves no empty entry behind", async () => {
   const r = rig(5 * HOUR);
   const { out, commit } = fakeOut(outLog());
   await r.keeper.keep(1, [refOf("sub")], out);
   commit();
   await settle(); // its commit's handover done (what it published is live): the wait below hears no publication
-  const keeper = r.keeper as unknown as { waitLive: (ref: unknown) => Promise<void>; liveWaits: Map<string, Set<unknown>> };
-  let over = false;
-  void keeper.waitLive(refOf("sub")).then(() => { over = true; });
+  const keeper = r.keeper as unknown as { waitLive: (ref: unknown) => Promise<void | "publishing">; liveWaits: Map<string, Set<unknown>> };
+  let over: unknown = false;
+  void keeper.waitLive(refOf("sub")).then((why) => { over = why; });
   expect(keeper.liveWaits.size).toBe(1);
   await r.clock.advance(10_500);
-  expect(over).toBe(true);
+  expect(over).toBe("publishing");
   expect(keeper.liveWaits.size).toBe(0);
 });

@@ -204,9 +204,15 @@ test("crash: reset before or during its move (intact store) and after it (no sto
 test("crash: after reset, before C1 or before C3's install: the key present and signed out; staging dropped at the start", async () => {
   const r = rig();
   await added(r, "k", "org-a");
-  r.seams.push({ at: "stage:manifest", how: "kill" });
+  // The seams the first add reached are forgotten: the wait below is the re-sign-in's own, reached after its reset
+  // (round 1, the backup coder's race: an earlier add's record let recovery run while the reset was still in flight).
+  r.reached.length = 0;
+  const kill = { at: "stage:manifest", how: "kill" as const };
+  r.seams.push(kill);
   void signedInAgain(r, "k", "org-a").catch(() => {});
   await reachedPoint(r, "stage:manifest");
+  expect(r.reached).toContain("reset:dispose");
+  expect((kill as { times?: number }).times).toBe(0); // the kill consumed: the re-sign-in is frozen there
   const next = rig(r.dir);
   await next.commits.recover(next.def);
   expect(folderOf(r.root, "k")).toEqual({});
@@ -332,9 +338,11 @@ test("§3.6 at a start: each state decided under the mutex, idempotent, and what
     { parts: { descriptor: "ok" }, left: false, state: undefined }, // descriptor, no file: nothing saved
     { parts: { descriptor: "ok", file: "candidate", canonical: "base" }, left: true, state: "pending" },
     { parts: { descriptor: "ok", file: "candidate", canonical: "candidate" }, left: false, state: undefined }, // already promoted
-    { parts: { descriptor: "ok", file: "candidate", canonical: "neither" }, left: false, state: undefined }, // superseded by an older release
+    { parts: { descriptor: "ok", file: "candidate", canonical: "neither" }, left: true, state: "pending" }, // an older release's write: contested (both checked, round 1)
     { parts: { descriptor: "ok", file: "candidate", verdict: true, canonical: "base" }, left: true, state: "foreign" }, // verdict over pending
-    { parts: { descriptor: "ok", file: "candidate", verdict: true, canonical: "neither" }, left: false, state: undefined }, // superseded: verdict goes too
+    // A third copy after a foreign verdict, beside metadata that is the old sign-in's: its identity uncertain, contested
+    // (checked before served), the verdict gone (r2 H4).
+    { parts: { descriptor: "ok", file: "candidate", verdict: true, canonical: "neither" }, left: true, state: "pending" },
     { parts: { file: "candidate" }, left: true, state: "incomplete" }, // a file without a descriptor
     { parts: { descriptor: "malformed", file: "candidate" }, left: true, state: "incomplete" },
     { parts: { descriptor: "ok", file: "other", canonical: "base" }, left: true, state: "incomplete" }, // truncated or foreign staging

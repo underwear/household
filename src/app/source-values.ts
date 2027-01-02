@@ -225,6 +225,13 @@ interface KeyGeneration {
   bindings: Map<string, { life: unknown; rev: unknown }>;
 }
 
+/**
+ * A key's renewals under way (each until its promise settles, with the generation that said it) and the requests waiting
+ * for one; `publishing` once the last of the generation in force's settled saying its value may still come (P6.8b r4
+ * M1): those still waiting keep their own bound for it.
+ */
+interface KeyRenewal { underway: Map<Promise<unknown>, KeyGeneration>; waiting: Set<() => void>; publishing?: true }
+
 /** A source's secret as one reload resolved it. */
 interface Resolved {
   file: string;
@@ -271,7 +278,7 @@ export class SourceValues {
   /** The latest value per ref (`refKey`). */
   private readonly staged = new Map<string, Staged>();
   /** By ref, the renewal under way (`SourceOut.renewing`), and who waits for it. */
-  private readonly renewals = new Map<string, { underway: Promise<void>; waiting: Set<() => void> }>();
+  private readonly renewals = new Map<string, { underway: Promise<unknown>; waiting: Set<() => void> }>();
   /** By gateway file, the secrets the published rules name, as the commit in force resolved them. */
   private live = new Map<string, Resolved>();
   /** Plugins whose sources' values were withdrawn (turned off, failed) since they were last turned on. */
@@ -293,7 +300,7 @@ export class SourceValues {
    * it), and the requests waiting for one. A stop waits for them all (`settled`); a request, only for the generation in
    * force's.
    */
-  private readonly keyRenewals = new Map<string, { underway: Map<Promise<void>, KeyGeneration>; waiting: Set<() => void> }>();
+  private readonly keyRenewals = new Map<string, KeyRenewal>();
   /** Keys whose token went as their renewal's candidate entered (said at info): an error if the renewal settles without one back. */
   private readonly handoffs = new Set<string>();
   /** By key, what is wrong with its gateway file now (a write that failed, tried again until it can): `warnings`. */
@@ -575,7 +582,7 @@ export class SourceValues {
         const ref = refOf(raw);
         if (ref !== undefined && fromNow(ref, raw, boundOf(raw))) for (const into of targets(ref)) this.setKeyToken(into, ref.key, undefined);
       },
-      renewing: (raw: SourceRef, underway: Promise<void> | undefined) => {
+      renewing: (raw: SourceRef, underway: Promise<void | "publishing"> | undefined) => {
         const ref = refOf(raw);
         if (ref !== undefined && fromNow(ref, raw)) this.keyRenewing(stage, ref.key, underway);
       },
@@ -638,21 +645,32 @@ export class SourceValues {
   }
 
   /** Key `key`'s renewal under way until `underway` settles (none: none is any more), as generation `stage` says it. */
-  private keyRenewing(stage: KeyGeneration, key: string, underway: Promise<void> | undefined): void {
-    const renewal = this.keyRenewals.get(key) ?? { underway: new Map<Promise<void>, KeyGeneration>(), waiting: new Set<() => void>() };
+  private keyRenewing(stage: KeyGeneration, key: string, underway: Promise<void | "publishing"> | undefined): void {
+    const renewal = this.keyRenewals.get(key) ?? { underway: new Map<Promise<unknown>, KeyGeneration>(), waiting: new Set<() => void>() };
     this.keyRenewals.set(key, renewal);
     if (!underway || typeof (underway as { then?: unknown }).then !== "function") {
       for (const [each, of] of [...renewal.underway]) if (of === stage) renewal.underway.delete(each);
+      delete renewal.publishing;
     } else {
       // A renewal lifts an end only where it is said: the generation in force's lifts what requests are told.
       stage.ended.delete(key);
       renewal.underway.set(underway, stage);
-      const over = () => {
+      delete renewal.publishing;
+      const over = (publishing: boolean) => {
+        // The generation it belongs to now: a reload's commit moves a renewal under way into its successor (round 1, M2).
+        const of = renewal.underway.get(underway);
         if (!renewal.underway.delete(underway) || this.keyRenewals.get(key) !== renewal) return;
+        // Its source stopped waiting for its value while that may still come (P6.8b r4 M1): the requests already waiting
+        // keep their own bound for it; none more waits (no renewal under way), and a stop no longer waits for it. One of
+        // the generation in force that settles plainly has its outcome: nothing more to wait for (Opus m4).
+        if (of?.state === "live") {
+          if (publishing) renewal.publishing = true;
+          else delete renewal.publishing;
+        }
         this.settleKey(key);
         if (!this.keysUnderway()) this.hushed();
       };
-      Promise.resolve(underway).then(over, over);
+      Promise.resolve(underway).then((value) => over(value === "publishing"), () => over(false));
     }
     this.settleKey(key);
     if (!this.keysUnderway()) this.hushed();
@@ -745,8 +763,9 @@ export class SourceValues {
   private settleKey(key: string): void {
     const renewal = this.keyRenewals.get(key);
     if (!renewal) return;
-    if (this.liveRenewals(key) === 0 || this.keysInForce?.tokens.has(key)) for (const done of [...renewal.waiting]) done();
-    if (renewal.underway.size === 0) this.keyRenewals.delete(key);
+    if ((this.liveRenewals(key) === 0 && !renewal.publishing) || this.keysInForce?.tokens.has(key)) for (const done of [...renewal.waiting]) done();
+    // Kept while requests still wait for a value being published (each to its own bound), so a token coming finds them.
+    if (renewal.underway.size === 0 && (!renewal.publishing || renewal.waiting.size === 0)) this.keyRenewals.delete(key);
     this.settleHandoff(key);
   }
 
@@ -838,7 +857,13 @@ export class SourceValues {
     return {
       ...none,
       renewal: new Promise<void>((done) => {
-        const finish = () => { renewal.waiting.delete(finish); signal?.removeEventListener("abort", finish); done(); };
+        const finish = () => {
+          renewal.waiting.delete(finish);
+          signal?.removeEventListener("abort", finish);
+          // The last request waiting for a value being published gone: its record with it (none under way any more).
+          if (renewal.waiting.size === 0 && renewal.underway.size === 0 && this.keyRenewals.get(key) === renewal) this.keyRenewals.delete(key);
+          done();
+        };
         renewal.waiting.add(finish);
         signal?.addEventListener("abort", finish, { once: true });
       }),
@@ -1005,7 +1030,7 @@ export class SourceValues {
         const found = check(raw);
         if (found) this.drop(found.key, sourceValueWithdrawn);
       },
-      renewing: (raw: SourceRef, underway: Promise<void> | undefined) => {
+      renewing: (raw: SourceRef, underway: Promise<void | "publishing"> | undefined) => {
         const found = check(raw);
         if (!found) return;
         if (!underway || typeof (underway as { then?: unknown }).then !== "function") { this.settle(found.key, true); return; }

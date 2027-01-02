@@ -274,8 +274,8 @@ export class PluginSignins {
       key, account,
       current: () => run.alive() && this.lives.isCurrent(source, key, life),
       withheld: () => { const now = this.lives.of(source, key); return run.alive() && now?.id === life ? now.withheld : undefined; },
-      read: async (file: string) => { const read = await on(() => keys.read(source, key, life, file)); if (!run.alive()) throw new StoreRevoked(key); return read; },
-      readNow: (file: string) => (run.alive() ? keys.readNow(source, key, life, file) : undefined),
+      read: async (file: string, lease?: Lease) => { const read = await on(() => keys.read(source, key, life, file, lease)); if (!run.alive()) throw new StoreRevoked(key); return read; },
+      readNow: (file: string, lease?: Lease) => (run.alive() ? keys.readNow(source, key, life, file, lease) : undefined),
       candidate: async () => { const found = await on(() => keys.candidate(source, key, life)); if (!run.alive()) throw new StoreRevoked(key); return found; },
       lease: (text: string) => (run.alive() ? keys.lease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined : undefined),
       verifyLease: (text: string) => (run.alive() ? keys.verifyLease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined : undefined),
@@ -284,7 +284,9 @@ export class PluginSignins {
       // turns false while its dispatched lease may still write.
       leaseState: (lease: Lease) => (!run.admits(lease) || !keys.leaseHolds(source, key, life, lease) ? "ended" as const : run.alive() ? "live" as const : "closing" as const),
       writeCandidate: (text: string, lease: Lease) => held(lease, () => keys.writeCandidate(source, key, life, text, lease)),
-      promote: (digest: string, verified: { account: string }, lease: Lease) => held(lease, () => keys.promote(source, key, life, digest, verified, lease)),
+      promote: (digest: string, verified: { account: string; outside?: "unverified" }, lease: Lease) => held(lease, () => keys.promote(source, key, life, digest, verified, lease)),
+      keepOutside: (digest: string, lease: Lease) => held(lease, () => keys.keepOutside(source, key, life, digest, lease)),
+      holdBoth: (digest: string, lease: Lease) => held(lease, () => keys.holdBoth(source, key, life, digest, lease)),
       reject: (digest: string, lease: Lease) => held(lease, () => keys.reject(source, key, life, digest, lease)),
       writeMeta: (text: string, lease: Lease) => held(lease, () => keys.writeMeta(source, key, life, text, lease)),
     });
@@ -486,14 +488,15 @@ export class PluginSignins {
   }
 
   /**
-   * Each store key's times as reminders read them (its sign-in's end), from its canonical file: a key held back for a
-   * renewal's check or another account's tokens too (its canonical file is still its own sign-in, Opus m4); none for a
-   * pair that doesn't match its key or that a crash left unfinished.
+   * Each store key's times as reminders read them (its sign-in's end), from its canonical file: a key held back only for a
+   * renewal's check too (its canonical file is still its own sign-in, Opus m4); none for any other key held back (another
+   * account's tokens, a pair that doesn't match, a crash's, two copies neither confirmed: round 1, Opus m5), whose own
+   * words already ask for a new sign-in.
    */
   times(key: Pick<AgentKey, "name" | "provider" | "value">): { endsAt?: number } | undefined {
     const def = this.defOfKey(key);
     const life = def && this.lives.of(def.facts.id, key.name);
-    if (!def || !life || life.state === "revoked" || life.withheld === "mismatch" || life.withheld === "incomplete") return undefined;
+    if (!def || !life || life.state === "revoked" || (life.withheld !== undefined && life.withheld !== "pending")) return undefined;
     const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
     try { return canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { return undefined; }
   }
