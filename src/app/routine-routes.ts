@@ -120,7 +120,12 @@ export function routineRoutes(deps: RoutineRoutesDeps): Router & { routes: reado
         const last = mine.reduce<number | undefined>((most, run) => Math.max(most ?? 0, run.createdAt), undefined);
         return { runs: mine.length, ...(last ? { lastRun: new Date(last).toISOString() } : {}) };
       };
-      const view = (routine: Routine) => ({ ...routines.view(houseName, routine), ...stats(routine), ...(routine.secrets.some((secret) => !eligible(secret).ok) ? { secretProblems: routine.secrets.flatMap((secret) => { const verdict = eligible(secret); return verdict.ok ? [] : [verdict.reason]; }) } : {}) });
+      // The secrets scouts may not use now, each with what to do (`secretProblems`) and by name (`unavailableSecrets`, in
+      // the same order): the owner's list names them short, the fix a step away.
+      const view = (routine: Routine) => {
+        const problems = routine.secrets.flatMap((secret) => { const verdict = eligible(secret); return verdict.ok ? [] : [{ secret, reason: verdict.reason }]; });
+        return { ...routines.view(houseName, routine), ...stats(routine), ...(problems.length ? { secretProblems: problems.map((each) => each.reason), unavailableSecrets: problems.map((each) => each.secret) } : {}) };
+      };
       const found = (routineName: string) => { const routine = routines.get(houseName, routineName); if (!routine) throw new NotFoundError(`no routine named ${routineName}`); return routine; };
 
       if (area === "scout-runs") {

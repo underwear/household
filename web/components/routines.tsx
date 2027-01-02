@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { parseParams, parseRoutineForm, renderTask, routineNetworkWords, slotsIn, slotWords, todayIn, type RoutineFields } from "../../src/core/routines";
 import { secretHostsWords } from "../../src/core/scouts";
@@ -121,14 +122,30 @@ export function RoutineList({ house, routines, start, edit, remove }: { house: W
           <Cell lines><span className="strong ellipsis">{routine.emoji ? `${routine.emoji} ` : ""}{routine.title}</span><span className="hint mono">{routine.name} · r{routine.revision}</span></Cell>
           <Cell label="Purpose" lines={!!routine.secretProblems}>
             <span className="ellipsis" title={routine.purpose}>{routine.purpose}</span>
-            {/* The owner's page names the secret and what to do (a bot is never told which). */}
-            {routine.secretProblems?.map((problem) => <span key={problem} className="hint danger">Needs attention: {problem}</span>)}
+            <SecretAttention routine={routine} />
           </Cell>
           <Cell label="Bots"><span className="ellipsis">{botNames(routine.bots, house.pets)}</span></Cell>
           <Cell label="Runs" lines><span>{routine.runs}</span><span className="hint">last: {lastRunWords(routine.lastRun)}</span></Cell>
         </ListRow>
       ))}
     </List>
+  );
+}
+
+/**
+ * What a routine needs before a run can start, on one line of the owner's list: the secrets scouts may not use now, by
+ * name (a bot is never told which); what to do about each a click away, so the row stays the height of its neighbours.
+ */
+export function SecretAttention({ routine }: { routine: Pick<RoutineView, "secretProblems" | "unavailableSecrets"> }) {
+  const problems = routine.secretProblems ?? [];
+  if (!problems.length) return null;
+  const names = routine.unavailableSecrets ?? [];
+  const what = names.length ? `${names.length === 1 ? "secret" : "secrets"} ${names.join(", ")}` : problems.length === 1 ? "a secret" : "secrets";
+  return (
+    <details className="attention">
+      <summary className="hint danger" title={problems.join("\n")}><ChevronRight size={14} aria-hidden className="field-help-chevron" /><span>Needs attention: {what}</span></summary>
+      {problems.map((problem) => <p key={problem} className="hint">{problem}</p>)}
+    </details>
   );
 }
 

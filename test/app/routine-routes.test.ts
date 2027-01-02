@@ -16,7 +16,7 @@ test("routines over the API: made (every enabled bot by default), read, edited a
   const f = await routesFixture();
   const made = await f.call("POST", "/api/houses/work/routines", form);
   expect(made.status).toBe(201);
-  expect(made.body).toMatchObject({ name: "bus-tickets", revision: 1, bots: [{ name: "assistant", current: true }, { name: "helper", current: true }], runs: 0, secretProblems: ["scouts may not use alsa"] });
+  expect(made.body).toMatchObject({ name: "bus-tickets", revision: 1, bots: [{ name: "assistant", current: true }, { name: "helper", current: true }], runs: 0, secretProblems: ["scouts may not use alsa"], unavailableSecrets: ["alsa"] });
   expect((await f.call("POST", "/api/houses/work/routines", { ...form, name: "x", extra: 1 })).status).toBe(400);
   expect((await f.call("PUT", "/api/houses/work/routines/bus-tickets", { ...form, title: "Buses", revision: 1 })).body).toMatchObject({ revision: 2, title: "Buses" });
   expect((await f.call("PUT", "/api/houses/work/routines/bus-tickets", { ...form, revision: 1 })).body.error).toContain("changed since");
@@ -25,6 +25,9 @@ test("routines over the API: made (every enabled bot by default), read, edited a
   expect((await f.call("POST", "/api/houses/work/routines/bus-tickets/start", { id: made.body.id, revision: 2, destination: "pet:assistant@c2", params: { date: "2027-01-02", when: "evening" } })).status).toBe(201);
   const renamed = await f.call("POST", "/api/houses/work/routines/bus-tickets/rename", { name: "buses" });
   expect(renamed.body).toMatchObject({ id: made.body.id, name: "buses", revision: 3, runs: 1 });
+  // Allowed now: nothing needs attention, by reason or by name.
+  expect(renamed.body.secretProblems).toBeUndefined();
+  expect(renamed.body.unavailableSecrets).toBeUndefined();
   expect((await f.call("GET", "/api/houses/work/routines/buses")).body).toMatchObject({ runs: 1, lastRun: expect.any(String) });
   expect((await f.call("DELETE", "/api/houses/work/routines/buses?revision=2")).status).toBe(400);
   expect((await f.call("DELETE", "/api/houses/work/routines/buses?revision=3")).status).toBe(200);

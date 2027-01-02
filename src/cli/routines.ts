@@ -40,7 +40,7 @@ export const ROUTINE_USAGE = `  house routine list <workspace>     its routines:
 
 export interface RoutineValues { json?: boolean; file?: string; "from-run"?: string; param?: string[]; "value-file"?: string[]; secret?: string; pet?: string; place?: string; placement?: string; cpus?: string; memory?: string }
 
-interface RoutineView extends RoutineFields { id: string; revision: number; bots: { name: string; current: boolean; state?: "current" | "disabled" | "replaced" }[]; runs: number; lastRun?: string; secretProblems?: string[] }
+interface RoutineView extends RoutineFields { id: string; revision: number; bots: { name: string; current: boolean; state?: "current" | "disabled" | "replaced" }[]; runs: number; lastRun?: string; secretProblems?: string[]; unavailableSecrets?: string[] }
 interface DraftView extends RoutineFields { id: string; bot: string; at: string; bots: string[]; from?: string; copied?: string[]; target: { name: string | null; revision: number; stale: boolean } | { new: string; stale: boolean } }
 interface Rendered { routine: { id: string; name: string; revision: number }; task: string; masked?: true; hidden?: number; network: RoutineFields["network"]; secrets: string[]; placement: string; secretProblems?: string[]; botProblem?: string; destination?: { bot: string; title: string; place: string; publicOrigin: string } | { problem: string } }
 
@@ -84,6 +84,16 @@ function number(flag: string, text: string): number {
   return value;
 }
 
+/**
+ * What a routine needs before a run can start, on its line of `house routine list`: the owner's own CLI names the
+ * secrets scouts may not use now (`house routine show` says what to do). A Household that lists no names says "a secret".
+ */
+function attention(r: RoutineView): string {
+  if (!r.secretProblems?.length) return "";
+  const names = r.unavailableSecrets ?? [];
+  return `  (needs attention: ${names.length ? `${names.length === 1 ? "secret" : "secrets"} ${names.map(inline).join(", ")}; house routine show says what to do` : "a secret"})`;
+}
+
 /** Runs one of these commands; false when `command` is not `routine`, or is it alone (its usage is shown). */
 export async function runRoutines(paths: Paths, command: string | undefined, args: string[], values: RoutineValues): Promise<boolean> {
   if (command !== "routine" && command !== "routines") return false;
@@ -97,7 +107,7 @@ export async function runRoutines(paths: Paths, command: string | undefined, arg
     const list = await api<RoutineView[]>(paths, "GET", `${base(h)}/routines`);
     return out(list, () => {
       if (!list.length) { say("no routines: house routine add, or Save as routine on a run"); return; }
-      for (const r of list) say(`${inline(r.name).padEnd(20)} ${inline(`${r.emoji ? `${r.emoji} ` : ""}${r.title}`)}  r${r.revision}  bots: ${r.bots.map((b) => `${inline(b.name)}${b.current ? "" : b.state === "disabled" ? " (turned off)" : " (replaced since)"}`).join(", ") || "none"}  runs: ${r.runs}${r.secretProblems ? "  (needs attention: a secret)" : ""}`);
+      for (const r of list) say(`${inline(r.name).padEnd(20)} ${inline(`${r.emoji ? `${r.emoji} ` : ""}${r.title}`)}  r${r.revision}  bots: ${r.bots.map((b) => `${inline(b.name)}${b.current ? "" : b.state === "disabled" ? " (turned off)" : " (replaced since)"}`).join(", ") || "none"}  runs: ${r.runs}${attention(r)}`);
     });
   }
   if (verb === "show" && name && !rest.length) {

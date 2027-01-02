@@ -118,13 +118,22 @@ test("I: the review shows a changed choice list as changed, each choice quoted",
   expect(review).toContain('now: when: one of: "A, B", "C"');
 });
 
-test("QA m1, m2: the routines list names a secret that needs attention, with what to do (the owner's page), and says the last run as Household writes moments", async () => {
-  const { RoutineList } = await import("./components/routines");
+test("QA m1, m2: the routines list names a secret that needs attention on one line, with what to do under it (the owner's page), and says the last run as Household writes moments", async () => {
+  const { RoutineList, SecretAttention } = await import("./components/routines");
   const { momentWords } = await import("../src/core/when");
-  const routine: RoutineView = { ...(current as unknown as RoutineView), runs: 2, lastRun: "2027-01-01T18:18:22.936Z", secretProblems: ["scouts may not use bus-key: allow it in Secrets → Scouts may use (house secret scouts work bus-key on)"] };
-  const html = strip(renderToStaticMarkup(<RoutineList house={house} routines={[routine]} start={() => {}} edit={() => {}} remove={() => {}} />));
-  expect(html).toContain("Needs attention: scouts may not use bus-key: allow it in Secrets → Scouts may use (house secret scouts work bus-key on)");
+  const fix = "scouts may not use bus-key: allow it in Secrets → Scouts may use (house secret scouts work bus-key on)";
+  const routine: RoutineView = { ...(current as unknown as RoutineView), runs: 2, lastRun: "2027-01-01T18:18:22.936Z", secretProblems: [fix], unavailableSecrets: ["bus-key"] };
+  const markup = renderToStaticMarkup(<RoutineList house={house} routines={[routine]} start={() => {}} edit={() => {}} remove={() => {}} />);
+  const html = strip(markup);
+  // One line naming it (a fold, closed), the fix inside it.
+  expect(markup).toMatch(/<details class="attention"><summary[^>]*>.*Needs attention: secret bus-key<\/span><\/summary><p class="hint">scouts may not use bus-key: allow it/);
+  expect(html).toContain(fix);
   expect(html).not.toContain("needs attention: a secret");
+  const two = strip(renderToStaticMarkup(<SecretAttention routine={{ secretProblems: [fix, "rail-key is no secret of this workspace"], unavailableSecrets: ["bus-key", "rail-key"] }} />));
+  expect(two).toContain("Needs attention: secrets bus-key, rail-key");
+  // From a Household that names none: said as a secret, the fix still under it.
+  expect(strip(renderToStaticMarkup(<SecretAttention routine={{ secretProblems: [fix] }} />))).toContain("Needs attention: a secret");
+  expect(renderToStaticMarkup(<SecretAttention routine={{}} />)).toBe("");
   expect(html).toContain(`last: ${momentWords("2027-01-01T18:18:22.936Z")}`);
   expect(strip(renderToStaticMarkup(<RoutineList house={house} routines={[{ ...routine, lastRun: undefined, secretProblems: undefined }]} start={() => {}} edit={() => {}} remove={() => {}} />))).toContain("last: never");
 });

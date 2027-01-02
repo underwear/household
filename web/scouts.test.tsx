@@ -232,3 +232,22 @@ test("QA F2, m5: recent runs are the newest first (the API lists oldest first), 
   const busy = renderToStaticMarkup(<ScoutsPage {...props} initial={view({ runs: [run({ status: "running", outcome: undefined, fromRoutine: { id: "rt-1", name: "bus-ticket", revision: 3 } })] })} />);
   expect(busy).toContain("Working · routine bus-ticket r3");
 });
+
+test("the scout report dialog shows a report as it is written: its channel's HTML drawn from the allowlist (links kept, no markup from the text), plain text as written, never read as Markdown", async () => {
+  const { ScoutReport } = await import("./components/scouts");
+  const html = renderToStaticMarkup(<ScoutReport run={{ report: '<b>Three buses</b>\n• 08:15 · <a href="https://tickets.example.com/t/1">book</a>\nUse <code>A&amp;B</code>; **not markdown** <img src=x onerror=alert(1)>', reportFormat: "html" }} />);
+  expect(html).toContain("<strong>Three buses</strong>");
+  expect(html).toContain('href="https://tickets.example.com/t/1"');
+  expect(html).toContain("<code>A&amp;B</code>");
+  expect(html).toContain("**not markdown**");
+  // A tag off the allowlist is text as written, never an element.
+  expect(html).not.toContain("<img");
+  expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+  // Its line breaks stay (the channel's markup writes them as newlines).
+  expect(html).toContain('class="chat-rich chat-lines"');
+  const plain = renderToStaticMarkup(<ScoutReport run={{ report: "Plain: **stars stay**, <b>tags stay</b>\n- line two" }} />);
+  expect(plain).toContain('class="chat-plain"');
+  expect(plain).toContain("**stars stay**, &lt;b&gt;tags stay&lt;/b&gt;\n- line two");
+  expect(plain).not.toContain("<strong>");
+  expect(plain).not.toContain("<li>");
+});

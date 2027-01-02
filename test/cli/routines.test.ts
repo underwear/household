@@ -171,3 +171,22 @@ test("QA m2: show says a routine's last run as Household writes moments (date, t
   expect(said[0]).toBe(`# routine find, revision 1 (${routine.id}); runs: 1, last ${momentWords(at)}`);
   expect(said[0]).toMatch(/last \d{1,2} Jan 2027, \d{2}:\d{2} UTC/);
 });
+
+test("QA m1: house routine list names the secrets a routine needs (the owner's CLI), show says what to do; nothing said once allowed", async () => {
+  const { f, paths, said, dir } = await both();
+  const file = join(dir, "bus.yaml");
+  writeFileSync(file, "name: bus-tickets\ntitle: Bus tickets\npurpose: Find bus tickets.\ntask: Find buses for {date}.\nparams:\n  date: { type: date, from: 0, to: 30 }\nnetwork: open\nsecrets: [alsa]\nbots: [assistant]\n");
+  await runRoutines(paths, "routine", ["add", "work"], { file });
+  said.length = 0;
+  await runRoutines(paths, "routine", ["list", "work"], {});
+  expect(said).toHaveLength(1);
+  expect(said[0]).toEndWith("runs: 0  (needs attention: secret alsa; house routine show says what to do)");
+  expect(said[0]).not.toContain("a secret");
+  said.length = 0;
+  await runRoutines(paths, "routine", ["show", "work", "bus-tickets"], {});
+  expect(said).toContain("# needs attention: scouts may not use alsa");
+  f.allowed.add("alsa");
+  said.length = 0;
+  await runRoutines(paths, "routine", ["list", "work"], {});
+  expect(said[0]).toEndWith("runs: 0");
+});

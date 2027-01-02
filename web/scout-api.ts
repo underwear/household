@@ -98,14 +98,14 @@ export type RoutineSlot = import("../src/core/routines").Slot;
 /** A routine's fields as the owner writes them (`POST`/`PUT …/routines`); `bots` by name, none: every enabled bot. */
 export type RoutineForm = import("../src/core/routines").RoutineForm;
 /** A routine as the owner's views show it: its fields, its bots (each still the one listed), its runs. */
-export interface RoutineView extends Omit<RoutineForm, "bots"> { id: string; revision: number; bots: { name: string; current: boolean; state?: "current" | "disabled" | "replaced" }[]; createdAt: string; updatedAt: string; runs: number; lastRun?: string; secretProblems?: string[] }
+export interface RoutineView extends Omit<RoutineForm, "bots"> { id: string; revision: number; bots: { name: string; current: boolean; state?: "current" | "disabled" | "replaced" }[]; createdAt: string; updatedAt: string; runs: number; lastRun?: string; secretProblems?: string[]; unavailableSecrets?: string[] }
 /** A bot's proposal, waiting for the owner's Save. */
 export interface RoutineDraftView extends Omit<RoutineForm, "bots"> {
   id: string; bot: string; at: string; bots: string[]; from?: string; copied?: string[];
   /** Who it would list, by incarnation against the routine now: kept, added, a new bot under a listed name, replaced and kept off; and who it takes off. */
   members?: { name: string; state: "kept" | "added" | "returning" | "off" | "disabled" }[]; removed?: string[];
   /** The routine it would change, as it is now. */
-  current?: Omit<RoutineView, "runs" | "lastRun" | "secretProblems">;
+  current?: Omit<RoutineView, "runs" | "lastRun" | "secretProblems" | "unavailableSecrets">;
   target: { id?: string; name: string | null; revision: number; stale: boolean } | { new: string; stale: boolean };
 }
 /** A routine rendered for the owner's own start: the request the server would make with these slot values. */
