@@ -156,9 +156,13 @@ const DROPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfe
  */
 export function startInterceptor(options: InterceptorOptions): Interceptor {
   const sessions = new Map<number, InterceptSession>();
-  /** Waits for `renewals` to settle, or for `hold` to be called off, never past the hold's bound; calls it off after. */
-  const held = async (renewals: Promise<void>[], hold: AbortController) => {
-    const timer = setTimeout(() => hold.abort(), options.holdMs ?? HOLD_MS);
+  /**
+   * Waits for `renewals` to settle, or for `hold` to be called off, never past the request's one hold bound (`budget`: set
+   * at its first hold, shared by every hold of the request, a key's and a secret's alike: round 1, GPT M6); calls it off after.
+   */
+  const held = async (renewals: Promise<void>[], hold: AbortController, budget: { until?: number }) => {
+    budget.until ??= Date.now() + (options.holdMs ?? HOLD_MS);
+    const timer = setTimeout(() => hold.abort(), Math.max(0, budget.until - Date.now()));
     try { await Promise.race([Promise.all(renewals), new Promise<void>((done) => hold.signal.addEventListener("abort", () => done(), { once: true }))]); }
     finally { clearTimeout(timer); hold.abort(); }
   };
@@ -174,6 +178,8 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
       if (!session) return new Response("unknown tunnel\n", { status: 421 });
       const url = new URL(request.url);
       let swapped = false;
+      /** The request's one hold bound, whatever it waits for (`held`). */
+      const budget: { until?: number } = {};
       /** Whether the pet's key (not an owner's secret) goes on this request: what the meter is about. */
       let keyed = false;
       const log = (status: number, reason?: string) =>
@@ -247,7 +253,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             let latest = first;
             const renewals = first.flatMap(({ credential, outlook }) => (lacking.includes(credential) && "renewal" in outlook && outlook.renewal ? [outlook.renewal] : []));
             if (renewals.length > 0) {
-              await held(renewals, hold);
+              await held(renewals, hold, budget);
               secrets = read();
               // Asked again after the hold (without waiting): a source turned off, or a sign-in that ended, meanwhile is
               // refused; a copy that is not current is as none, never a token that came late from elsewhere.
@@ -297,7 +303,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             if ("ended" in outlook) { hold.abort(); return ended(outlook); }
             value = outlook.none ? undefined : options.readSecret(credential.secret);
             if (value === undefined && outlook.renewal) {
-              await held([outlook.renewal], hold);
+              await held([outlook.renewal], hold, budget);
               const after = options.tokenComing?.(credential.secret, hold.signal, credential.binding) ?? {};
               if ("ended" in after) return ended(after);
               value = after.none ? undefined : options.readSecret(credential.secret);

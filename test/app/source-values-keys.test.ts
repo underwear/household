@@ -779,6 +779,8 @@ test("P6.8b r4 M1: a renewal whose source stopped waiting for its value ('publis
   bound.abort();
   await tick();
   expect(lateOver).toBe(true);
+  // The last waiter gone, no record is left behind (round 1, GPT minor).
+  expect((k.values as unknown as { keyRenewals: Map<string, unknown> }).keyRenewals.has("claude")).toBe(false);
   // A renewal that settles plainly (its outcome, no value to come) lets its requests go at once, as before.
   const plain = Promise.withResolvers<void | "publishing">();
   k.out().renewing(k.at(), plain.promise);
@@ -788,5 +790,61 @@ test("P6.8b r4 M1: a renewal whose source stopped waiting for its value ('publis
   plain.resolve();
   await tick();
   expect(plainOver).toBe(true);
+  k.values.stop();
+});
+
+test("round 1 (Opus M2, GPT M4): 'publishing' follows the renewal's current generation: a reload committed during the renewal still keeps a held request waiting for its own bound; a later plain settle lets it go (Opus m4)", async () => {
+  const claudeKey = { name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" };
+  const claudeUse = keyUse(claudeCodeTmux, claudeKey.provider, claudeKey.value);
+  if ("problem" in claudeUse) throw new Error(claudeUse.problem);
+  const claudePet: PlacedPet = { house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: claudeUse, model: "opus" };
+  const outs: SourceOut[] = [];
+  let ref!: KeyRef;
+  const values = new SourceValues({
+    directory: tempDir(), sources: () => [], mark: () => {}, log: { info: () => {}, warn: () => {}, error: () => {} },
+    keySources: [{ id: "claude-signin", keep: (_generation, refs, given) => { outs.push(given); ref = refs[0]!; if (outs.length === 1) given.publish({ ...ref, rev: 1 } as KeyRef, "sk-ant-oat01-token-1"); }, stop: () => {} }],
+    keyLives: { stored: (id) => id === "claude-signin", life: () => "L1", current: (_s, _k, given) => given === "L1", publishable: (_s, _k, given, at) => given === "L1" && at === 1, holds: () => true, checking: () => false },
+  });
+  (await stageSignins(values, [claudePet], [claudeKey])).commit();
+  await tick();
+  const at = () => ({ ...ref, rev: 1 } as KeyRef);
+  outs[0]!.withdraw(at());
+  const renewal = Promise.withResolvers<void | "publishing">();
+  outs[0]!.renewing(at(), renewal.promise);
+  // A reload commits while the renewal is under way: the renewal moves into its successor.
+  (await stageSignins(values, [claudePet], [claudeKey])).commit();
+  await tick();
+  const held = values.outlook(keySecret("claude"), new AbortController().signal) as { renewal?: Promise<void> };
+  expect(held.renewal).toBeDefined();
+  let over = false;
+  void held.renewal!.then(() => { over = true; });
+  renewal.resolve("publishing");
+  await tick();
+  expect(over).toBe(false);
+  // Another renewal of the generation in force that settles plainly has its outcome: the held request hears it at once.
+  const plain = Promise.withResolvers<void | "publishing">();
+  outs.at(-1)!.renewing(at(), plain.promise);
+  plain.resolve();
+  await tick();
+  expect(over).toBe(true);
+  values.stop();
+});
+
+test("round 1 (Opus m4): a renewal of the generation in force that settles plainly after another's 'publishing' has its outcome: a held request hears it at once", async () => {
+  const k = await storedKey();
+  k.out().withdraw(k.at());
+  const first = Promise.withResolvers<void | "publishing">();
+  const second = Promise.withResolvers<void | "publishing">();
+  k.out().renewing(k.at(), first.promise);
+  k.out().renewing(k.at(), second.promise);
+  const held = k.values.outlook(keySecret("claude"), new AbortController().signal) as { renewal?: Promise<void> };
+  let over = false;
+  void held.renewal!.then(() => { over = true; });
+  first.resolve("publishing");
+  await tick();
+  expect(over).toBe(false);
+  second.resolve();
+  await tick();
+  expect(over).toBe(true);
   k.values.stop();
 });

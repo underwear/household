@@ -657,10 +657,16 @@ export class SourceValues {
       renewal.underway.set(underway, stage);
       delete renewal.publishing;
       const over = (publishing: boolean) => {
+        // The generation it belongs to now: a reload's commit moves a renewal under way into its successor (round 1, M2).
+        const of = renewal.underway.get(underway);
         if (!renewal.underway.delete(underway) || this.keyRenewals.get(key) !== renewal) return;
         // Its source stopped waiting for its value while that may still come (P6.8b r4 M1): the requests already waiting
-        // keep their own bound for it; none more waits (no renewal under way), and a stop no longer waits for it.
-        if (publishing && stage.state === "live") renewal.publishing = true;
+        // keep their own bound for it; none more waits (no renewal under way), and a stop no longer waits for it. One of
+        // the generation in force that settles plainly has its outcome: nothing more to wait for (Opus m4).
+        if (of?.state === "live") {
+          if (publishing) renewal.publishing = true;
+          else delete renewal.publishing;
+        }
         this.settleKey(key);
         if (!this.keysUnderway()) this.hushed();
       };
@@ -851,7 +857,13 @@ export class SourceValues {
     return {
       ...none,
       renewal: new Promise<void>((done) => {
-        const finish = () => { renewal.waiting.delete(finish); signal?.removeEventListener("abort", finish); done(); };
+        const finish = () => {
+          renewal.waiting.delete(finish);
+          signal?.removeEventListener("abort", finish);
+          // The last request waiting for a value being published gone: its record with it (none under way any more).
+          if (renewal.waiting.size === 0 && renewal.underway.size === 0 && this.keyRenewals.get(key) === renewal) this.keyRenewals.delete(key);
+          done();
+        };
         renewal.waiting.add(finish);
         signal?.addEventListener("abort", finish, { once: true });
       }),
