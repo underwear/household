@@ -342,17 +342,14 @@ function fakePackages() {
   write("playwright-core/index.js", `const seen = process.env.PLAYWRIGHT_BROWSERS_PATH;
 globalThis.launched ??= [];
 // FAKE_LAUNCH: how Chromium's launches fail. "reject" (the real launchers' promise) or "throw": one with the sandbox on
-// fails as a guest without a usable sandbox has it, its first line quoting what it was given (a marker); "all": that,
-// and one without the sandbox fails too (its browser missing); "other": one with the sandbox on fails for another
-// reason (a timeout; its command line, which names sandbox flags, in its browser logs).
+// fails with FAKE_ERROR, by default as Playwright says a guest without a usable sandbox fails (its first line quoting
+// what it was given, a marker); "all": that, and one without the sandbox fails too (its browser missing).
 const MARKER = "synthetic_session_7731";
+const SANDBOX_FAILED = "browserType.launch: Target page, context or browser has been closed (" + MARKER + ")\\nBrowser logs:\\n\\nChromium sandboxing failed!\\n================================\\nTo avoid the sandboxing issue, do either of the following:\\n================================\\nCall log:\\n  - <launching> /browsers/chromium --proxy-server=http://host.microsandbox.internal:3128 --user-data-dir=/tmp/profile\\n  - [pid=12][err] [12:12:0101/000000.000000:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! Update your kernel";
 const outcome = (name, options, value) => {
   const mode = process.env.FAKE_LAUNCH, sandboxed = !!(options && options.chromiumSandbox);
   if (name !== "chromium" || !mode || (!sandboxed && mode !== "all")) return value;
-  const message = !sandboxed ? "browserType.launch: Executable doesn't exist"
-    : mode === "other" ? "browserType.launch: Timeout 30000ms exceeded (" + MARKER + ")\\nBrowser logs:\\n<launching> /browsers/chromium --disable-setuid-sandbox --no-zygote"
-    : "browserType.launch: Target page, context or browser has been closed (" + MARKER + ")\\nNo usable sandbox!";
-  const error = new Error(message);
+  const error = new Error(!sandboxed ? "browserType.launch: Executable doesn't exist" : process.env.FAKE_ERROR || SANDBOX_FAILED);
   if (mode === "throw") throw error;
   return Promise.reject(error);
 };
@@ -433,12 +430,12 @@ test("Chromium's sandbox: a launch that fails as the sandbox failing is said on 
 (async () => {
   const first = await chromium.launch({ headless: true });
   const persistent = await chromium.launchPersistentContext("/work/profile", {});
-  const own = await Promise.resolve().then(() => chromium.launch({ chromiumSandbox: true })).catch((error) => "refused: " + error.message.split("\\n")[1]);
+  const own = await Promise.resolve().then(() => chromium.launch({ chromiumSandbox: true })).catch((error) => "refused: " + error.message.split("\\n")[3]);
   const other = await firefox.launch();
   console.log(JSON.stringify({ first, persistent, own, other, launched: globalThis.launched }));
 })();`;
   const expected = {
-    first: "browser", persistent: "context", own: "refused: No usable sandbox!", other: "browser",
+    first: "browser", persistent: "context", own: "refused: Chromium sandboxing failed!", other: "browser",
     launched: [
       ["chromium.launch", { headless: true, chromiumSandbox: true }],
       ["chromium.launch", { headless: true, chromiumSandbox: false }],
@@ -461,19 +458,27 @@ test("Chromium's sandbox: a launch that fails as the sandbox failing is said on 
   console.log(JSON.stringify({ error, again, launched: globalThis.launched }));
 })();`, { FAKE_LAUNCH: "all" }, RETRYING + RETRYING);
   expect(missing).toEqual({ error: "browserType.launch: Executable doesn't exist", again: "browserType.launch: Executable doesn't exist", launched: [["chromium.launch", { chromiumSandbox: true }], ["chromium.launch", { chromiumSandbox: false }], ["chromium.launch", { chromiumSandbox: true }], ["chromium.launch", { chromiumSandbox: false }]] });
-  // Any other failure (a timeout, a server that could not listen once its browser started) is passed on as it is:
-  // never retried, nothing said, the sandbox kept for the next launch. Sandbox flags on its command line are not it.
-  const other = inScoutVm(shimDir, tools, `const { chromium } = require("playwright");
+  // Any other failure is passed on as it is: never retried, nothing said, the sandbox kept for the next launch. Not a
+  // word elsewhere in the error: the command line in both forms (the proxy's host among its flags), an option's value
+  // quoted on the first line, the browser's other stderr, a listener's error, a timeout.
+  const untried = (error: string, stderr = "") => inScoutVm(shimDir, tools, `const { chromium } = require("playwright");
 (async () => {
   const error = await chromium.launch({ timeout: 30000 }).then(() => "started", (error) => error.message);
-  const server = await chromium.launchServer({ port: -1 }).then(() => "started", (error) => error.message.split("\\n")[0]);
-  console.log(JSON.stringify({ error, server, launched: globalThis.launched }));
-})();`, { FAKE_LAUNCH: "other" });
-  expect(other).toEqual({
-    error: "browserType.launch: Timeout 30000ms exceeded (synthetic_session_7731)\nBrowser logs:\n<launching> /browsers/chromium --disable-setuid-sandbox --no-zygote",
-    server: "browserType.launch: Timeout 30000ms exceeded (synthetic_session_7731)",
-    launched: [["chromium.launch", { timeout: 30000, chromiumSandbox: true }], ["chromium.launchServer", { port: -1, chromiumSandbox: true }]],
-  });
+  console.log(JSON.stringify({ error, launched: globalThis.launched }));
+})();`, { FAKE_LAUNCH: "reject", FAKE_ERROR: error }, stderr);
+  for (const error of [
+    "browserType.launch: Browser closed.\nCall log:\n  - <launching> /browsers/chromium --proxy-server=http://host.microsandbox.internal:3128 --disable-setuid-sandbox --no-zygote\n  - <launched> pid=12\n  - [pid=12][err] [12:12:0101/000000.000000:ERROR:bus.cc(407)] Failed to connect to the bus\n  - [pid=12] <process did exit: exitCode=1, signal=null>",
+    "browserType.launch: Browser closed.\nBrowser logs:\n<launching> /browsers/chromium --proxy-server=http://host.microsandbox.internal:3128\n[pid=12][out] No usable sandbox!",
+    "Error reading storage state from Chromium sandboxing failed! [pid=1][err] No usable sandbox! (" + "synthetic_session_7731)",
+    "browserType.launch: getaddrinfo ENOTFOUND sandbox.invalid",
+    "browserType.launch: Timeout 30000ms exceeded.\nCall log:\n  - <launching> /browsers/chromium --no-zygote",
+  ]) expect(untried(error)).toEqual({ error, launched: [["chromium.launch", { timeout: 30000, chromiumSandbox: true }]] });
+  // A server is never retried, even on the sandbox failing: its browser starts before it listens, so a failure can
+  // come after one was started, with no handle to close it.
+  expect(inScoutVm(shimDir, tools, `const { chromium } = require("playwright");
+chromium.launchServer({ port: 9222 }).then(() => console.log("{}"), (error) => console.log(JSON.stringify({ rewrite: error.message.includes("Chromium sandboxing failed!"), launched: globalThis.launched })));`, { FAKE_LAUNCH: "reject" })).toEqual({ rewrite: true, launched: [["chromium.launchServer", { port: 9222, chromiumSandbox: true }]] });
+  // Chromium's own diagnostic on a line of its stderr, without Playwright's rewrite: retried.
+  expect(untried("browserType.launch: Browser closed.\nCall log:\n  - <launching> /browsers/chromium\n  - [pid=12][err] [12:12:0101/000000.000000:FATAL:zygote_host_impl_linux.cc(128)] Check failed: .", RETRYING + STARTED).launched).toEqual([["chromium.launch", { timeout: 30000, chromiumSandbox: true }], ["chromium.launch", { timeout: 30000, chromiumSandbox: false }]]);
 });
 
 test("every way into Playwright gets the defaults: its subpaths (playwright/test, package.json, lib/*) through the shim, the test runner's browsers patched too", () => {

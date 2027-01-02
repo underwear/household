@@ -544,14 +544,19 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   adds isolation between pages and the rest of the agent's work inside the guest; the host boundary is still the
   microVM alone (a renderer escape lands as the agent's user, which the scout's own agent already is, untrusted by
   design with sudo in its VM, and the proxy and gateway hold for both). Because Household doesn't control the guest
-  kernel, a launch the shim made with the sandbox on that fails as the sandbox failing (Chromium's own words in the
-  browser logs Playwright's error carries: sandbox, zygote, setuid, namespace; the `<launching>` command line apart) is
-  retried once without it, with a note on stderr in fixed words (the error can quote what the launch was given, a
-  storage state say, so it is never repeated), and only a retry that starts turns it off for the process's later
-  launches: a guest that loses the sandbox degrades to the old default instead of failing every scout. Any other
-  failure (a timeout, a bad option, a server that could not listen after its browser started) is passed on untried,
-  so nothing is launched twice for it. A launch that chose `chromiumSandbox` itself is never retried, and only
-  Chromium gets the option. `tools.sh --check` opens a
+  kernel, a launch the shim made with the sandbox on that fails as the sandbox failing is retried once without it,
+  with a note on stderr in fixed words (the error can quote what the launch was given, a storage state say, so it is
+  never repeated), and only a retry that starts turns it off for the process's later launches: a guest that loses the
+  sandbox degrades to the old default instead of failing every scout. The test is narrow: Playwright's own rewrite
+  ("Chromium sandboxing failed!" on a line of its own, which it writes when the browser log says "No usable sandbox!"
+  or names the sandbox's crbug entries), or Chromium's own diagnostic ("No usable sandbox!", "Failed to move to new
+  namespace", a zygote or sandbox FATAL line) on a line of the browser's stderr as Playwright quotes it (`[pid=N][err]`,
+  bare or as a call-log bullet). Never a word elsewhere: the command line in either `<launching>` form (the proxy's
+  host `host.microsandbox.internal` is among its flags), an option's value, a timeout, a listener's error. Anything
+  else is passed on untried, and a server (`launchServer`) is never retried at all: its browser starts before it
+  listens, so a failure can come after one was started, with no handle to close it. A launch that failed in an
+  unfamiliar way needs its own `chromiumSandbox: false`; QA saw sandboxed launches work on both harnesses. A launch
+  that chose `chromiumSandbox` itself is never retried, and only Chromium gets the option. `tools.sh --check` opens a
   page with no `PLAYWRIGHT_BROWSERS_PATH` and an empty home too. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
   `playwright/`, then `browsers.lock` from the new playwright-core's `browsers.json` and download paths, each archive
   hashed) and keep `tools.sh` and `test/scripts/scout-image.test.ts` in step.

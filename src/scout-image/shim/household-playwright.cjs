@@ -8,8 +8,9 @@
 //  - every launch of a browser goes through Household's proxy for http:// and https:// alike, with the proxy's
 //    credentials from HTTPS_PROXY/HTTP_PROXY (Chromium takes none from the environment), unless it names its own proxy;
 //  - Chromium keeps its own sandbox on (Playwright's default is off), unless a launch turns it off: QA saw it start with
-//    the sandbox inside the scout's guest on both harnesses. Should a launch fail as the sandbox failing all the same,
-//    the shim says so on stderr (fixed words, where the scout sees it) and launches once more without it; once that
+//    the sandbox inside the scout's guest on both harnesses. Should a launch (never a server's) fail as the sandbox
+//    failing all the same (Playwright's "Chromium sandboxing failed!", or Chromium's own diagnostic in its stderr), the
+//    shim says so on stderr (fixed words, where the scout sees it) and launches once more without it; once that
 //    starts, the process's later launches go without it too. No scout breaks on it, and the microVM stays the boundary
 //    (contributing/architecture.md, "Standard scout images").
 // A launch's own options always win: these are defaults only. They are set on Playwright's browser types themselves
@@ -49,16 +50,25 @@ function withDefaults(options, env) {
   return out;
 }
 
-/** Lines of Chromium's own words when its sandbox cannot start ("No usable sandbox!", its zygote, setuid helper, namespaces). */
-const SANDBOX_WORDS = /sandbox|zygote|setuid|namespace/i;
+/** Playwright's own rewrite of a Chromium launch whose sandbox failed (its browser log said so), on a line of its own. */
+const SANDBOX_REWRITE = "Chromium sandboxing failed!";
+/** A line of the browser's own stderr as Playwright quotes it (browser logs, or its call log's `  - ` bullet). */
+const BROWSER_ERR = /^(?:- )?\[pid=\d+\]\[err\] (.*)$/;
+/** Chromium's own diagnostics when its sandbox cannot start: its words, its zygote's or its sandbox's FATAL line. */
+const SANDBOX_DIAGNOSTIC = /No usable sandbox!|Failed to move to new namespace|:FATAL:(?:zygote|[a-z_]*sandbox)[a-z_]*\.cc\(/;
 /**
- * Whether a failed launch reads as Chromium's sandbox failing: its words in the error, whose browser logs Playwright
- * adds, the command line it launched (`<launching> …`) apart. Anything else (a timeout, a bad option, a server that
- * could not listen after its browser started) is the launch's own failure, never retried.
+ * Whether a failed launch is Chromium's sandbox failing: Playwright's own rewrite of it, or Chromium's own diagnostic
+ * on a line of the browser's stderr. Never a word elsewhere in the error: the command line it launched (both
+ * `<launching>` forms, with the proxy's host among its flags), what the launch was given (an option's value), a
+ * timeout, a listener's error. Anything else is the launch's own failure, passed on untried.
  */
 function sandboxFailure(error) {
   const text = String((error && error.message) || error);
-  return text.split("\n").some((line) => !line.trimStart().startsWith("<launching>") && SANDBOX_WORDS.test(line));
+  return text.split("\n").some((line) => {
+    if (line.trim() === SANDBOX_REWRITE) return true;
+    const quoted = BROWSER_ERR.exec(line.trim());
+    return !!quoted && SANDBOX_DIAGNOSTIC.test(quoted[1]);
+  });
 }
 /** Fixed words only: a launch's error can quote what the launch was given (a storage state, say), never repeated. */
 const RETRYING = "household-playwright: Chromium did not start with its sandbox on; starting it again with the sandbox off. The scout's VM stays the boundary.\n";
@@ -68,9 +78,10 @@ const STARTED = "household-playwright: Chromium started with its sandbox off; th
  * Chromium's launch `original` with the sandbox on, unless the launch chose (`chosen`). Should it fail as the sandbox
  * failing, it is said on stderr (fixed words) and made once more without it; only a launch that then starts turns the
  * sandbox off for the process's later ones (`sandbox.off`). The retry's own error, if it fails too, is the caller's;
- * any other failure is passed on as it is, untried. A launch's own choice is never retried.
+ * any other failure is passed on as it is, untried. A launch's own choice is never retried, nor a server's (`retry`
+ * false: its browser starts before it listens, so a failure can come after one was started, with no handle to it).
  */
-function withSandbox(original, self, args, at, chosen, sandbox, stderr) {
+function withSandbox(original, self, args, at, chosen, sandbox, stderr, retry) {
   if (chosen) return original.apply(self, args);
   const unsandboxed = () => {
     const again = args.slice();
@@ -84,7 +95,7 @@ function withSandbox(original, self, args, at, chosen, sandbox, stderr) {
     return value;
   };
   const failed = (error) => {
-    if (!sandboxFailure(error)) throw error;
+    if (!retry || !sandboxFailure(error)) throw error;
     stderr.write(RETRYING);
     const retried = unsandboxed();
     return retried && typeof retried.then === "function" ? retried.then(started) : started(retried);
@@ -113,7 +124,7 @@ function patchType(type, env, chromium, stderr) {
       // Only Chromium has this sandbox: a class shared by the browser types asks each instance which it is.
       const isChromium = this === chromium || (!!this && typeof this.name === "function" && this.name() === "chromium");
       if (!isChromium) return original.apply(this, args);
-      return withSandbox(original, this, args, at, args[at].chromiumSandbox !== undefined, sandbox, stderr);
+      return withSandbox(original, this, args, at, args[at].chromiumSandbox !== undefined, sandbox, stderr, name !== "launchServer");
     };
     patched[PATCHED] = true;
     target[name] = patched;
