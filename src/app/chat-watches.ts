@@ -16,6 +16,11 @@ const KEPT_MS = 5 * 60_000;
 /** How many lists are kept at once (the oldest goes for a new one), and how many chats one shows. */
 const MAX_WATCHES = 8;
 const MAX_LISTED = 50;
+/**
+ * At a stop, the most it waits for the watches that ended to be let go (their last confirmation to the messenger among
+ * it: Telegram's takes 5 s at most) before the plugins stop: past it, a confirmation still on its way is given up.
+ */
+export const STOP_SETTLE_MS = 6_000;
 
 /**
  * Where a list's chats come from, and whether it goes on: `watching`, its own reads of the bot's updates (nothing
@@ -62,6 +67,8 @@ export interface ChatWatchDeps {
   releaseCapMs?: number;
   /** How often what nobody asks about is swept (tests: shorter). */
   sweepMs?: number;
+  /** The most a stop waits for ended watches to be let go (`STOP_SETTLE_MS` unless given: a test's). */
+  stopSettleMs?: number;
 }
 
 /** A bot to list the chats of: its token (kept only while it is read), its bot (`channelBotKey`), its messenger, how its kind watches one. */
@@ -100,6 +107,14 @@ interface Watch {
  */
 export class ChatWatches {
   private readonly watches = new Map<string, Watch>();
+  /**
+   * Each watch that reads, from its first read until its bot goes (its reads let go by their transport, or the cap),
+   * whether it is still listed or already ended (a form's close, a sweep): a stop waits for them, bounded
+   * (`STOP_SETTLE_MS`), so a last confirmation still on its way reaches the messenger while its plugin still runs.
+   */
+  private readonly releasing = new Set<Promise<void>>();
+  /** A stop began: no list starts any more. */
+  private closing = false;
   private readonly now: () => number;
   private readonly sweeper: ReturnType<typeof setInterval>;
 
@@ -116,6 +131,8 @@ export class ChatWatches {
    * must run (not yet: refused, never watched meanwhile).
    */
   async start(house: string, { token, bot, platform, watcher }: WatchedBot, configured = false): Promise<string> {
+    const stopping = () => new HouseholdError("Household is stopping: ask for the list again once it has started");
+    if (this.closing) throw stopping();
     await this.sweep();
     const live = this.deps.live(house, bot) !== undefined;
     if (configured && !live) throw new HouseholdError("this bot's channel is not running yet (Household has not applied it): wait for it to run, then ask again");
@@ -124,6 +141,8 @@ export class ChatWatches {
     const watch: Watch = { house, token, bot, platform, abort: new AbortController(), running: Promise.resolve(), status: live ? "live" : "watching", chats: [], at: this.now() };
     if (!live) {
       const release = await this.deps.reservations.take(bot, { kind: "watch", stop: (why) => void this.halt(watch, why) });
+      // A stop that began while it waited for the bot: nothing read, the bot let go at once.
+      if (this.closing) { release(); throw stopping(); }
       this.read(watch, watcher, release);
     } else delete watch.token;
     this.watches.set(id, watch);
@@ -158,14 +177,30 @@ export class ChatWatches {
     if (this.watches.get(id)?.house === house) await this.end(id);
   }
 
+  /**
+   * Closes to new lists, ends every list, and waits for every watch that read (these, those that ended before, those
+   * closing now) to end and be let go, all within one deadline from its call (`STOP_SETTLE_MS`): what a plugin still
+   * sends as its watch ends (Telegram's last confirmation) goes out before the plugins stop, and neither a watcher slow
+   * to return nor a transport that never lets go holds the stop longer than that. Their bots go by the usual rules (their
+   * reads let go, or the cap), in the background.
+   */
   async stopAll(): Promise<void> {
+    this.closing = true;
     clearInterval(this.sweeper);
-    await Promise.all([...this.watches.keys()].map((id) => this.end(id)));
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    const capped = new Promise<void>((resolve) => { bound = setTimeout(resolve, this.deps.stopSettleMs ?? STOP_SETTLE_MS); bound.unref?.(); });
+    const ending = [...this.watches.keys()].map((id) => this.end(id));
+    await Promise.race([Promise.all([...ending, ...this.releasing]), capped]);
+    clearTimeout(bound);
   }
 
-  private read(watch: Watch, watcher: WatchChats, release: () => void): void {
+  private read(watch: Watch, watcher: WatchChats, releaseBot: () => void): void {
     const { signal } = watch.abort;
     const token = watch.token!;
+    // From now until its bot goes, among what a stop waits for, whether it is still listed or not.
+    const lifetime = Promise.withResolvers<void>();
+    this.releasing.add(lifetime.promise);
+    const release = () => { releaseBot(); this.releasing.delete(lifetime.promise); lifetime.resolve(); };
     if (signal.aborted) { // stopped for another reader before it began
       delete watch.token;
       return release();

@@ -1,5 +1,5 @@
 import type { Cancel } from "../../plugin-api/index.ts";
-import { slackCall, SLACK_API } from "./api.ts";
+import { hostOf, netReason, slackCall, SLACK_API } from "./api.ts";
 import type { SlackRuntime } from "./runtime.ts";
 import { SOCKET_HOSTS, type SlackSocket, type SlackTransport } from "./transport.ts";
 
@@ -58,8 +58,13 @@ const FOR_GOOD = new Set(["not_authed", "invalid_auth", "account_inactive", "use
 export class SlackAppTokenRefused extends Error {
   constructor(readonly code: string) { super(`Slack refused the app-level token (${code})`); }
 }
-/** Slack could not be asked for a socket: unreachable, timed out, or an HTTP error. */
-export class SlackSocketUnavailable extends Error {}
+/**
+ * Slack could not be asked for a socket (unreachable, timed out, or an HTTP error), or its socket could not be opened:
+ * `reason`, why, as `ctx.net` said it (`netReason`: a host and at most a code, never the socket's URL), when it did.
+ */
+export class SlackSocketUnavailable extends Error {
+  constructor(what: string, readonly reason?: string) { super(reason ? `${what} (${reason})` : what); }
+}
 /**
  * Slack handed out a socket URL on a host this plugin does not connect to (`host`: its name as a URL reads it, or
  * undefined when it has none worth saying): nothing was dialed. Never the URL, whose ticket opens a socket.
@@ -188,9 +193,9 @@ export class SlackSocketMode implements SocketClient {
       if (url === undefined || !this.current(generation)) return;
       let socket: SlackSocket;
       try { socket = await this.transport.socket(url, this.openTimeoutMs === undefined ? {} : { timeoutMs: this.openTimeoutMs }); }
-      catch {
+      catch (error) {
         if (!this.current(generation)) return;
-        this.emit("error", new Error("Slack's socket could not be opened"));
+        this.emit("error", new SlackSocketUnavailable("Slack's socket could not be opened", netReason(error, hostOf(url))));
         this.reconnect(generation);
         return;
       }
@@ -218,7 +223,7 @@ export class SlackSocketMode implements SocketClient {
         this.emit("error", new SlackSocketHostRefused(sayableHost(outcome.data.url)));
       }
       if (outcome.kind === "refused" && typeof outcome.error === "string" && FOR_GOOD.has(outcome.error)) throw new SlackAppTokenRefused(outcome.error);
-      if (outcome.kind === "http" || outcome.kind === "request") throw new SlackSocketUnavailable("Slack could not be asked for a Socket Mode connection");
+      if (outcome.kind === "http" || outcome.kind === "request") throw new SlackSocketUnavailable("Slack could not be asked for a Socket Mode connection", outcome.kind === "request" ? outcome.reason : undefined);
       // As the SDK paused its queue for a 429's Retry-After before it tried again.
       if (outcome.kind === "rate-limited" && outcome.retryAfter !== undefined) await this.wait(outcome.retryAfter * 1000);
       if (!this.current(generation)) return undefined;

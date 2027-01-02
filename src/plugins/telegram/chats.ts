@@ -113,7 +113,11 @@ export class SeenChats {
 /** How a list of a bot's chats is asked for (the setup's `watchChats`): Household holds the bot's lock meanwhile. */
 export interface WatchChatsOptions {
   signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen: (chats: SeenChat[]) => void;
-  /** Told, as it ends, when its reads have been let go by their transport, or the cap (release.ts): Household hands the bot on then. */
+  /**
+   * Told, as it ends, when its reads have been let go by their transport, or the cap (release.ts): Household hands the bot
+   * on then, and the watch's last confirmation goes on in that background wait. Not given: the watch waits for its
+   * confirmation itself before it returns.
+   */
   settled?: (settling: Promise<unknown>) => void;
   releaseCapMs?: number;
 }
@@ -164,10 +168,14 @@ export async function watchChats(runtime: TelegramRuntime, token: string, { sign
     }
     return "stopped";
   } finally {
-    // The last read confirmed (the next getUpdates with its offset does that); what it answers is left for later.
-    if (offset > 0) await api.call("getUpdates", { offset, timeout: 0, limit: 1 }, { timeoutMs: CONFIRM_MS }).catch(() => undefined);
-    // It ends now (no one waits on a slow cancellation); Household holds the bot until its reads have been let go by
-    // their transport, or the cap (release.ts, as every reader of a bot hands it on).
-    try { settled?.(settledOrCap(api, runtime, releaseCapMs)); } catch { /* Household's own bound then */ }
+    // The last read confirmed (the next getUpdates with its offset does that; what it answers is left for later), in the
+    // background: it ends now, waiting on no slow request (not the form's close, not a reload, not a stop). Household
+    // holds the bot until that confirmation and every read before it have been let go by their transport, or the cap,
+    // counted from now (release.ts, as every reader of a bot hands it on).
+    const confirming = offset > 0 ? api.call("getUpdates", { offset, timeout: 0, limit: 1 }, { timeoutMs: CONFIRM_MS }).catch(() => undefined) : undefined;
+    // A caller that is not told when (no `settled`) hands the bot on as the watch returns: the confirmation is waited
+    // for here then, never left on its way beside the bot's next reader.
+    if (!settled) await confirming;
+    else try { settled(settledOrCap(api, runtime, releaseCapMs, confirming)); } catch { /* Household's own bound then */ }
   }
 }

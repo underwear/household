@@ -1272,12 +1272,19 @@ bot the registry can't tell (an id over 20 digits) is unavailable with words, an
 source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). With the disable protocol of P6.3b, the provider
 goes at step 1 (`disabling`: its generation ends, `inboxSourcesChanged` fires from `markOrigins("hold")` there), so the
 kind gate and the administrative stop act at step 1; its bots' locks are let go at the finish (step 6, outside the reload
-queue), and only once the requests it dispatched have settled (`Generation.dispatching`); an async timer's failure
+queue), and only once the requests it dispatched have settled (`Generation.dispatching`, a count: each dial from its start to
+its answer's end, its body read or its cancellation done, the finish's own and a late answer's included; looked at once
+every finisher has run, so the order of the host's cleanup does not matter); an async timer's failure
 counts only for the live run it came from. A lock's letting go the plugin calls is honoured only while its generation
 lives; from its end on the host's release at the finish is the only one. Every reader of a Telegram bot (its channels'
 poller, the setup's wait, a list of its groups) hands the bot on through one helper (`src/plugins/telegram/release.ts`):
 once its requests have been let go by their transport (`BotApi.settled`, the answer's body included) or at the cap
-(`NET_TIMEOUT_MAX_MS`), never earlier, in the background, off the reload and stop paths. A list of chats tells core when
+(`NET_TIMEOUT_MAX_MS`), never earlier, in the background, off the reload and stop paths. A list of its groups confirms
+its last read as it ends in that background wait too (the cap counting from its end), so a confirmation slow to let go
+never holds up the form's close; a stop closes to new lists (one still waiting for its bot gives it back unread), then waits
+for every watch that read (still listed, closing, or ended before) to end and be handed on, all within one deadline
+from the stop's start (`STOP_SETTLE_MS`, `ChatWatches.stopAll`), so the confirmation still goes out before the plugins
+stop. A list of chats tells core when
 (`WatchChats` option `settled`), and core hands the lock it held for the list on then (`ChatWatches`, bounded by the
 same cap); should the plugin's run end first, the host's word counts (its finish, then what it dispatched settled). Its skill `household-telegram-widgets` (with its
 `assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
@@ -1287,7 +1294,13 @@ apps (`SlackBot.problem`).
 Slack's client is Household's own, with no Slack SDK: the Web API and Socket Mode (`src/plugins/slack/api.ts`,
 `socket.ts`), both over the runtime's transport, `ctx.net` in the daemon (`transport.ts`), Bun's own in tests against a
 fake Slack (`bunTransport` in `test/plugins/slack-kit.ts`). `test/fixtures/slack-wire.json` holds the requests and frames
-of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them.
+of the SDK client it replaced, and `test/plugins/slack-wire.test.ts` holds the new one to them. A call, socket or file
+transfer that gets no answer says why as Telegram's does: `ctx.net`'s words rebuilt from known parts (`netReason` in
+`api.ts`: the host the client dialed, a transport code from an allow-list or a bounded number, never the failure's own
+text), in the error a bot or the owner reads (code `request_failed` kept; "could not be reached" only when nothing was
+sent, else "connection lost" or "no answer in time, so it may or may not have gone through", as Telegram words it), the
+channel's problem and its log line; a body that fails as it is read (a reset after the head, the size cap) says why as
+well, and a file transfer's words are a `lib.userError`, so the host passes them to its caller.
 
 The flow of a message:
 

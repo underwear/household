@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { BotReservations } from "../../src/app/bot-reservations";
 import type { TelegramRuntime } from "../../src/plugins/telegram/runtime.ts";
 import { TelegramBot } from "../../src/plugins/telegram/bot.ts";
+import { watchChats } from "../../src/plugins/telegram/chats.ts";
 import { telegramSetup } from "../../src/plugins/telegram/setup.ts";
 import { fakeTelegram } from "../fake-telegram";
 import { waitFor } from "../helpers";
@@ -121,3 +122,65 @@ test("the setup's wait stopped while its request is never let go: it ends at onc
   expect(active.settled).toEqual([]);
   release!();
 }, 60_000);
+
+/**
+ * A list of a bot's groups stopped once it read something: its last read is confirmed to Telegram once more (a getUpdates
+ * with the offset), and `confirm` holds that confirmation's answer halfway (its head come, its body not: a transport that
+ * ignores its abort and its time): `gate` resolving lets the body come, never: it is never let go.
+ */
+async function listing(releaseCapMs: number) {
+  const api = fakeTelegram(TOKEN);
+  stops.push(api.stop);
+  api.push({ message: { message_id: 1, date: 1, chat: { id: -1001, type: "supergroup", title: "Team" }, from: { id: 7, is_bot: false, first_name: "A" }, text: "hi" } } as never);
+  const base = testRuntime(api.url);
+  const gate = Promise.withResolvers<void>();
+  const confirm = { started: 0, settled: 0 };
+  const fetch: TelegramRuntime["fetch"] = async (url, init) => {
+    const params = typeof init?.body === "string" ? JSON.parse(init.body) as { offset?: number; timeout?: number } : {};
+    if (!String(url).endsWith("/getUpdates") || params.timeout !== 0) return base.fetch(url, init);
+    confirm.started++;
+    // Its head at once, its body only once `gate` resolves: its abort and its time ignored.
+    const answer = await base.fetch(url, { ...init, signal: undefined });
+    const bytes = new Uint8Array(await answer.arrayBuffer());
+    const body = new ReadableStream<Uint8Array>({ async pull(controller) { await gate.promise; controller.enqueue(bytes); controller.close(); confirm.settled++; } });
+    return new Response(body, { status: answer.status, headers: answer.headers });
+  };
+  const stop = new AbortController();
+  const chats: unknown[][] = [];
+  let settling: Promise<unknown> | undefined;
+  const watching = watchChats({ ...base, fetch }, TOKEN, { signal: stop.signal, timeoutMs: 60_000, maxUpdates: 100, seen: (seen) => chats.push(seen), settled: (given) => { settling = given; }, releaseCapMs });
+  await waitFor(() => chats.length > 0, 10_000);
+  return { api, gate, confirm, stop, watching, settling: () => settling };
+}
+
+test("a list of a bot's groups stopped while its last confirmation hangs ends at once; its bot goes once the confirmation settled (tg-release review, round 3 follow-up)", async () => {
+  const { api, gate, confirm, stop, watching, settling } = await listing(60_000);
+  stop.abort();
+  // Over before the confirmation could answer: the form's close and a stop wait on none of it.
+  expect(await Promise.race([watching, Bun.sleep(3_000).then(() => "still waiting")])).toBe("stopped");
+  await waitFor(() => confirm.started === 1, 5_000);
+  expect(confirm.settled).toBe(0);
+  let released = false;
+  void settling()!.then(() => { released = true; });
+  await Bun.sleep(200);
+  expect(released).toBe(false); // the bot is still held for the confirmation on its way
+  gate.resolve();
+  await waitFor(() => released, 10_000);
+  expect(confirm.settled).toBe(1);
+  // It was sent: what the list read is confirmed to Telegram, so a channel made afterwards never gets it.
+  expect(api.sent("getUpdates").at(-1)).toMatchObject({ offset: 2, timeout: 0 });
+}, 30_000);
+
+test("a list of a bot's groups whose last confirmation is never let go keeps its bot only until the cap, counted from its end", async () => {
+  const CAP = 1_500;
+  const { gate, confirm, stop, watching, settling } = await listing(CAP);
+  const started = Date.now();
+  stop.abort();
+  expect(await Promise.race([watching, Bun.sleep(3_000).then(() => "still waiting")])).toBe("stopped");
+  await settling();
+  const released = Date.now() - started;
+  expect(released).toBeGreaterThanOrEqual(CAP - 50);
+  expect(released).toBeLessThan(CAP + 20_000);
+  expect(confirm.settled).toBe(0); // the cap, not the confirmation, let it go
+  gate.resolve();
+}, 30_000);
