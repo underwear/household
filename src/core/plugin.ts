@@ -914,17 +914,22 @@ export interface PluginSigninStore {
   current(): boolean;
   /**
    * Why its value is served to no one now, if it is: a renewal's candidate waits to be checked (`pending`: only a
-   * verification runs), a check found it another account's (`foreign`), its files don't match the key (`mismatch`), a
-   * crash left evidence (`incomplete`), or another copy saved outside Household beside a renewal's can't be told apart
-   * by freshness (`diverged`: both kept). Undefined: it is served as its store has it.
+   * verification runs; a contested one's check verifies both copies), a check found it another account's (`foreign`),
+   * its files don't match the key (`mismatch`), a crash left evidence (`incomplete`), or a contested candidate's copies
+   * neither verified (`diverged`: both kept until a start checks them again). Undefined: it is served as its store has it.
    */
   withheld(): "pending" | "foreign" | "mismatch" | "incomplete" | "diverged" | undefined;
   /** One of its files and the revision it was read under (publish with it); undefined when absent. */
   read(file: string): Promise<{ text: string; rev: number } | undefined>;
   /** `read`'s text at once (for a synchronous view); undefined when absent, unusable or the life gone. */
   readNow(file: string): string | undefined;
-  /** The rotation waiting in quarantine, if any (`verdict`: a check found it another account's). */
-  candidate(): Promise<{ text: string; digest: string; verdict?: "foreign" } | undefined>;
+  /**
+   * The rotation waiting in quarantine, if any (`verdict`: a check found it another account's). `outside`: the key's live
+   * copy when the candidate is contested by it (another credential than the candidate's and than the one its exchange
+   * spent): verify both; `keepOutside` once the outside copy verified, else `promote` with `outside: "unverified"` once the
+   * candidate did, else `holdBoth`.
+   */
+  candidate(): Promise<{ text: string; digest: string; verdict?: "foreign"; outside?: string } | undefined>;
   /** A renewal's exchange lease (provisional until its exchange is dispatched); undefined when it may not start now. */
   lease(label: string): Lease | undefined;
   /** A verify-only lease: only while a candidate waits; runs only the status check, never an exchange. */
@@ -939,15 +944,25 @@ export interface PluginSigninStore {
    */
   leaseState(lease: Lease): "live" | "closing" | "ended";
   /**
-   * The rotated canonical file, into quarantine (the dispatched exchange's lease only). For a source whose exchange takes
-   * its canonical file by stdin (P6.9 H3, H-A), when that file is no longer what the exchange was sent: `"changed"`, it is
-   * a complete sign-in of the key's account with another credential (saved meanwhile from outside): kept, nothing
-   * written, the rotation discarded; `"conflict"`, it is no such sign-in (half a file, another account's): the rotation is
-   * written beside it and the key withheld for repair, neither chosen (never promoted).
+   * The rotated canonical file, into quarantine (the dispatched exchange's lease only). Core binds the canonical file as
+   * the exchange went out with it (its stdin when that is the file, else the file at the spawn: round 1 H2); when the file
+   * is no longer that, by credential: it kept the credential the exchange spent, or it has the candidate's own with an
+   * older access token, the candidate is its successor (written, pending as usual); `"redundant"`, it has the candidate's
+   * own credential with an access token at least as fresh: kept, nothing written, the rotation set aside; `"contested"`, a
+   * third credential: the rotation is written beside it, pending, and both must be verified (`candidate().outside`);
+   * `"conflict"`, it is no sign-in of the key (half a file, another account's): the rotation is written beside it and the
+   * key withheld for repair, neither chosen (never promoted).
    */
-  writeCandidate(text: string, lease: Lease): Promise<void | "changed" | "conflict">;
-  /** The candidate checked as the marker's account: it becomes the canonical file. */
-  promote(digest: string, verified: { account: string }, lease: Lease): Promise<void>;
+  writeCandidate(text: string, lease: Lease): Promise<void | "redundant" | "contested" | "conflict">;
+  /**
+   * The candidate checked as the marker's account: it becomes the canonical file. A contested one only with
+   * `outside: "unverified"` (its outside copy checked and not verified).
+   */
+  promote(digest: string, verified: { account: string; outside?: "unverified" }, lease: Lease): Promise<void>;
+  /** A contested candidate set aside once the outside copy beside it verified: the key is served from that copy. */
+  keepOutside(digest: string, lease: Lease): Promise<void>;
+  /** A contested candidate neither of whose copies verified (or could be): both kept, the key withheld (`diverged`). */
+  holdBoth(digest: string, lease: Lease): Promise<void>;
   /** The candidate found another account's: kept with its verdict, the key ended. */
   reject(digest: string, lease: Lease): Promise<void>;
   /** The metadata file rewritten (never its account). */

@@ -253,7 +253,7 @@ export class ClaudeKeeper {
       if (withheld === "pending") { await this.pending(gen, ref, store, first); return; }
       if (withheld === "foreign") { this.ended(gen, ref, `Claude sign-in '${name}' was renewed for another account: it is kept aside and never used; sign in again ${again}`); return; }
       if (withheld === "incomplete") { this.ended(gen, ref, `Claude sign-in '${name}': a crash left its sign-in data unfinished; its bots get no answers from Claude until it is signed in again ${again}`); return; }
-      if (withheld === "diverged") { this.ended(gen, ref, `Claude sign-in '${name}': another copy of it was saved outside Household and which of it and Household's renewal is newer can't be told: both are kept, and its bots get no answers from Claude until it is signed in again ${again}`); return; }
+      if (withheld === "diverged") { this.ended(gen, ref, `Claude sign-in '${name}': another sign-in was saved for it outside Household while it was renewed, and neither it nor Household's renewal could be confirmed with Claude: both are kept, and its bots get no answers from Claude until it is signed in again ${again}`); return; }
       if (withheld !== undefined) { this.ended(gen, ref, `Claude sign-in '${name}': its sign-in data doesn't match the key; its bots get no answers from Claude until it is signed in again ${again}`); return; }
       const read = await store.read("credentials.json");
       let credentials = read ? parseCredentials(read.text) : undefined;
@@ -341,7 +341,7 @@ export class ClaudeKeeper {
     if (!(await gen.out.reloaded.catch(() => false)) || gen.stopped) return;
     const outcome = await this.job(gen, ref, (signal) => this.verify(ref, store, signal), "verify");
     if (gen.stopped || outcome === "gone" || outcome === "stopped") return;
-    if (outcome === "renewed" || outcome === "foreign" || outcome === "not-due") { void this.look(gen, ref, false); return; }
+    if (outcome === "renewed" || outcome === "foreign" || outcome === "not-due" || outcome === "withheld") { void this.look(gen, ref, false); return; }
     if (this.gaveUp.has(id)) { this.ended(gen, ref, undefined); return; }
     this.later(gen, Math.max(0, (this.retryAt.get(id) ?? 0) - this.now()), ref);
   }
@@ -534,17 +534,66 @@ export class ClaudeKeeper {
     // The lease's own state decides (core's `leaseState`): `closing` (a disable's or a stop's drain) keeps trying until
     // the host ends the lease, `ended` stops at once, `live` within `KEEP_ROTATED_MS` (H1, M2).
     const keepUntil = this.now() + KEEP_ROTATED_MS;
+    let wrote: void | "redundant" | "contested" | "conflict";
     for (;;) {
-      try { await store.writeCandidate(text, lease); break; } catch {
+      try { wrote = await store.writeCandidate(text, lease); break; } catch {
         const state = store.leaseState(lease);
         if (state === "ended" || (state === "live" && this.now() >= keepUntil)) return "lost";
         await this.deps.ctx.timers.sleep(500).catch(() => {});
         if (store.leaseState(lease) === "ended") return "lost";
       }
     }
-    const status = await vm.exec([...RENEW_STATUS], undefined, STATUS_MS, lease);
     // Its digest is the one core gave it (the text it wrote): asked of no read, which a turned-off run may no longer make.
-    return this.decide(ref, store, lease, status.ok ? parseStatus(status.output) : undefined, createHash("sha256").update(text).digest("hex"), text, true);
+    const digest = createHash("sha256").update(text).digest("hex");
+    // The credentials file changed while it exchanged (core compares it with the file the exchange went out with: round 1
+    // H2). A copy of the same sign-in with a token at least as fresh: kept, the rotation adds nothing (said once, at info).
+    if (wrote === "redundant") {
+      this.log("info", `Claude sign-in '${ref.key}': a copy of the same sign-in was saved while it was renewed, with a token at least as fresh; Household kept that copy`);
+      return "not-due";
+    }
+    // A file that is no sign-in of the key any more: the rotation kept beside it for repair (said by the next look).
+    if (wrote === "conflict") return "withheld";
+    // Another sign-in beside it (a refresh token of its own): both checked with Claude before either goes.
+    if (wrote === "contested") return this.contest(ref, store, vm, lease, { text, digest }, await this.outside(store));
+    const status = await vm.exec([...RENEW_STATUS], undefined, STATUS_MS, lease);
+    return this.decide(ref, store, lease, status.ok ? parseStatus(status.output) : undefined, digest, text, true);
+  }
+
+  /** The live copy a contested candidate waits beside (core's `candidate().outside`), or undefined. */
+  private async outside(store: PluginSigninStore): Promise<string | undefined> {
+    try { return (await store.candidate())?.outside; } catch { return undefined; }
+  }
+
+  /**
+   * A contested candidate (round 1): the copy beside it and the candidate each checked with Claude (the reviewed `VERIFY`,
+   * its access token alone). The outside copy that verifies is kept (the candidate set aside, also when both verify);
+   * else the candidate that verifies is promoted over it; else both are kept and the key held back (`diverged`), checked
+   * again at the next start. Never either deleted on local evidence.
+   */
+  private async contest(ref: KeyRef, store: PluginSigninStore, vm: PluginUtilityVm, lease: Lease, candidate: { text: string; digest: string }, outside: string | undefined): Promise<Outcome> {
+    const check = async (text: string | undefined): Promise<boolean> => {
+      const stdin = text === undefined ? undefined : forVerification(text);
+      if (stdin === undefined) return false;
+      this.mark(ref, parseCredentials(text!));
+      const status = await vm.exec([...VERIFY], stdin, STATUS_MS, lease).catch(() => undefined);
+      return status?.ok === true && parseProfile(status.output)?.orgId === store.account;
+    };
+    if (await check(outside)) {
+      await store.keepOutside(candidate.digest, lease);
+      this.log("info", `Claude sign-in '${ref.key}': another sign-in saved for it outside Household was confirmed with Claude; Household kept it and set its own renewal aside`);
+      const token = parseCredentials(outside!)?.accessToken;
+      if (token) this.expected.set(jobOf(ref), token);
+      return "renewed";
+    }
+    if (await check(candidate.text)) {
+      await store.promote(candidate.digest, { account: store.account, outside: "unverified" }, lease);
+      this.log("info", `Claude sign-in '${ref.key}': another copy saved for it outside Household couldn't be confirmed with Claude; Household kept its own renewed sign-in`);
+      const token = parseCredentials(candidate.text)?.accessToken;
+      if (token) this.expected.set(jobOf(ref), token);
+      return "renewed";
+    }
+    await store.holdBoth(candidate.digest, lease);
+    return "withheld";
   }
 
   /**
@@ -584,6 +633,16 @@ export class ClaudeKeeper {
     const candidate = await store.candidate();
     if (!candidate) return "not-due";
     if (candidate.verdict === "foreign") return "foreign";
+    if (candidate.outside !== undefined) {
+      const vm = await this.vm(signal);
+      if (!vm) return signal.aborted ? "stopped" : "failed";
+      const lease = store.verifyLease(`check of Claude sign-in ${ref.key}`);
+      if (!lease) { await vm.close().catch(() => {}); return store.current() ? "busy" : "gone"; }
+      try { return await this.contest(ref, store, vm, lease, candidate, candidate.outside); } finally {
+        lease.end();
+        void vm.close().catch(() => {});
+      }
+    }
     const stdin = forVerification(candidate.text);
     if (stdin === undefined) return "failed";
     this.mark(ref, parseCredentials(candidate.text));

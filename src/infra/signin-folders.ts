@@ -30,14 +30,12 @@ const OP = /^[A-Za-z0-9-]{1,64}$/;
 export interface CommitManifest { v: 1; op: string; key: string; marker: string; files: Record<string, string> }
 /**
  * A rotation's quarantine descriptor: the canonical file it was based on, the candidate, the marker's account; the
- * digest of the base's credential (`baseCredential`: what tells a real replacement from the base reformatted, P6.9 H-A);
- * the digest of the base's sign-in as its source parses it (`baseSignin`: what it serves and its credential, P6.9 r3
- * M1: only a base whose sign-in is unchanged is the base reformatted); `conflict` when the live file was no sign-in
- * of the key as the rotation came back (kept for repair, never promoted, never superseded on its own); and `diverged`
- * when the live file kept the base's credential beside another access token and which of it and the candidate is newer
- * can't be told (both kept, the owner told so).
+ * digest of the credential its exchange spent (`baseCredential`: a copy that kept it is the candidate's base, the
+ * candidate its successor, P6.9 H-A, round 1); `conflict` when the live file was no sign-in of the key as the rotation
+ * came back (kept for repair, never promoted; decided again at a start once that file is a sign-in again); `contested`
+ * when it was a sign-in with a third credential (both kept until verified: neither goes on local evidence).
  */
-export interface CandidateDescriptor { v: 1; base: string; candidate: string; account: string; baseCredential?: string; baseSignin?: string; conflict?: true; diverged?: true }
+export interface CandidateDescriptor { v: 1; base: string; candidate: string; account: string; baseCredential?: string; conflict?: true; contested?: true }
 /** A check's verdict on exactly one candidate. */
 export interface CandidateVerdict { v: 1; candidate: string; verdict: "foreign" }
 
@@ -63,15 +61,13 @@ export function parseDescriptor(text: string): CandidateDescriptor | undefined {
   const value = objectOf(text);
   if (!value || value.v !== 1 || typeof value.base !== "string" || !SHA.test(value.base) || typeof value.candidate !== "string" || !SHA.test(value.candidate) || typeof value.account !== "string") return undefined;
   if (value.baseCredential !== undefined && (typeof value.baseCredential !== "string" || !SHA.test(value.baseCredential))) return undefined;
-  if (value.baseSignin !== undefined && (typeof value.baseSignin !== "string" || !SHA.test(value.baseSignin))) return undefined;
   if (value.conflict !== undefined && value.conflict !== true) return undefined;
-  if (value.diverged !== undefined && value.diverged !== true) return undefined;
+  if (value.contested !== undefined && value.contested !== true) return undefined;
   return {
     v: 1, base: value.base, candidate: value.candidate, account: value.account,
     ...(value.baseCredential === undefined ? {} : { baseCredential: value.baseCredential }),
-    ...(value.baseSignin === undefined ? {} : { baseSignin: value.baseSignin }),
     ...(value.conflict ? { conflict: true as const } : {}),
-    ...(value.diverged ? { diverged: true as const } : {}),
+    ...(value.contested ? { contested: true as const } : {}),
   };
 }
 

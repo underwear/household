@@ -10,7 +10,7 @@ import type { ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
 import { statusJson } from "../plugins/claude-signin-kit";
 import { tempDir } from "../helpers";
 import { credentials, FACTS, ORG } from "../plugins/claude-signin-kit";
-import { dispatched, folderOf, reachedPoint, reconcileLives, releaseConfigLock, rig, type Rig } from "./signin-kit";
+import { dispatched, folderOf, reachedPoint, reconcileLives, releaseConfigLock, rig, settleContest, type Rig } from "./signin-kit";
 
 /*
  * The release gate's old-reader fixtures (p68-design.md §8, §7; the final check's H2, H3): Claude sign-in states this
@@ -180,7 +180,7 @@ test("every frozen state opened by v0.26.1: it reads without failing and never s
   }
 }, 60_000);
 
-test("re-upgrade after v0.26.1's own keeper renewed a frozen state's key: its rotation is adopted (a candidate superseded, staging undone by what is provably ours), served, nothing of this release's left", async () => {
+test("re-upgrade after v0.26.1's own keeper renewed a frozen state's key: its rotation is adopted (a candidate contested, then set aside once Claude's check confirms the rotation; staging undone by what is provably ours), served, nothing of this release's left", async () => {
   let renewed = 0;
   for (const state of await frozenStates()) {
     const dir = copyOf(state);
@@ -192,6 +192,9 @@ test("re-upgrade after v0.26.1's own keeper renewed a frozen state's key: its ro
     const next = claudeRig(dir);
     await next.commits.recover(next.def);
     await reconcileLives(next);
+    // A candidate of this release's left beside it is contested (round 1: a credential of its own, never superseded on
+    // local evidence); Claude's check confirms v0.26.1's rotation, which is kept.
+    await settleContest(next, "k", "outside");
     const life = next.lives.of(FACTS.id, "k");
     expect({ state: state.name, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, live: "live", withheld: undefined });
     expect({ state: state.name, canonical: folderOf(next.root, "k")["credentials.json"] }).toEqual({ state: state.name, canonical: credentialsFile(rotated) });
@@ -208,6 +211,8 @@ for (const org of [ORG, "org-bbbb-2222"]) test(`re-upgrade after a v0.26.1 re-lo
     const next = claudeRig(dir);
     await next.commits.recover(next.def);
     await reconcileLives(next);
+    // The same organization's new pair contests a candidate left beside it (round 1); Claude's check confirms it.
+    await settleContest(next, "k", "outside");
     const life = next.lives.of(FACTS.id, "k");
     expect({ state: state.name, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, live: "live", withheld: undefined });
     expect({ state: state.name, canonical: folderOf(next.root, "k")["credentials.json"] }).toEqual({ state: state.name, canonical: credentialsFile(login) });

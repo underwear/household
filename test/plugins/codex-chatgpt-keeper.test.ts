@@ -681,20 +681,49 @@ test("Opus R3: a look whose read races a revision moving is quiet and looks agai
   expect(r.lines.filter((line) => line.includes("couldn't be read just now"))).toHaveLength(1);
 });
 
-test("H3: a sign-in saved from outside while the exchange ran is kept (core answers changed): the renewal's result discarded, said which copy was kept, no failure", async () => {
+test("round 1 (GPT M3): a copy of the same sign-in saved from outside while the exchange ran, at least as fresh (core answers redundant): kept and published, said once at info, no failure", async () => {
   const r = rig({});
   const store = new FakeStore("chatgpt", dueStore(r.clock));
-  const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "refresh-outside" });
-  store.changedUnder = outside;
+  const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now });
+  store.changedUnder = { text: outside, as: "redundant" };
   r.stores.set("chatgpt", store);
   r.script.rotate = fresh(r.clock);
   await r.keep();
   r.commit();
   await drain(r);
   expect([store.candidateText, store.promoted, r.keeper.failure(refOf("chatgpt")), store.text]).toEqual([undefined, 0, undefined, outside]);
-  // The outside sign-in is the one published.
   expect(r.log.published.at(-1)).toMatchObject({ token: accessOf(outside), rev: store.rev });
-  expect(r.lines).toEqual(["ChatGPT sign-in 'chatgpt': another sign-in was saved for it while it was renewed; Household kept that sign-in and discarded the renewal's result"]);
+  expect(r.lines).toEqual(["ChatGPT sign-in 'chatgpt': a copy of the same sign-in was saved while it was renewed, with a token at least as fresh; Household kept that copy"]);
+});
+
+test("round 1 rule 3 (GPT M3): another sign-in saved from outside while the exchange ran (core answers contested): both kept, nothing promoted, the key held back in one message that says so (ChatGPT's check can't tell which works)", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "refresh-outside" });
+  store.changedUnder = { text: outside, as: "contested" };
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect([store.candidateText !== undefined, store.promoted, store.heldBoth, store.text]).toEqual([true, 0, true, outside]);
+  expect(r.log.ended).toEqual(["chatgpt"]);
+  expect(r.lines).toHaveLength(1);
+  expect(r.lines[0]).toContain("another sign-in was saved for it outside Household");
+  expect(r.lines.join(" ")).not.toContain("unusable");
+});
+
+test("round 1 rule 3: a contested candidate found at a start is held, never promoted by its claims alone", async () => {
+  const r = rig({});
+  const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "refresh-outside" });
+  const store = new FakeStore("chatgpt", outside);
+  store.candidateText = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "rotated-fake" });
+  store.outside = outside;
+  r.stores.set("chatgpt", store);
+  await r.keep();
+  r.commit();
+  for (let i = 0; i < 5 && !store.heldBoth; i++) { await r.clock.advance(60_000); await drain(r); }
+  expect([store.promoted, store.heldBoth, r.log.ended]).toEqual([0, true, ["chatgpt"]]);
 });
 
 test("minor 2: the tokens of every store it reads, read back or checks are marked for the log's redaction, the refresh and id tokens too", async () => {
@@ -942,4 +971,33 @@ test("a renewal's wait settled by its keepers' looks leaves no timer or listener
   expect(store.promoted).toBe(1);
   expect(r.clock.pending()).not.toContain(10_000);
   expect(listening).toBe(0);
+});
+
+test("round 1 (Opus M3, GPT M5): a publication read stalled past the keeper's 10 s bound ends the renewal saying 'publishing' (each held request keeps its own bound), the same as Claude's keeper", async () => {
+  const clock = new FakeClock();
+  const script = vmScript();
+  const store = new FakeStore("chatgpt", storeText({ expiresAt: clock.now + 12 * 3_600_000, issuedAt: clock.now - 9 * DAY }));
+  const { ctx } = fakeContext(clock, new Map([["chatgpt", store]]), script);
+  script.rotate = () => storeText({ expiresAt: clock.now + 10 * DAY, issuedAt: clock.now, lastRefreshAt: clock.now });
+  const keeper = new ChatgptKeeper({ ctx, source: "codex-chatgpt", now: () => clock.now });
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  const said: unknown[] = [];
+  const watched: SourceOut = { ...out, renewing: (ref, underway) => { out.renewing(ref, underway); void underway?.then((why) => said.push(why ?? "plain")); } };
+  const promote = store.promote.bind(store);
+  store.promote = async (...args: Parameters<typeof promote>) => { await promote(...args); store.readStall = new Promise<void>(() => {}); };
+  await keeper.keep(1, [refOf("chatgpt")], watched);
+  commit();
+  await settle();
+  await keeper.idle();
+  await settle();
+  expect(store.promoted).toBe(1);
+  expect(said).toEqual([]);
+  await clock.advance(9_000);
+  await settle();
+  expect(said).toEqual([]);
+  await clock.advance(1_500);
+  await settle();
+  expect(said).toEqual(["publishing"]);
+  keeper.stopAll();
 });

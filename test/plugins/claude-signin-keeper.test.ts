@@ -326,8 +326,73 @@ test("r3 M1: a key kept beside a copy saved outside Household (withheld: diverge
   expect(log.ended).toEqual(["sub"]);
   expect(log.published).toEqual([]);
   expect(r.script.booted).toBe(0);
-  expect(r.lines.filter((line) => line.includes("another copy of it was saved outside Household"))).toHaveLength(1);
+  expect(r.lines.filter((line) => line.includes("another sign-in was saved for it outside Household"))).toHaveLength(1);
   expect(r.lines.join("\n")).not.toContain("a crash");
+});
+
+for (const mode of ["outside", "candidate", "neither"] as const) {
+  test(`round 1 rule 3: a renewal contested by another sign-in saved meanwhile checks both with Claude: ${mode === "outside" ? "the outside copy verifies: kept (the rotation set aside) and published" : mode === "candidate" ? "only the rotation verifies: promoted over the outside copy" : "neither verifies: both kept, the key held back in its own words"}`, async () => {
+    const r = rig(30 * 60_000);
+    const outside = credentialsFile(credentials(r.clock.now + 9 * HOUR));
+    const outsideAccess = parseCredentials(outside)!.accessToken;
+    r.store.answer = "contested";
+    r.store.outside = outside;
+    r.script.verifyProfile = (stdin) => {
+      const forOutside = (stdin ?? "").includes(outsideAccess);
+      if (mode === "outside") return profileAnswer(ORG);
+      if (mode === "candidate") return forOutside ? curlOutput("{}", 401) : profileAnswer(ORG);
+      return curlOutput("{}", 401);
+    };
+    const log = outLog();
+    const { out, commit } = fakeOut(log);
+    await r.keeper.keep(1, [refOf("sub")], out);
+    commit();
+    for (let i = 0; i < 20 && r.store.keptOutside + r.store.promoted === 0 && !r.store.heldBoth; i++) await r.clock.advance(1_000);
+    await settle();
+    expect(exchanges(r.script)).toHaveLength(1);
+    if (mode === "outside") {
+      expect([r.store.keptOutside, r.store.promoted, r.store.heldBoth]).toEqual([1, 0, false]);
+      expect(log.published.at(-1)?.token).toBe(outsideAccess);
+    } else if (mode === "candidate") {
+      expect([r.store.keptOutside, r.store.promoted, r.store.heldBoth]).toEqual([0, 1, false]);
+      expect(log.published.at(-1)?.token).toBe(parseCredentials(r.store.files["credentials.json"]!)!.accessToken);
+    } else {
+      expect([r.store.keptOutside, r.store.promoted, r.store.heldBoth, log.ended]).toEqual([0, 0, true, ["sub"]]);
+      expect(r.lines.filter((line) => line.includes("neither it nor Household's renewal could be confirmed"))).toHaveLength(1);
+    }
+    // Never a run-out token published for the outside copy or the rotation, nothing of either in the words.
+    expect(r.lines.join("\n")).not.toContain("sk-ant-o");
+  });
+}
+
+test("round 1 rule 2: a renewal whose rotation a copy of the same sign-in saved meanwhile makes redundant: nothing promoted, said once at info, the copy published", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "redundant";
+  const copy = credentialsFile(credentials(r.clock.now + 9 * HOUR));
+  r.store.outside = copy;
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(5_000);
+  await settle();
+  expect([exchanges(r.script).length, r.store.promoted, r.store.candidateText]).toEqual([1, 0, undefined]);
+  expect(r.lines.filter((line) => line.includes("a copy of the same sign-in was saved while it was renewed"))).toHaveLength(1);
+  expect(r.lines.filter((line) => line.includes("renewal failed"))).toEqual([]);
+  expect(log.published.at(-1)?.token).toBe(parseCredentials(copy)!.accessToken);
+});
+
+test("round 1 H2: a renewal whose credentials file turned into no sign-in of the key meanwhile (core answers conflict): nothing promoted, the key held back for repair", async () => {
+  const r = rig(30 * 60_000);
+  r.store.answer = "conflict";
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(5_000);
+  await settle();
+  expect([exchanges(r.script).length, r.store.promoted, log.ended]).toEqual([1, 0, ["sub"]]);
+  expect(r.lines.filter((line) => line.includes("unfinished"))).toHaveLength(1);
 });
 
 test("a key whose life is gone (removed, signed in again) stays quiet: nothing published, nothing said, nothing scheduled", async () => {

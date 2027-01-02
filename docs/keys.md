@@ -73,7 +73,17 @@ Household serves a Claude sign-in's token only when it is sure the token belongs
 - **A renewal came back signed in to another account.** Household keeps those tokens aside and never uses them, also after a restart. Sign in again, or remove the key.
 - **Its sign-in data doesn't match the key.** The stored login names another organization than the key, or one of its files is missing. Sign in again.
 - **A crash left its sign-in data unfinished.** Sign in again, or remove the key.
+- **Another sign-in was saved beside a renewal, and neither could be confirmed.** See the next section. Sign in again to be sure, or remove the key.
 - **It couldn't be checked as Household started.** Restart Household to check again, sign in again, or remove the key.
+
+### A sign-in saved beside a renewal
+
+A renewal uses up the old refresh token and gets a new one. If the key's stored login changes meanwhile (an older Household, a copy put back by hand, a backup restored while Household was stopped), Household decides by which refresh token that copy holds, and never deletes a copy that might be the only working one on local evidence:
+
+- **The copy still has the refresh token the renewal used up**, rewritten or with another access token: the renewal's result is its successor. It is checked as usual, then used.
+- **The copy has the renewal's own refresh token**: both are the same sign-in. Household keeps whichever access token runs longer, judged from the two files themselves, not from this computer's clock, and never holds the key back for it. When it can't tell, it keeps the copy.
+- **The copy has a refresh token of its own** (a newer sign-in made elsewhere, or an older backup): Household keeps both and checks each with Claude. A copy Claude confirms is kept, also when both are confirmed; otherwise a renewal Claude confirms is used. When neither can be confirmed, both stay and the key is held back ("another sign-in was saved beside a renewal"); the next start checks them again. Sign in again to be sure, or remove the key.
+- **The copy is no sign-in of the key** (half a file, another account's): Household keeps both and holds the key back for repair; once the copy is a sign-in of the key again, the next start decides as above.
 
 Sign-ins saved by Household 0.26 or earlier are kept as they are, and so are sign-ins saved by 0.26 if you go back to it and then update again. Household can tell when such a sign-in's files don't match its key, and then serves nothing. It can't tell when 0.26 stored another organization's tokens under the key's own details: a renewal that 0.26 got back for another account, or a 0.26 crash in the middle of saving. Those tokens are then used as the key's. If a key from 0.26 behaves as if it belonged to someone else, sign in again.
 
@@ -92,7 +102,7 @@ Removing a key or signing it in again while its sign-in is being saved is refuse
 Household serves a ChatGPT sign-in's token only when the stored login is of the key's own account. When it isn't, the key's bots get no answers, and the Keys page and `house ls` say why and what to do, as do `house status` and `house doctor` for a key a bot runs on:
 
 - **A renewal's new login waits to be checked.** Each renewal's new login is checked against the key's account before it is used. Household retries automatically while the ChatGPT sign-in plugin is on and a bot uses the key; if it stays this way, sign in again.
-- **A sign-in was saved beside a renewal.** If the key's stored login changes while a renewal is under way (an older Household, or a copy put back by hand) and it is a sign-in of the same account, Household keeps that sign-in and discards the renewal's result; the same sign-in merely rewritten changes nothing. If what is left there is no usable sign-in, Household keeps both and holds the key back: sign in again, or remove the key.
+- **A sign-in was saved beside a renewal.** If the key's stored login changes while a renewal is under way or Household is stopped (an older Household, a copy put back by hand, a backup restored), Household decides by the refresh token that copy holds, as for Claude sign-ins: a copy that still has the refresh token the renewal used up is replaced by the renewal's result once it is checked; a copy with the renewal's own refresh token is the same sign-in, and Household keeps whichever access token runs longer (the copy when it can't tell), never holding the key back for it. A copy with a refresh token of its own is kept beside the renewal's result, and the key is held back: ChatGPT's check reads only the account the tokens name, which can't tell which of the two still works. Sign in again, or remove the key; the next start looks at them again. If what is left there is no usable sign-in, Household keeps both and holds the key back for repair until it is one again.
 - **A renewal came back signed in to another account.** Household keeps that login aside and never uses it, also after a restart. Sign in again, or remove the key.
 - **Its sign-in data doesn't match the key.** The stored login is of another account than the key, or can't be read. Sign in again.
 - **Its sign-in data was left unfinished.** A crash, or an older Household stopped in the middle of writing it, left it so; Household keeps what is there for repair. Sign in again, or remove the key.

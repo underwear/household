@@ -196,3 +196,24 @@ export function dispatched(r: Rig, key: string, life: string, stdin?: string) {
   if (!guard.still()) throw new Error("not dispatched");
   return lease;
 }
+
+/**
+ * A contested candidate of key `key` (round 1: beside a copy with a credential of its own) decided as its keeper's check
+ * would: `outside`, that copy verified (kept, the candidate set aside); `hold`, neither could be (both kept, `diverged`).
+ * Resolves whether there was one.
+ */
+export async function settleContest(r: Rig, key: string, how: "outside" | "hold"): Promise<boolean> {
+  const source = r.def.facts.id;
+  const life = r.lives.of(source, key);
+  if (!life || life.withheld !== "pending") return false;
+  const candidate = await r.keys.candidate(source, key, life.id);
+  if (candidate?.outside === undefined) return false;
+  const lease = r.keys.verifyLease(source, key, life.id, drainLeases()) as { end(): void } | undefined;
+  if (!lease) throw new Error("no verify lease for a contested candidate");
+  try {
+    if (how === "outside") await r.keys.keepOutside(source, key, life.id, candidate.digest, lease);
+    else await r.keys.holdBoth(source, key, life.id, candidate.digest, lease);
+  } finally { lease.end(); }
+  return true;
+}
+
