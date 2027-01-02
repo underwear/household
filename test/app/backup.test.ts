@@ -1879,18 +1879,16 @@ test("a crash between linking the parked index in place and removing its tempora
   const source = await household();
   const crash = Bun.spawn(["bun", join(import.meta.dir, "parked-index-crash.ts"), source.paths.stateDir, tempDir()], { stdout: "pipe", stderr: "pipe" });
   expect(await crash.exited).toBe(9);
-  const restore = join(source.paths.stateDir, "parked", "20261223-1200-abcd");
-  // Left beside the index: its temporary file, a dotfile.
-  expect(readdirSync(restore).filter((name) => name.endsWith(".new"))).toHaveLength(1);
-  expect(readdirSync(restore).filter((name) => name.endsWith(".new")).every((name) => name.startsWith("."))).toBe(true);
+  // Cut off before the restore folder was published (M7): only its hidden box, marked, is there.
+  const root = join(source.paths.stateDir, "parked");
+  expect(readdirSync(root)).toEqual([expect.stringMatching(/^\.20261223-1200-abcd\.[0-9a-f]{8}\.parking$/)]);
   const file = join(tempDir(), "after-crash.tar.gz");
   await exportHousehold(source.deps, file);
   const listing = (await runCommand(["tar", "-tzf", file])).stdout;
-  expect(listing).toContain("parked/20261223-1200-abcd/parked.json");
-  expect(listing).not.toContain(".new");
+  expect(listing).not.toContain("parked/");
   expect(source.lines.filter((line) => line.includes("dotfile"))).toEqual([]);
   // Swept by the export, under the parked store's lock.
-  expect(readdirSync(restore).sort()).toEqual(["parked.json", "unknown-later.bin"]);
+  expect(readdirSync(root)).toEqual([]);
 });
 
 test("the approvals' blob file is no backup's: an export leaves it out, a restore neither parks nor touches it", async () => {

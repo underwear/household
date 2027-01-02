@@ -65,7 +65,8 @@ const restoreName = (name: string) => validRelative(name) && !name.includes("/")
  * is left out and told to `dotfile`). Its index; `where` names it in the refusal.
  */
 export function copyParked(from: string, to: string, where: string, dotfile: (path: string) => void = () => {}, tick?: () => void): ParkedIndex {
-  const copied = copyPlainTree(from, to, "", dotfile, tick);
+  // Each file with one name only, checked on the open file (H3): what is carried is the parked data's own.
+  const copied = copyPlainTree(from, to, "", dotfile, tick, { singleLink: true });
   const readable = copied.includes(PARKED_INDEX) && lstatSync(join(to, PARKED_INDEX)).size <= MAX_INDEX_BYTES;
   const index = readable ? parseParkedIndex(readFileSync(join(to, PARKED_INDEX), "utf8")) : undefined;
   const listed = index ? indexedFiles(index) : [];
@@ -82,8 +83,9 @@ export function copyParked(from: string, to: string, where: string, dotfile: (pa
  */
 export function carryParked(stateDir: string, into: string, log: (line: string) => void = () => {}, tick?: () => void): string[] {
   const root = parkedRoot(stateDir);
-  // What a crash cut off of a drop, finished first: under the parked store's lock no one is dropping one now.
-  finishDrops(stateDir);
+  // The root checked first (a link or anything not a plain folder refuses below, nothing in it touched), then what a
+  // crash cut off of a change of it finished: under the parked store's lock no one is changing it now.
+  if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) finishDrops(stateDir);
   const restores = readParked(root);
   if (restores.length === 0) return [];
   mkdirSync(into, { mode: 0o700 });
@@ -120,25 +122,46 @@ export function planParked(archive: ParkedIndex["archive"], parkedAt: string, pa
  * the state dir (or one of its own, when that name is taken): its files, then its index. Resolves to the folder.
  */
 export function writeParked(stateDir: string, restore: string, index: ParkedIndex, parking: readonly Parking[], tick: () => void = () => {}): string {
+  return publishRestore(stateDir, restore, (dir) => {
+    mkdirSync(dir, { mode: 0o700 });
+    for (const { entry, from } of parking) {
+      if ("dir" in from) {
+        copyPlainTree(from.dir, join(dir, entry.name), "", undefined, tick);
+        continue;
+      }
+      mkdirSync(join(dir, entry.name), { mode: 0o700 });
+      for (const [name, path] of Object.entries(from.files)) {
+        copyFileSync(path, join(dir, entry.name, name), constants.COPYFILE_EXCL);
+        chmodSync(join(dir, entry.name, name), 0o600);
+        tick();
+      }
+    }
+    // Whole or not at all, whenever this dies: never an empty or partial record beside the files.
+    if (!createWhole(join(dir, PARKED_INDEX), `${JSON.stringify(index, null, 2)}\n`)) throw new HouseholdError(`${join(dir, PARKED_INDEX)} is there already: nothing was parked over it`);
+  });
+}
+
+/**
+ * A new restore folder in the state dir, named `restore` (or one of its own when that is taken), published whole (M7):
+ * `fill` makes it (the folder it is given) inside a hidden box marked as a parking of Household's, then it takes its
+ * name in one rename, so a cut-off restore never leaves a visible part of one that an export would refuse; a box a crash
+ * left is removed by the next change of parked data (`finishDrops`). Resolves to where it is.
+ */
+function publishRestore(stateDir: string, restore: string, fill: (dir: string) => void): string {
   const root = parkedRoot(stateDir);
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  const dir = freeName(root, restore);
-  mkdirSync(dir, { mode: 0o700 });
-  for (const { entry, from } of parking) {
-    if ("dir" in from) {
-      copyPlainTree(from.dir, join(dir, entry.name), "", undefined, tick);
-      continue;
-    }
-    mkdirSync(join(dir, entry.name), { mode: 0o700 });
-    for (const [name, path] of Object.entries(from.files)) {
-      copyFileSync(path, join(dir, entry.name, name), constants.COPYFILE_EXCL);
-      chmodSync(join(dir, entry.name, name), 0o600);
-      tick();
-    }
+  const box = join(root, `.${restore}.${randomBytes(4).toString("hex")}.parking`);
+  mkdirSync(box, { mode: 0o700 });
+  try {
+    mark(box, { kind: "park", restore });
+    fill(join(box, "restore"));
+    const dir = freeName(root, restore);
+    renameSync(join(box, "restore"), dir);
+    syncFolder(root);
+    return dir;
+  } finally {
+    rmSync(box, { recursive: true, force: true });
   }
-  // Whole or not at all, whenever this dies: never an empty or partial record beside the files.
-  if (!createWhole(join(dir, PARKED_INDEX), `${JSON.stringify(index, null, 2)}\n`)) throw new HouseholdError(`${join(dir, PARKED_INDEX)} is there already: nothing was parked over it`);
-  return dir;
 }
 
 /**
@@ -152,12 +175,8 @@ export const parkedAlready = (stateDir: string, restore: string, from: string): 
  * is taken; nothing when `already` (`parkedAlready`, decided before). Resolves to where it is.
  */
 export function carryIn(stateDir: string, restore: string, from: string, already: boolean, tick?: () => void): string {
-  const root = parkedRoot(stateDir);
-  if (already) return join(root, restore);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  const dir = freeName(root, restore);
-  copyPlainTree(from, dir, "", undefined, tick);
-  return dir;
+  if (already) return join(parkedRoot(stateDir), restore);
+  return publishRestore(stateDir, restore, (dir) => { copyPlainTree(from, dir, "", undefined, tick); });
 }
 
 /** Whether plain folders `a` and `b` hold the same files, compared a chunk at a time (a link or anything else: not the same). */
@@ -255,6 +274,31 @@ function parkedEntry(stateDir: string, id: string): { dir: string; restore: stri
   return { dir: join(parkedRoot(stateDir), restore), restore, index: found.index, entry };
 }
 
+/**
+ * What marks a folder as Household's own in a change of the parked data under way (H1): a drop (an entry's folder, or a
+ * whole restore folder) or a parking (the box a new restore folder is made in). Only a hidden folder holding it, naming
+ * that very restore and entry, is ever removed as a leftover: a name alone never is.
+ */
+const MARKER = ".household-parked-change";
+interface Mark { kind: "drop" | "park"; restore: string; entry?: string }
+function mark(dir: string, what: Mark): void {
+  const path = join(dir, MARKER);
+  if (marked(dir, what)) return;
+  rmSync(path, { force: true });
+  writeNewSynced(path, JSON.stringify(what));
+}
+/** Whether `dir` is a plain folder on `dev` (the folder it is in: a rename made it) holding the mark `what`. */
+function marked(dir: string, what: Mark, dev?: number): boolean {
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  if (!info?.isDirectory() || (dev !== undefined && info.dev !== dev)) return false;
+  const file = lstatSync(join(dir, MARKER), { throwIfNoEntry: false });
+  if (!file?.isFile() || file.nlink !== 1 || file.size > 4096) return false;
+  try {
+    const there = JSON.parse(readFileSync(join(dir, MARKER), "utf8")) as Mark;
+    return there.kind === what.kind && there.restore === what.restore && (there.entry ?? null) === (what.entry ?? null);
+  } catch { return false; }
+}
+
 /** The hidden name an entry's folder takes while it is dropped: never listed, never carried, never another entry's. */
 const droppingName = (name: string) => `.${name}.dropping`;
 /** The hidden name a whole restore folder takes while it is dropped (its last entry's drop). */
@@ -282,13 +326,15 @@ function dropEntry(dir: string, index: ParkedIndex, entry: ParkedEntry): void {
   const rest = index.entries.filter((each) => each !== entry);
   if (rest.length === 0) {
     const hidden = join(dirname(dir), droppingFolder(basename(dir)));
+    mark(dir, { kind: "drop", restore: basename(dir) });
     renameSync(dir, hidden);
     syncFolder(dirname(dir));
     rmSync(hidden, { recursive: true, force: true });
     return;
   }
   const hidden = join(dir, droppingName(entry.name));
-  if (lstatSync(join(dir, entry.name), { throwIfNoEntry: false })) {
+  if (lstatSync(join(dir, entry.name), { throwIfNoEntry: false })?.isDirectory()) {
+    mark(join(dir, entry.name), { kind: "drop", restore: basename(dir), entry: entry.name });
     renameSync(join(dir, entry.name), hidden);
     syncFolder(dir);
   }
@@ -297,22 +343,37 @@ function dropEntry(dir: string, index: ParkedIndex, entry: ParkedEntry): void {
 }
 
 /**
- * Finishes the drops a crash cut off in the parked data (`dropEntry`), under the parked store's lock: a restore folder
- * being dropped whole goes; an entry whose folder took its hidden name is dropped from its index (and its folder goes);
- * a hidden folder its index no longer lists goes. Nothing else is touched.
+ * Finishes the changes of the parked data a crash cut off (`dropEntry`, `publishRestore`), under the parked store's lock,
+ * in a parked root that is a plain folder only (H1: checked before anything in it is looked at; a link or anything else
+ * is left for the caller to refuse). Only what holds Household's mark naming it is touched: a restore folder being
+ * dropped whole goes; an entry whose folder took its hidden name is dropped from its index (and its folder goes); a box a
+ * parking left goes; a mark left in a folder still in place goes. A hidden name without the mark is left as it is.
  */
 export function finishDrops(stateDir: string): void {
   const root = parkedRoot(stateDir);
-  let names: string[];
-  try { names = readdirSync(root); } catch { return; }
-  for (const name of names.filter((each) => /^\..+\.[0-9a-f]{8}\.dropping$/.test(each))) rmSync(join(root, name), { recursive: true, force: true });
+  const rootInfo = lstatSync(root, { throwIfNoEntry: false });
+  if (!rootInfo?.isDirectory()) return;
+  for (const name of readdirSync(root)) {
+    const drop = /^\.(.+)\.[0-9a-f]{8}\.dropping$/.exec(name);
+    const park = /^\.(.+)\.[0-9a-f]{8}\.parking$/.exec(name);
+    if ((drop && marked(join(root, name), { kind: "drop", restore: drop[1]! }, rootInfo.dev)) || (park && marked(join(root, name), { kind: "park", restore: park[1]! }, rootInfo.dev))) {
+      rmSync(join(root, name), { recursive: true, force: true });
+    }
+  }
   for (const each of readParked(root)) {
     if ("problem" in each) continue;
     const dir = join(root, each.restore);
+    const dev = lstatSync(dir).dev;
+    // A whole-folder drop cut off before its rename: the mark goes, the folder stays.
+    if (marked(dir, { kind: "drop", restore: each.restore })) rmSync(join(dir, MARKER), { force: true });
     let index = each.index;
-    for (const hidden of readdirSync(dir).filter((entry) => /^\..+\.dropping$/.test(entry))) {
-      const listed = index.entries.find((entry) => droppingName(entry.name) === hidden);
-      if (listed && !lstatSync(join(dir, listed.name), { throwIfNoEntry: false })) {
+    // A drop cut off before its rename: the mark goes, the entry stays.
+    for (const entry of index.entries) if (marked(join(dir, entry.name), { kind: "drop", restore: each.restore, entry: entry.name })) rmSync(join(dir, entry.name, MARKER), { force: true });
+    for (const hidden of readdirSync(dir)) {
+      const name = /^\.(.+)\.dropping$/.exec(hidden)?.[1];
+      if (name === undefined || !marked(join(dir, hidden), { kind: "drop", restore: each.restore, entry: name }, dev)) continue;
+      const listed = index.entries.find((entry) => entry.name === name);
+      if (listed && !lstatSync(join(dir, name), { throwIfNoEntry: false })) {
         const rest = index.entries.filter((entry) => entry !== listed);
         if (rest.length === 0) { dropEntry(dir, index, listed); break; }
         writeIndex(dir, { ...index, entries: rest });

@@ -337,3 +337,38 @@ test("a lock that cannot be read keeps Household stopped, and the refusal gives 
   writeFileSync(join(stateDir, "backup.lock"), "garbage");
   expect(() => refuseStartForBackup(stateDir, T0)).toThrow(`${join(stateDir, "backup.lock")} cannot be read (not JSON): if no backup or restore runs, run \`house import --abandon --yes\` to clear it, then start: it keeps that file aside as backup.lock.unreadable-<time> and puts nothing back (look for *.bak-* files beside the config and the database)`);
 });
+
+// ---- Fix round 1 (GPT H1): finishing cut-off drops deletes only what it can prove is a drop -------------------------
+
+test("an export with a parked root that is a link refuses before it touches anything in it", async () => {
+  const setup = await blank();
+  const elsewhere = tempDir();
+  mkdirSync(join(elsewhere, ".test.12345678.dropping"));
+  writeFileSync(join(elsewhere, ".test.12345678.dropping", "sentinel"), "the owner's");
+  symlinkSync(elsewhere, join(setup.paths.stateDir, "parked"));
+  expect(() => carryParked(setup.paths.stateDir, join(tempDir(), "carried"))).toThrow("cannot be read (it is not a plain folder)");
+  expect(readFileSync(join(elsewhere, ".test.12345678.dropping", "sentinel"), "utf8")).toBe("the owner's");
+});
+
+test("hidden names like a drop's, without Household's mark, are never removed as leftovers", async () => {
+  const setup = await parkedCodex({ more: true });
+  writeFileSync(join(setup.restoreDir, ".notes.dropping"), "the owner's notes");
+  mkdirSync(join(setup.restoreDir, ".unknown-later.bin.dropping"));
+  writeFileSync(join(setup.restoreDir, ".unknown-later.bin.dropping", "kept"), "x");
+  mkdirSync(join(setup.paths.stateDir, "parked", ".other.12345678.dropping"));
+  const lines: string[] = [];
+  carryParked(setup.paths.stateDir, join(tempDir(), "carried"), (line) => lines.push(line));
+  expect(readFileSync(join(setup.restoreDir, ".notes.dropping"), "utf8")).toBe("the owner's notes");
+  expect(existsSync(join(setup.restoreDir, ".unknown-later.bin.dropping", "kept"))).toBe(true);
+  expect(existsSync(join(setup.paths.stateDir, "parked", ".other.12345678.dropping"))).toBe(true);
+  // Carried without them (dotfiles are never Household's), said.
+  expect(lines.filter((line) => line.includes("dotfile"))).toHaveLength(2);
+});
+
+// ---- Fix round 1 (GPT H3): parked data is carried only as files of its own -----------------------------------------
+
+test("an export refuses a parked file with another name (a hard link), as a restore of it does", async () => {
+  const setup = await parkedCodex({ more: true });
+  linkSync(join(setup.restoreDir, "unknown-later.bin", "later.bin"), join(tempDir(), "elsewhere.bin"));
+  expect(() => carryParked(setup.paths.stateDir, join(tempDir(), "carried"))).toThrow("later.bin has more than one name (a hard link): not copied");
+});
