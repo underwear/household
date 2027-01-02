@@ -105,7 +105,7 @@ export interface WebRoutesDeps {
   resourceAllocations?(house: string): ResourceAllocation[];
   /** The parked data a restore set aside (app/parked.ts): listed, restored where it is used, or removed. */
   parked?: {
-    list(): { entries: ParkedView[]; unreadable: string[] };
+    list(): { entries: ParkedView[]; unreadable: string[] } | Promise<{ entries: ParkedView[]; unreadable: string[] }>;
     restore(id: string): Promise<string[]>;
     remove(id: string): Promise<void>;
   };
@@ -1161,7 +1161,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (problems.length) throw new HouseholdError(problems.join("; "));
       return written(await config.setWorkspaceResources(name!, resources), name!, "resource budget changed");
     }],
-    ["GET", /^\/api\/parked$/, async () => json(parked().list())],
+    ["GET", /^\/api\/parked$/, async () => json(await parked().list())],
     // With Household running only into empty places: replacing a live file (`--force`) needs it stopped (a source may be
     // in the middle of a refresh).
     ["POST", /^\/api\/parked\/([^/]+)\/([^/]+)\/restore$/, async ({ params: [restore, entry], request }) => {

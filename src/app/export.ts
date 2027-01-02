@@ -200,8 +200,10 @@ async function exportHeld(
           let content: string;
           try { content = readDataFile(contributor as FilesContributor, root, file); } catch (error) {
             // Not there because a restore parked it: said so, with the way to take it back (never an unexplained refusal).
-            const parkedAt = lstatSync(join(root, file.path), { throwIfNoEntry: false }) ? undefined : parkedCopyOf(paths.stateDir, contributor.id, file.path);
-            if (parkedAt) throw new HouseholdError(`${contributor.data.label} ${file.key?.name ?? file.path}: its data is parked (${parkedAt}), not where the key uses it, so a backup would be without it: put it back with \`house parked restore ${parkedAt}\` (or sign that key in again, or remove it), then export`);
+            const parked = lstatSync(join(root, file.path), { throwIfNoEntry: false }) ? undefined : parkedCopyOf(paths.stateDir, contributor.id, file.path, contributors, household.keys);
+            const what = `${contributor.data.label} ${file.key?.name ?? file.path}`;
+            if (parked && !parked.why) throw new HouseholdError(`${what}: its data is not where the key uses it, so a backup would be without it; a parked entry holds it (${parked.entry}): put it back with \`house parked restore ${parked.entry}\` (or sign that key in again, or remove the key), then export`);
+            if (parked) throw new HouseholdError(`${what}: its data is not where the key uses it, so a backup would be without it; a parked entry holds it (${parked.entry}), but it can't be put back here: ${parked.why}. Or sign that key in again, or remove the key, then export`);
             throw error;
           }
           writeDataFile(join(staging, BACKUP.data, contributor.id), file, content);

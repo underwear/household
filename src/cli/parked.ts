@@ -64,7 +64,7 @@ export async function runParked(paths: Paths, command: string | undefined, args:
   const path = (entry: string) => `/api/parked/${entry.split("/").map(encodeURIComponent).join("/")}`;
   if (!verb) {
     const running = (await callControl(paths.socket, "/status")) !== undefined;
-    const list = running ? await api<ReturnType<typeof listParked>>(paths, "GET", "/api/parked") : listParked(paths.stateDir, contributors());
+    const list = running ? await api<ReturnType<typeof listParked>>(paths, "GET", "/api/parked") : listParked(paths.stateDir, contributors(), (await householdConfig(paths.configFile).load().catch(() => undefined))?.keys);
     if (values.json) return (sayJson(list), true);
     if (!list.entries.length && !list.unreadable.length) say("nothing parked");
     for (const view of list.entries) say(parkedViewLine(view));

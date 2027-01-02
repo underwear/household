@@ -236,7 +236,7 @@ test("a parked sign-in this Household reads now is said as one to put back, what
 test("an export of a key whose sign-in a restore parked says so, with the way to take it back, instead of an unexplained refusal", async () => {
   const setup = await parkedCodex();
   const file = join(tempDir(), "parked.tar.gz");
-  expect(await fails(exportHousehold(setup.deps, file))).toBe(`Codex subscription codex: its data is parked (${setup.id}), not where the key uses it, so a backup would be without it: put it back with \`house parked restore ${setup.id}\` (or sign that key in again, or remove it), then export`);
+  expect(await fails(exportHousehold(setup.deps, file))).toBe(`Codex subscription codex: its data is not where the key uses it, so a backup would be without it; a parked entry holds it (${setup.id}): put it back with \`house parked restore ${setup.id}\` (or sign that key in again, or remove the key), then export`);
   expect(existsSync(file)).toBe(false);
   // Put back, it goes out with the export.
   await restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors());
@@ -316,7 +316,7 @@ async function parkedTwo({ both }: { both: boolean }) {
 
 test("a parked entry with a key this Household lacks is refused whole, naming the key: nothing restored, the entry as it was", async () => {
   const setup = await parkedTwo({ both: false });
-  expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors()))).toBe(`Codex subscription: parked entry ${setup.id} holds key other's sign-in, and this Household has no such key of that account; an entry is restored whole or not at all, so nothing was restored: add that key again, or remove the entry (\`house parked remove ${setup.id}\`)`);
+  expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors()))).toBe(`Codex subscription (${setup.id}) cannot be restored, so nothing was: it holds key other's sign-in, and this Household has no such key of that account (an entry is restored whole or not at all): add that key again, or remove the entry (\`house parked remove ${setup.id}\`)`);
   expect(existsSync(dirname(setup.auth))).toBe(false);
   expect(readFileSync(setup.index, "utf8")).toBe(setup.before);
 });
@@ -515,4 +515,28 @@ test("a key's folder named in another case is neither the key's sign-in to expor
   expect(await fails(restoreParked(setup.paths.stateDir, setup.paths.configFile, setup.id, await keysOf(setup.paths.configFile), contributors()))).toStartWith("in the way: key codex");
   expect(listParked(setup.paths.stateDir, contributors()).entries).toHaveLength(1);
   expect(await fails(exportHousehold(setup.deps, join(tempDir(), "cased.tar.gz")))).toStartWith("Codex subscription codex:");
+});
+
+
+// ---- Fix round 1 (Opus M1, GPT M10): one restorability check, and no advice of a restore that is refused --------------
+
+test("an entry holding a key this Household lacks is said as not restorable everywhere: list, status, and no restore advised", async () => {
+  const setup = await parkedTwo({ both: false });
+  const keys = await keysOf(setup.paths.configFile);
+  const why = `it holds key other's sign-in, and this Household has no such key of that account (an entry is restored whole or not at all): add that key again, or remove the entry (\`house parked remove ${setup.id}\`)`;
+  expect(listParked(setup.paths.stateDir, contributors(), keys).entries[0]).toMatchObject({ restorable: false, why });
+  expect(parkedLines(setup.paths.stateDir, contributors(), keys)[0]).toEndWith(`: ${why}`);
+  // The export names the entry and why it can't go back: never a restore it refuses.
+  expect(await fails(exportHousehold(setup.deps, join(tempDir(), "x.tar.gz")))).toBe(`Codex subscription codex: its data is not where the key uses it, so a backup would be without it; a parked entry holds it (${setup.id}), but it can't be put back here: ${why}. Or sign that key in again, or remove the key, then export`);
+});
+
+test("an export of a key whose parked sign-in is newer than this Household reads says to update, never to restore it", async () => {
+  const setup = await parkedCodex();
+  const index = join(setup.restoreDir, "parked.json");
+  const parsed = JSON.parse(readFileSync(index, "utf8"));
+  parsed.entries[0].data.version = 2;
+  writeFileSync(index, JSON.stringify(parsed));
+  const said = await fails(exportHousehold(setup.deps, join(tempDir(), "x.tar.gz")));
+  expect(said).toContain("but it can't be put back here: its data is newer than this Household reads: update Household");
+  expect(said).not.toContain("house parked restore");
 });

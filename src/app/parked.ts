@@ -27,9 +27,9 @@ const REASONS: Record<ParkedReason, string> = {
  * Household's `contributors` (as `house parked` and the admin say it): a contributor's data this Household reads now
  * says how to put it back, whatever it was parked for (Household updated since, say); else why not.
  */
-export function parkedLine(dir: string, index: ParkedIndex, entry: ParkedEntry, contributors: readonly DataContributor[]): string {
+export function parkedLine(dir: string, index: ParkedIndex, entry: ParkedEntry, contributors: readonly DataContributor[], keys?: readonly AgentKey[]): string {
   const whose = entry.data ? ` (${entry.data.id} v${entry.data.version})` : "";
-  const why = entry.data ? notRestorable(entry, contributors) : REASONS[entry.reason];
+  const why = entry.data ? notRestorable(entry, contributors, keys, `${basename(dir)}/${entry.name}`) : REASONS[entry.reason];
   const needs = why ?? `Household reads it now: put it back with \`house parked restore ${basename(dir)}/${entry.name}\``;
   return `parked: ${entry.label}${whose}, ${entry.files.length} file(s) from the backup made ${index.archive.created} by Household ${index.archive.household}, in ${join(dir, entry.name)}: ${needs}`;
 }
@@ -41,7 +41,7 @@ export interface ParkedFinding { text: string; unreadable?: true }
  * What `house status` and `house doctor` say of the parked data in the state dir, by this Household's `contributors`: one
  * per entry, and each folder that cannot be read.
  */
-export function parkedFindings(stateDir: string, contributors: readonly DataContributor[]): ParkedFinding[] {
+export function parkedFindings(stateDir: string, contributors: readonly DataContributor[], keys?: readonly AgentKey[]): ParkedFinding[] {
   const root = parkedRoot(stateDir);
   const unreadable = (dir: string, why: string): ParkedFinding => ({ text: `parked data in ${dir} cannot be read (${why}): an export refuses until it is fixed or moved out of ${root}`, unreadable: true });
   let restores;
@@ -50,12 +50,12 @@ export function parkedFindings(stateDir: string, contributors: readonly DataCont
     const dir = join(root, each.restore);
     if ("problem" in each) return [unreadable(dir, each.problem)];
     if (!restoreName(each.restore)) return [unreadable(dir, "its name is not one a backup takes: rename it to plain letters, digits, dots and dashes")];
-    return each.index.entries.map((entry) => ({ text: parkedLine(dir, each.index, entry, contributors) }));
+    return each.index.entries.map((entry) => ({ text: parkedLine(dir, each.index, entry, contributors, keys) }));
   });
 }
 
 /** `parkedFindings`, as lines. */
-export const parkedLines = (stateDir: string, contributors: readonly DataContributor[]): string[] => parkedFindings(stateDir, contributors).map((finding) => finding.text);
+export const parkedLines = (stateDir: string, contributors: readonly DataContributor[], keys?: readonly AgentKey[]): string[] => parkedFindings(stateDir, contributors, keys).map((finding) => finding.text);
 
 /** Whether `name` may name a restore folder: one plain segment (the manifest's `parked` takes no other). */
 const restoreName = (name: string) => validRelative(name) && !name.includes("/");
@@ -206,18 +206,19 @@ function freeName(root: string, name: string): string {
 }
 
 /**
- * The parked entry (`<restore>/<entry>`) that holds contributor `id`'s file `path`, the first by name; none when no entry
- * that can be read does. What an export says of a key's file that is not there because a restore parked it.
+ * A parked entry holding contributor `id`'s file `path` (M10): one this Household can restore (with `contributors` and
+ * `keys`) first, else the first by name with why it can't (`why`); none when no entry that can be read holds it. What an
+ * export says of a key's file that is not there; it never offers a restore that is refused.
  */
-export function parkedCopyOf(stateDir: string, id: string, path: string): string | undefined {
+export function parkedCopyOf(stateDir: string, id: string, path: string, contributors: readonly DataContributor[], keys: readonly AgentKey[]): { entry: string; why?: string } | undefined {
   let restores: ParkedRestore[];
   try { restores = readParked(parkedRoot(stateDir)); } catch { return undefined; }
-  for (const each of restores) {
-    if ("problem" in each) continue;
-    const entry = each.index.entries.find((one) => one.data?.id === id && one.files.includes(path));
-    if (entry) return `${each.restore}/${entry.name}`;
-  }
-  return undefined;
+  const found = restores.flatMap((each) => ("problem" in each ? [] : each.index.entries.filter((one) => one.data?.id === id && one.files.includes(path)).map((one) => {
+    const entry = `${each.restore}/${one.name}`;
+    const why = notRestorable(one, contributors, keys, entry);
+    return why ? { entry, why } : { entry };
+  })));
+  return found.find((each) => !each.why) ?? found[0];
 }
 
 /** The parked store's lock (`withFileLock`): its routes, and an export's carry of it, take turns. */
@@ -239,25 +240,42 @@ export interface ParkedView {
   why?: string;
 }
 
-/** Why parked `entry` cannot be restored by this Household (with `contributors`); none when it can. */
-function notRestorable(entry: ParkedEntry, contributors: readonly DataContributor[]): string | undefined {
+/**
+ * Why parked `entry` (`<restore>/<entry>` is `id`) cannot be restored by this Household (with `contributors`, and its
+ * `keys` when given); none when it can (Opus M1): the one check `house parked restore`, its list, the admin's
+ * `restorable`, status, doctor and an export's refusal all use, so none of them ever offers a restore it refuses. With
+ * keys: every file of the entry one its contributor keeps for them (a key missing, or of another account, refuses it
+ * whole).
+ */
+export function notRestorable(entry: ParkedEntry, contributors: readonly DataContributor[], keys?: readonly AgentKey[], id?: string): string | undefined {
   if (!entry.data) return entry.name === "volumes" || entry.name === "skills"
     ? "homes and shared skills of bots and workspaces the restored Household does not have: only removed here (or taken by hand)"
     : "nothing in this Household uses it: only removed here";
   const contributor = contributors.find((each) => each.id === entry.data!.id);
   if (!contributor || contributor.data.kind !== "files") return "this Household has nothing that uses it: update Household, or remove it";
   if (entry.data.version > contributor.data.version) return "its data is newer than this Household reads: update Household";
+  if (keys) {
+    const owned = contributor.keys(keys);
+    for (const path of entry.files) {
+      if (declaredFile(contributor.data, path, owned)) continue;
+      const key = keyOfPath(contributor.data, path);
+      const remove = id === undefined ? "remove the entry" : `remove the entry (\`house parked remove ${id}\`)`;
+      return key === undefined
+        ? `it holds ${shownName(path)}, not a file ${contributor.data.label} keeps for this Household's keys: ${remove}`
+        : `it holds key ${shownName(key)}'s sign-in, and this Household has no such key of that account (an entry is restored whole or not at all): add that key again, or ${remove}`;
+    }
+  }
   return undefined;
 }
 
 /** The parked data in the state dir, entry by entry, and the restore folders that cannot be read. */
-export function listParked(stateDir: string, contributors: readonly DataContributor[]): { entries: ParkedView[]; unreadable: string[] } {
+export function listParked(stateDir: string, contributors: readonly DataContributor[], keys?: readonly AgentKey[]): { entries: ParkedView[]; unreadable: string[] } {
   const entries: ParkedView[] = [];
   const unreadable: string[] = [];
   for (const each of readParked(parkedRoot(stateDir))) {
     if ("problem" in each) { unreadable.push(`${each.restore}: ${each.problem}`); continue; }
     for (const entry of each.index.entries) {
-      const why = notRestorable(entry, contributors);
+      const why = notRestorable(entry, contributors, keys, `${each.restore}/${entry.name}`);
       entries.push({ id: `${each.restore}/${entry.name}`, label: entry.label, reason: entry.reason, ...(entry.data ? { data: entry.data } : {}), files: entry.files.length, archive: each.index.archive, parkedAt: each.index.parkedAt, restorable: !why, ...(why ? { why } : {}) });
     }
   }
@@ -495,19 +513,14 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
     finishDrops(stateDir);
     recoverParkedRestore(stateDir);
     const { dir, index, entry } = parkedEntry(stateDir, id);
-    const why = notRestorable(entry, contributors);
-    if (why) throw new HouseholdError(`${entry.label} (${shownName(id)}) cannot be restored: ${why}`);
+    // All or nothing: an entry is restored whole, never only the keys this Household has (its index never shrinks).
+    const why = notRestorable(entry, contributors, keys, id);
+    if (why) throw new HouseholdError(`${entry.label} (${shownName(id)}) cannot be restored, so nothing was: ${why}`);
     const contributor = contributors.find((each) => each.id === entry.data!.id) as FilesContributor;
     const owned = contributor.keys(keys);
     const folder = join(dirname(configFile), contributor.folder);
     const files = entry.files.map((path) => {
-      const file = declaredFile(contributor.data, path, owned);
-      if (!file) {
-        // All or nothing: an entry is restored whole, never only the keys this Household has (its index never shrinks).
-        const key = keyOfPath(contributor.data, path);
-        if (key !== undefined) throw new HouseholdError(`${contributor.data.label}: parked entry ${shownName(id)} holds key ${shownName(key)}'s sign-in, and this Household has no such key of that account; an entry is restored whole or not at all, so nothing was restored: add that key again, or remove the entry (\`house parked remove ${id}\`)`);
-        throw new HouseholdError(`${contributor.data.label}: parked ${shownName(path)} is not a file it keeps for this Household's keys: not restored`);
-      }
+      const file = declaredFile(contributor.data, path, owned)!;
       const content = readDataFile(contributor, join(dir, entry.name), file);
       assertDataDestination(contributor, folder, file);
       return { file, content, target: dataTarget(folder, file) };
