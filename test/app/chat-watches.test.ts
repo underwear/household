@@ -330,3 +330,24 @@ test("a list ends at once, but the bot goes only once its reads have been let go
     release!();
   }
 }, 60_000);
+
+test("a stop waits for a watcher slow to return only within its one deadline, counted from the stop's start (review r2, 2)", async () => {
+  const cleanup = Promise.withResolvers<void>();
+  const watcher: WatchChats = async (_token, { signal, seen }) => {
+    seen([]);
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    await cleanup.promise; // its cleanup inline, for as long as it takes
+    return "stopped";
+  };
+  const reservations = new BotReservations();
+  const made = new ChatWatches({ reservations, live: () => undefined, taken: () => [], owners: () => [], sweepMs: 5, stopSettleMs: 300 });
+  await made.start("work", of(watcher));
+  const started = Date.now();
+  await made.stopAll();
+  const waited = Date.now() - started;
+  expect(waited).toBeGreaterThanOrEqual(250);
+  expect(waited).toBeLessThan(3_000);
+  expect(reservations.holderOf(BOT)?.kind).toBe("watch"); // its bot still goes by the usual rules: once it has returned
+  cleanup.resolve();
+  await waitFor(() => reservations.holderOf(BOT) === undefined);
+});

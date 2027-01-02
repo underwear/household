@@ -77,6 +77,39 @@ test("a stop right after a list: its last read is confirmed to Telegram before t
   expect(confirmations(api)).toEqual([expect.objectContaining({ offset: 2, timeout: 0 })]);
 }, 30_000);
 
+test("a form's close under way as the stop begins: the stop still waits for that list's last confirmation (review r2, 1a)", async () => {
+  const { api, tg, watches, id } = await listing();
+  const closing = watches.stop("work", id); // not awaited: the stop begins while it closes
+  await watches.stopAll();
+  await tg.host.stopAll();
+  await closing;
+  expect(confirmations(api)).toEqual([expect.objectContaining({ offset: 2, timeout: 0 })]);
+}, 30_000);
+
+test("a list waiting for its bot as the stop begins never starts reading it (review r2, 1b)", async () => {
+  const OTHER = `4343:${"D".repeat(35)}`;
+  const api = fakeTelegram(OTHER);
+  stops.push(api.stop);
+  const reservations = new BotReservations(20);
+  const tg = await telegramHost(api.url, { reservations });
+  stops.push(() => tg.stop());
+  const watches = new ChatWatches({ reservations, live: () => undefined, taken: () => [], owners: () => [] });
+  stops.push(() => watches.stopAll());
+  // A setup's wait holds the bot; the list asks for it, and waits for the setup to let go.
+  const stopped = Promise.withResolvers<void>();
+  const letGo = await reservations.take("telegram:4343", { kind: "setup", stop: () => stopped.resolve() });
+  const watcher = tg.host.chatWatchers().get("telegram-plain-group")!;
+  const starting = watches.start("work", { token: OTHER, bot: "telegram:4343", platform: "telegram", watcher }).then(() => "started", (error: Error) => error.message);
+  await stopped.promise; // the list is waiting for the bot now
+  const stopping = watches.stopAll();
+  letGo(); // the bot comes free during the stop
+  expect(await starting).toBe("Household is stopping: ask for the list again once it has started");
+  await stopping;
+  await Bun.sleep(100);
+  expect(api.sent("getUpdates")).toEqual([]); // nothing read, nothing left to confirm
+  expect(reservations.holderOf("telegram:4343")).toBeUndefined();
+}, 30_000);
+
 test("a stop whose last confirmation is never let go waits for it only its short bound", async () => {
   const { tg, watches } = await listing({ confirm: () => new Promise<Response>(() => {}), stopSettleMs: 500 });
   const started = Date.now();

@@ -297,7 +297,9 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
           const before = progress.reached;
           progress.reached = true;
           const life = lifetime();
-          const dialing = io.dialer.fetch(pinned, request);
+          // A dialer that throws at once fails as one that rejects: the dial's lifetime ends on every path.
+          let dialing: Promise<Response>;
+          try { dialing = io.dialer.fetch(pinned, request); } catch (error) { dialing = Promise.reject(error); }
           try {
             response = await dialing;
           } catch (error) {
@@ -327,7 +329,13 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         const next = redirectedMethod(response.status, method);
         // A stream is never sent twice: a redirect that would send it again is given back, as one past `follow` is.
         if (hop >= follow || !isRedirectStatus(response.status) || location === null || (next.keepBody && body instanceof ReadableStream)) {
-          return tracked(response, target, controller, release, stopped, maxBytes, (fn) => { closeBody = fn; }, answerLife);
+          try {
+            return tracked(response, target, controller, release, stopped, maxBytes, (fn) => { closeBody = fn; }, answerLife);
+          } catch (error) {
+            // An answer whose body cannot be read through the host (a dialer's body already locked): over, as failed.
+            void answerLife.end();
+            throw stopped(error);
+          }
         }
         await answerLife.end(response.body ? response.body.cancel() : undefined);
         const to = checked(outboundTarget(location, "https:", target.url));

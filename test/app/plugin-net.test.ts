@@ -522,6 +522,22 @@ describe("the generation's end", () => {
     read.gen.end(); failed.gen.end();
   });
 
+  test("a dial's count ends on every path: a dialer that throws at once, an answer whose body is already locked", async () => {
+    const throwing = net({ fetch: () => { throw new Error("thrown at once"); } });
+    for (let i = 0; i < 5; i++) await rejection(throwing.fetch("https://api.example.org/echo"));
+    expect(throwing.gen.dispatching).toBe(0);
+    const locked = net({
+      fetch: async () => {
+        const response = new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(encoder.encode("x")); } }));
+        response.body!.getReader(); // locked before the host reads it
+        return response;
+      },
+    });
+    for (let i = 0; i < 5; i++) await rejection(locked.fetch("https://api.example.org/echo"));
+    expect(locked.gen.dispatching).toBe(0);
+    throwing.gen.end(); locked.gen.end();
+  });
+
   test("an answer that comes after the finish closed its dial (a dialer that ignored the abort) counts until its body is let go", async () => {
     const head = Promise.withResolvers<void>();
     const cancel = Promise.withResolvers<void>();
